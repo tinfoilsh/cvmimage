@@ -13,7 +13,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
-	"os"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
@@ -22,9 +21,8 @@ import (
 	"log"
 
 	"github.com/tinfoilsh/encrypted-http-body-protocol/identity"
-	envelope "github.com/tinfoilsh/tinfoil-go/document"
+	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
 	"golang.org/x/time/rate"
-	verifier "tinfoil/internal/legacy"
 
 	tinfoilattestation "tinfoil/internal/attestation"
 	"tinfoil/internal/attestationmaterial"
@@ -99,7 +97,7 @@ func main() {
 		log.Printf("Starting tinfoil shim (status-only)")
 	} else {
 		// Wait for boot to provision artifacts, then upgrade to the full handler.
-		go upgradeWhenReady(&handler, &cert)
+		go upgradeWhenReady(ctx, &handler, &cert)
 		log.Printf("Starting tinfoil shim (waiting for boot)")
 	}
 	if err := serveWithAttestation(ctx, srv, localListener); err != nil {
@@ -130,8 +128,9 @@ const artifactPollInterval = 1 * time.Second
 
 // upgradeWhenReady advances the public handler through three explicit phases:
 // boot stages only, observability only, and finally workload proxying.
-func upgradeWhenReady(handler *atomic.Value, cert *atomic.Pointer[tls.Certificate]) {
+func upgradeWhenReady(ctx context.Context, handler *atomic.Value, cert *atomic.Pointer[tls.Certificate]) {
 	start := time.Now()
+	var privateMaintenance *attestationmaterial.Cache
 
 	err := func() error {
 		type configPair struct {
@@ -158,15 +157,9 @@ func upgradeWhenReady(handler *atomic.Value, cert *atomic.Pointer[tls.Certificat
 		}
 		cert.Store(&realCert)
 
-		att, err := waitForArtifact("Attestation document", func() (*verifier.Document, error) {
-			return loadAttestation()
-		})
-		if err != nil {
-			return err
-		}
 		var collateralCache collateralSource
-		if att.Format != verifier.DummyV2 {
-			collateralRequest, err := waitForArtifact("Collateral request", func() (attestationmaterial.Request, error) {
+		if !config.DummyAttestation && externalConfig.Env["DOMAIN"] != "localhost" {
+			request, err := waitForArtifact("Collateral request", func() (attestationmaterial.Request, error) {
 				return loadCollateralRequest(boot.CollateralRequestPath)
 			})
 			if err != nil {
@@ -176,7 +169,14 @@ func upgradeWhenReady(handler *atomic.Value, cert *atomic.Pointer[tls.Certificat
 			if err != nil {
 				return err
 			}
-			collateralCache = attestationmaterial.NewCache(collateralRequest, client)
+			if err := client.UseRegistryCredential(externalConfig.GetSecret(attestationmaterial.RegistryTokenSecret)); err != nil {
+				return err
+			}
+			cache := attestationmaterial.NewCache(request, client)
+			collateralCache = cache
+			if externalConfig.GetSecret(attestationmaterial.RegistryTokenSecret) != "" {
+				privateMaintenance = cache
+			}
 		}
 
 		serverIdentity, err := waitForArtifact("HPKE identity", func() (*identity.Identity, error) {
@@ -207,7 +207,7 @@ func upgradeWhenReady(handler *atomic.Value, cert *atomic.Pointer[tls.Certificat
 		expectedGPUs := config.ExpectedGPUs
 		log.Printf("Expected %d GPU(s) for attestation", expectedGPUs)
 
-		observabilityHandler := NewObservabilityServer(att, identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig)
+		observabilityHandler := NewObservabilityServer(identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig)
 		handler.Store(http.HandlerFunc(observabilityHandler.ServeHTTP))
 
 		log.Println("Shim observability ready")
@@ -254,9 +254,12 @@ func upgradeWhenReady(handler *atomic.Value, cert *atomic.Pointer[tls.Certificat
 				jwksURL := controlPlaneURL.JoinPath(".well-known", "jwks.json").String()
 				jwtValidator := localjwt.NewValidator(jwksURL, config.ControlPlane, localjwt.AccessTokenAudience, localjwt.RequiredScope)
 				log.Println("Local JWT validation enabled (OAuth access tokens verified in-enclave)")
+				// An accepted opaque key proceeds while the control plane is
+				// asked again in the background, so steady traffic does not
+				// wait on it. /metrics always waits for the answer.
 				validator = &metricsValidator{
 					online: onlineValidator,
-					chain:  key.NewChain(jwtValidator, onlineValidator),
+					chain:  key.NewChain(jwtValidator, key.NewCache(onlineValidator)),
 				}
 			} else {
 				log.Println("Warning: API key verification disabled (unauthenticated endpoint)")
@@ -279,7 +282,7 @@ func upgradeWhenReady(handler *atomic.Value, cert *atomic.Pointer[tls.Certificat
 			return fmt.Errorf("loading published ports: %w", err)
 		}
 
-		fullHandler := NewShimServer(validator, rateLimiter, att, identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig, upstreamAddr, targets)
+		fullHandler := NewShimServer(validator, rateLimiter, identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig, upstreamAddr, targets)
 		handler.Store(http.HandlerFunc(fullHandler.ServeHTTP))
 
 		log.Println("Shim fully operational")
@@ -290,6 +293,9 @@ func upgradeWhenReady(handler *atomic.Value, cert *atomic.Pointer[tls.Certificat
 		log.Printf("Shim upgrade failed: %v", err)
 		boot.RecordStage(boot.StageShim, boot.StatusFailed, time.Since(start), err.Error())
 	} else {
+		if privateMaintenance != nil {
+			go privateMaintenance.Maintain(ctx)
+		}
 		boot.RecordStage(boot.StageShim, boot.StatusOK, time.Since(start), "")
 	}
 	boot.Complete()
@@ -336,16 +342,4 @@ func generateEphemeralCert() (tls.Certificate, error) {
 		Certificate: [][]byte{der},
 		PrivateKey:  key,
 	}, nil
-}
-
-func loadAttestation() (*verifier.Document, error) {
-	data, err := os.ReadFile(boot.AttestationPath)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", boot.AttestationPath, err)
-	}
-	var att verifier.Document
-	if err := json.Unmarshal(data, &att); err != nil {
-		return nil, fmt.Errorf("parsing attestation document: %w", err)
-	}
-	return &att, nil
 }

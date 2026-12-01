@@ -3,11 +3,64 @@ package egress
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
+
+// The runtime writes the allowlist config with Encode and the egress daemon
+// reads it with loadConfig, so every allowlist has to survive the pair.
+func TestAllowlistConfigRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "egress.json")
+	for name, allowlists := range map[string]map[string][]string{
+		"no allowlist network": {},
+		"allowlist networks":   {"control": {"api.example", "auth.example"}, "data": {"cdn.example"}, "isolated": {}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := Encode(allowlists)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := loadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := map[string][]string{}
+			for network, allowed := range cfg.Networks {
+				read[network] = allowed.Allow
+			}
+			if !reflect.DeepEqual(read, allowlists) {
+				t.Fatalf("allowlists after the round trip = %v, want %v\nfile: %s", read, allowlists, data)
+			}
+			if configured := (&Engine{config: cfg}).Configured(); configured != (len(allowlists) > 0) {
+				t.Fatalf("Configured() = %v for %d networks", configured, len(allowlists))
+			}
+		})
+	}
+
+	for name, data := range map[string]string{
+		"YAML":           "networks:\n  control:\n    allow: [api.example]\n",
+		"unknown member": `{"networks":{"control":{"allow":["api.example"],"deny":["other.example"]}}}`,
+		"second object":  `{"networks":{}} {"networks":{"control":{"allow":["api.example"]}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadConfig(path); err == nil {
+				t.Fatalf("loadConfig accepted %s", name)
+			}
+		})
+	}
+}
 
 func TestRefreshFailsClosedBeforeNftOnResolutionError(t *testing.T) {
 	applied := false
@@ -110,5 +163,22 @@ func TestPublicIPv4RejectsNonPublicAnswers(t *testing.T) {
 		if !publicIPv4(netip.MustParseAddr(value)) {
 			t.Errorf("publicIPv4(%s) = false", value)
 		}
+	}
+}
+
+func TestResolveOnlyAdmitsTheReservedAliasRangeAmongNonPublicAddresses(t *testing.T) {
+	// Literal IPs exercise the real resolver without depending on external DNS.
+	var aliases []string
+	for i := range 256 {
+		aliases = append(aliases, fmt.Sprintf("10.254.0.%d", i))
+	}
+	addresses := append(append([]string(nil), aliases...), []string{
+		"10.254.0.1", "10.253.255.255", "10.254.1.0", "198.19.255.254", "198.18.0.1",
+		"10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "169.254.169.254", "127.0.0.1",
+		"0.0.0.0", "224.0.0.1", "::ffff:10.254.0.1", "8.8.8.8",
+	}...)
+	got, err := resolve(context.Background(), addresses)
+	if err != nil || !reflect.DeepEqual(got, append(aliases, "8.8.8.8")) {
+		t.Fatalf("resolve = %v, %v", got, err)
 	}
 }

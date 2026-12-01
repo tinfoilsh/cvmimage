@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	envelope "github.com/tinfoilsh/tinfoil-go/document"
-	"github.com/tinfoilsh/tinfoil-go/document/collateral"
+	wire "github.com/tinfoilsh/tinfoil-go/collaterals"
+	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
 
 	"tinfoil/internal/attestation"
 	"tinfoil/internal/attestationmaterial"
@@ -68,7 +68,7 @@ func fetchKeyserverSecrets(
 
 	// Fetch collateral before obtaining the short-lived challenge nonce. The
 	// final document carries this untrusted transport for offline verification.
-	collateral, err := prefetchKeyserverCollateral(ctx, config, collateralRequest)
+	collateral, err := prefetchKeyserverCollateral(ctx, config, collateralRequest, ext.GetSecret(attestationmaterial.RegistryTokenSecret))
 	if err != nil {
 		return nil, err
 	}
@@ -112,19 +112,23 @@ func prefetchKeyserverCollateral(
 	ctx context.Context,
 	config *Config,
 	request attestationmaterial.Request,
-) ([]collateral.Entry, error) {
+	registryToken string,
+) (wire.Response, error) {
 	if request.Validate() != nil {
-		return nil, fmt.Errorf("keyserver secret fetch requires an attestation document")
+		return wire.Response{}, fmt.Errorf("keyserver secret fetch requires an attestation document")
 	}
 	client, err := attestationmaterial.NewClient(config.ShimCfg.ATC, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating ATC client: %w", err)
+		return wire.Response{}, fmt.Errorf("creating ATC client: %w", err)
+	}
+	if err := client.UseRegistryCredential(registryToken); err != nil {
+		return wire.Response{}, err
 	}
 	response, err := client.Fetch(ctx, request)
 	if err != nil {
-		return nil, fmt.Errorf("prefetching keyserver collateral: %w", err)
+		return wire.Response{}, fmt.Errorf("prefetching keyserver collateral: %w", err)
 	}
-	return response.Collateral, nil
+	return response, nil
 }
 
 func mergeKeyserverSecrets(names []string, secrets map[string]string, ext *shimconfig.ExternalConfig) error {

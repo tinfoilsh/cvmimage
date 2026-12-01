@@ -10,7 +10,7 @@ import (
 	"time"
 
 	wire "github.com/tinfoilsh/tinfoil-go/collaterals"
-	"github.com/tinfoilsh/tinfoil-go/document/collateral"
+	"github.com/tinfoilsh/tinfoil-go/verify/document/collateral"
 )
 
 const (
@@ -39,6 +39,7 @@ type Cache struct {
 
 func NewCache(request Request, fetcher Fetcher) *Cache {
 	request.Document = bytes.Clone(request.Document)
+	request.Config = bytes.Clone(request.Config)
 	return &Cache{
 		request:      request,
 		fetcher:      fetcher,
@@ -48,24 +49,53 @@ func NewCache(request Request, fetcher Fetcher) *Cache {
 	}
 }
 
-func (c *Cache) Current(ctx context.Context) ([]collateral.Entry, error) {
+// Maintain refreshes idle private deployments before their collateral expires.
+func (c *Cache) Maintain(ctx context.Context) {
+	for ctx.Err() == nil {
+		if _, err := c.Current(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("Private registry evidence refresh unavailable: %v", err)
+		}
+		c.mu.Lock()
+		refreshing := c.refreshing
+		delay := c.nextAttempt.Sub(c.now())
+		c.mu.Unlock()
+		if refreshing != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-refreshing:
+			}
+			continue
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *Cache) Current(ctx context.Context) (wire.Response, error) {
 	for {
 		c.mu.Lock()
 		now := c.now()
 		if c.response != nil && now.Before(c.response.ExpiresAt) {
-			collateral := cloneCollateral(c.response.Collateral)
+			response := *c.response
+			response.Collateral = cloneCollateral(response.Collateral)
 			if c.refreshing == nil && !now.Before(c.nextAttempt) {
 				c.startRefresh()
 			}
 			c.mu.Unlock()
-			return collateral, nil
+			return response, nil
 		}
 		if c.refreshing != nil {
 			done := c.refreshing
 			c.mu.Unlock()
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return wire.Response{}, ctx.Err()
 			case <-done:
 				continue
 			}
@@ -73,13 +103,13 @@ func (c *Cache) Current(ctx context.Context) ([]collateral.Entry, error) {
 		if now.Before(c.nextAttempt) {
 			nextAttempt := c.nextAttempt
 			c.mu.Unlock()
-			return nil, fmt.Errorf("%w: refresh retry available at %s", ErrUnavailable, nextAttempt.Format(time.RFC3339))
+			return wire.Response{}, fmt.Errorf("%w: refresh retry available at %s", ErrUnavailable, nextAttempt.Format(time.RFC3339))
 		}
 		done := c.startRefresh()
 		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return wire.Response{}, ctx.Err()
 		case <-done:
 		}
 	}

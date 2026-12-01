@@ -13,7 +13,7 @@ import (
 
 	"tinfoil/internal/attestedkeys"
 	"tinfoil/internal/boot"
-	"tinfoil/internal/nvidia"
+	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/volume"
 )
 
@@ -42,9 +42,7 @@ func main() {
 }
 
 type invocation struct {
-	configHash string
-	debug      bool
-	secretsFD  int
+	secretsFD int
 }
 
 func parseInvocation(args []string) (invocation, error) {
@@ -54,8 +52,6 @@ func parseInvocation(args []string) (invocation, error) {
 	var parsed invocation
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	flags.StringVar(&parsed.configHash, "config-hash", "", "verified config hash from the kernel command line")
-	flags.BoolVar(&parsed.debug, "debug", false, "enable the measured debug policy")
 	flags.IntVar(&parsed.secretsFD, "secrets-fd", -1, "sealed container-secret handoff descriptor")
 	if err := flags.Parse(args[1:]); err != nil {
 		return invocation{}, err
@@ -78,7 +74,7 @@ func run(ctx context.Context, invocation invocation) error {
 	// 1. Config
 	start := time.Now()
 	log.Println("Loading configuration")
-	config, err := loadAndVerifyConfig(invocation.configHash, invocation.debug)
+	config, configHash, err := loadConfig()
 	if err != nil {
 		tracker.Record("config", boot.StatusFailed, time.Since(start), err.Error())
 		return err
@@ -88,7 +84,19 @@ func run(ctx context.Context, invocation invocation) error {
 		tracker.Record("config", boot.StatusFailed, time.Since(start), err.Error())
 		return fmt.Errorf("loading external config: %w", err)
 	}
-	tracker.Record("config", boot.StatusOK, time.Since(start), "")
+	cpuDetail, err := enforceCPUCount(cpuRoot, config.CPUs)
+	if err != nil {
+		tracker.Record("config", boot.StatusFailed, time.Since(start), err.Error())
+		return err
+	}
+	log.Printf("Config CPU count enforced: %s", cpuDetail)
+	ramDetail, err := enforceRAMSize(memmapRoot, config.Memory)
+	if err != nil {
+		tracker.Record("config", boot.StatusFailed, time.Since(start), err.Error())
+		return err
+	}
+	log.Printf("Config RAM size enforced: %s", ramDetail)
+	tracker.Record("config", boot.StatusOK, time.Since(start), cpuDetail+", "+ramDetail)
 
 	// 2. Network
 	start = time.Now()
@@ -99,6 +107,15 @@ func run(ctx context.Context, invocation invocation) error {
 		return fmt.Errorf("network configuration failed: %w", err)
 	}
 	tracker.Record(boot.StageNetwork, boot.StatusOK, time.Since(start), networkDetail)
+
+	start = time.Now()
+	log.Println("Waiting for authenticated UTC")
+	timeDetail, err := anchorGuestClock(ctx)
+	if err != nil {
+		tracker.Record(boot.StageTime, boot.StatusFailed, time.Since(start), err.Error())
+		return err
+	}
+	tracker.Record(boot.StageTime, boot.StatusOK, time.Since(start), timeDetail)
 
 	// 3. Identity
 	start = time.Now()
@@ -116,66 +133,26 @@ func run(ctx context.Context, invocation invocation) error {
 	// 4. CPU attestation
 	start = time.Now()
 	log.Println("Fetching CPU attestation")
-	cpuAtt, err := fetchCPUAttestation(nodeID, config.ShimCfg)
-	if err == nil {
-		err = writeAttestationDoc(cpuAtt.V2Doc)
-	}
+	cpuAtt, err := fetchCPUAttestation(nodeID.Domain, config.ShimCfg)
 	if err != nil {
 		tracker.Record("cpu-attestation", boot.StatusFailed, time.Since(start), err.Error())
 		return err
 	}
-	collateralRequest, err := writeCollateralRequest(boot.CollateralRequestPath, cpuAtt.Document, externalConfig.Metadata)
+	collateralRequest, err := writeCollateralRequest(boot.CollateralRequestPath, cpuAtt, externalConfig.Metadata, boot.ConfigPath, config.CVMVersion, config.Security.IncludeConfigInAttestation)
 	if err != nil {
 		tracker.Record("cpu-attestation", boot.StatusFailed, time.Since(start), err.Error())
 		return err
 	}
-	tracker.Record("cpu-attestation", boot.StatusOK, time.Since(start), string(cpuAtt.V2Doc.Format))
+	tracker.Record("cpu-attestation", boot.StatusOK, time.Since(start), "")
 
-	// 5. GPU attestation
-	start = time.Now()
-	gpuCount := config.GPUs
-	if err := validateGPUAttestationBootstrap(boot.NVIDIABootstrapStatusPath, config); err != nil {
-		wrapped := fmt.Errorf("NVIDIA bootstrap status: %w", err)
-		tracker.Record("gpu-attestation", boot.StatusFailed, time.Since(start), wrapped.Error())
-		return wrapped
-	}
-	var gpuArch string
-	if gpuCount > 0 {
-		deviceIDs, err := nvidia.GPUDeviceIDs()
-		if err == nil {
-			gpuArch, err = validateGPUSecurity(deviceIDs, gpuCount, config.Security.AllowUnencryptedNVLink)
-		}
-		if err != nil {
-			if readyErr := setGPUReadyState(false); readyErr != nil {
-				log.Printf("WARNING: failed to disable GPU ready state: %v", readyErr)
-			}
-			tracker.Record("gpu-attestation", boot.StatusFailed, time.Since(start), err.Error())
-			return err
-		}
-	}
-	if gpuCount > 0 && config.ShimCfg.DummyAttestation {
-		log.Printf("Skipping GPU attestation for %d GPUs (dummy-attestation mode)", gpuCount)
-		if err := setGPUReadyState(true); err != nil {
-			log.Printf("Warning: failed to set GPU ready state: %v", err)
-		}
-		tracker.Record("gpu-attestation", boot.StatusSkipped, time.Since(start), fmt.Sprintf("%d GPUs (dummy)", gpuCount))
-	} else if gpuCount > 0 {
-		log.Printf("Verifying GPU attestation (%d GPUs)", gpuCount)
-		var err error
-		_, err = verifyGPUAttestation(gpuCount, gpuArch)
-		if err != nil {
-			tracker.Record("gpu-attestation", boot.StatusFailed, time.Since(start), err.Error())
-			return err
-		}
-		tracker.Record("gpu-attestation", boot.StatusOK, time.Since(start), fmt.Sprintf("%d GPUs", gpuCount))
-	} else {
-		tracker.Record("gpu-attestation", boot.StatusSkipped, time.Since(start), "no GPUs")
+	if err := attestGPU(config, tracker.Record); err != nil {
+		return err
 	}
 
 	// 6. Certificate
 	start = time.Now()
 	log.Println("Obtaining TLS certificate")
-	if err := obtainCertificate(nodeID, cpuAtt.V2Doc, config.ShimCfg, externalConfig); err != nil {
+	if err := obtainCertificate(nodeID, config.ShimCfg, externalConfig); err != nil {
 		tracker.Record("certificate", boot.StatusFailed, time.Since(start), err.Error())
 		return fmt.Errorf("certificate acquisition failed: %w", err)
 	}
@@ -183,7 +160,7 @@ func run(ctx context.Context, invocation invocation) error {
 
 	// 7. Resolve declared secrets and hand workload values to the container manager.
 	start = time.Now()
-	secretDetail, err := prepareSecretHandoff(ctx, config, externalConfig, secretHandoff, invocation.configHash, invocation.debug,
+	secretDetail, err := prepareSecretHandoff(ctx, config, externalConfig, secretHandoff, configHash, runtimeconfig.HoldsDebugToolbox(config),
 		func(ctx context.Context, names []string) (map[string]string, error) {
 			return fetchKeyserverSecrets(ctx, config, externalConfig, nodeID, collateralRequest, names)
 		})
@@ -221,11 +198,4 @@ func run(ctx context.Context, invocation invocation) error {
 	tracker.Record(boot.StageVolumes, boot.StatusOK, time.Since(start), "")
 
 	return nil
-}
-
-func validateGPUAttestationBootstrap(path string, config *Config) error {
-	if config == nil || config.ShimCfg == nil {
-		return fmt.Errorf("GPU attestation config is incomplete")
-	}
-	return nvidia.ValidateBootstrapStatus(path, config.GPUs)
 }

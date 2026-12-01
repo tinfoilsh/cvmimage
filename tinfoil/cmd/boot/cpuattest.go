@@ -2,64 +2,34 @@ package main
 
 import (
 	"crypto/ecdsa"
-	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 
-	envelope "github.com/tinfoilsh/tinfoil-go/document"
-
-	verifier "tinfoil/internal/legacy"
+	wire "github.com/tinfoilsh/tinfoil-go/collaterals"
+	configendorsement "github.com/tinfoilsh/tinfoil-go/endorsement/config"
+	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
 
 	"tinfoil/internal/attestation"
 	"tinfoil/internal/attestationmaterial"
-	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
 	tlsutil "tinfoil/internal/tls"
 )
 
-type CPUAttestation struct {
-	Document json.RawMessage
-	V2Doc    *verifier.Document
-}
+// runtimeDigestSeparator joins a runtime version and its manifest digest.
+const runtimeDigestSeparator = "@sha256:"
 
-func fetchCPUAttestation(id *NodeIdentity, shimCfg *shimconfig.Config) (*CPUAttestation, error) {
-	aBody := id.attestationBody()
-	log.Printf("Attestation body: tls_fp=%x hpke=%x", aBody.TLSKeyFP, aBody.HPKEKey)
-	userData := aBody.V2ReportData()
-
-	if id.Domain == "localhost" || shimCfg.DummyAttestation {
-		log.Println("Using dummy attestation report")
-		return &CPUAttestation{
-			V2Doc: attestation.DummyReport(userData),
-		}, nil
+func fetchCPUAttestation(domain string, shimCfg *shimconfig.Config) (json.RawMessage, error) {
+	if domain == "localhost" || shimCfg.DummyAttestation {
+		return nil, nil
 	}
-
-	log.Println("Fetching hardware attestation report")
-	rawReport, platform, err := attestation.Report(userData)
+	nonce, err := envelope.RandomNonce()
 	if err != nil {
-		return nil, fmt.Errorf("fetching attestation report: %w", err)
-	}
-
-	v2Doc, err := attestation.V2Document(rawReport, platform)
-	if err != nil {
-		return nil, fmt.Errorf("building V2 document: %w", err)
-	}
-
-	nonce := make([]byte, envelope.NonceSize)
-	if _, err := rand.Read(nonce); err != nil {
 		return nil, fmt.Errorf("generating collateral nonce: %w", err)
 	}
-	document, err := attestation.BuildAttestation(nil, nonce, nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("building collateral document: %w", err)
-	}
-
-	return &CPUAttestation{
-		Document: document,
-		V2Doc:    v2Doc,
-	}, nil
+	return attestation.BuildAttestation(nil, nonce, nil, wire.Response{Format: wire.FormatV3})
 }
 
 func (id *NodeIdentity) attestationBody() attestation.Identity {
@@ -72,27 +42,38 @@ func (id *NodeIdentity) attestationBody() attestation.Identity {
 	}
 }
 
-func writeAttestationDoc(att *verifier.Document) error {
-	data, err := json.Marshal(att)
-	if err != nil {
-		return fmt.Errorf("marshaling attestation document: %w", err)
-	}
-	if err := os.WriteFile(boot.AttestationPath, data, 0644); err != nil {
-		return fmt.Errorf("writing attestation document: %w", err)
-	}
-	log.Println("V2 attestation document written to ramdisk")
-	return nil
-}
-
-func writeCollateralRequest(path string, document json.RawMessage, metadata shimconfig.Metadata) (attestationmaterial.Request, error) {
+func writeCollateralRequest(path string, document json.RawMessage, metadata shimconfig.Metadata, configPath, cvmVersion string, configInAttestation bool) (attestationmaterial.Request, error) {
 	if len(document) == 0 {
 		return attestationmaterial.Request{}, nil
 	}
 	request := attestationmaterial.Request{
-		Version:  attestationmaterial.RequestVersionDocument,
-		Document: document,
-		Repo:     metadata.Repo,
-		Tag:      metadata.Tag,
+		Version: attestationmaterial.RequestVersionDocument, Document: document,
+		Profile: wire.FormatV3, Repo: metadata.Repo, Tag: metadata.Tag, Digest: metadata.Digest,
+	}
+	switch metadata.ConfigSource {
+	case "":
+	case shimconfig.SourceLocal:
+		request.Repo, request.Tag, request.Digest = "", "", ""
+		config, err := os.ReadFile(configPath)
+		if err != nil {
+			return attestationmaterial.Request{}, fmt.Errorf("reading local config: %w", err)
+		}
+		runtime, err := configendorsement.RuntimeFromPin(cvmVersion)
+		if err != nil {
+			return attestationmaterial.Request{}, err
+		}
+		// A config that the attestation carries is sent whole, so that the
+		// response can hold the builds it requires for its containers.
+		policy := Config{CVMVersion: runtime.Tag}
+		if policy.DigestOnlyAttestation() && !configInAttestation {
+			digest := sha256.Sum256(config)
+			request.Digest = hex.EncodeToString(digest[:])
+			request.Runtime = runtime.Tag + runtimeDigestSeparator + runtime.Digest
+		} else {
+			request.Config = config
+		}
+	default:
+		return attestationmaterial.Request{}, fmt.Errorf("unsupported config source %q", metadata.ConfigSource)
 	}
 	if err := request.Validate(); err != nil {
 		return attestationmaterial.Request{}, err

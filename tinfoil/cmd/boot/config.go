@@ -10,7 +10,9 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
+	"tinfoil/internal/containernet"
 	"tinfoil/internal/device"
+	"tinfoil/internal/kernelcmdline"
 	"tinfoil/internal/runtimeconfig"
 )
 
@@ -49,6 +51,9 @@ func validateExternalNetwork(config *shimconfig.ExternalNetworkConfig) error {
 	if prefix.Bits() > 30 {
 		return fmt.Errorf("IPv4 prefix /%d has no distinct guest and gateway addresses", prefix.Bits())
 	}
+	if prefix.Overlaps(netip.MustParsePrefix(containernet.PolicyAliasCIDR)) {
+		return fmt.Errorf("external network overlaps reserved policy alias range %s", containernet.PolicyAliasCIDR)
+	}
 	gateway, err := netip.ParseAddr(config.Gateway)
 	if err != nil || !gateway.Is4() {
 		return fmt.Errorf("invalid IPv4 gateway %q", config.Gateway)
@@ -79,54 +84,76 @@ func ipv4Broadcast(prefix netip.Prefix) netip.Addr {
 	return netip.AddrFrom4(broadcast)
 }
 
-// loadAndVerifyConfig reads the config from disk and verifies its hash
-func loadAndVerifyConfig(expectedHash string, debug bool) (*Config, error) {
+// loadConfig verifies the launch hash unless the kernel explicitly opts out of CC.
+func loadConfig() (*Config, string, error) {
+	cmdline, err := kernelcmdline.Read()
+	if err != nil {
+		return nil, "", err
+	}
 	configDiskPath, err := device.ConfigDisk()
 	if err != nil {
-		return nil, fmt.Errorf("finding config disk: %w", err)
+		return nil, "", fmt.Errorf("finding config disk: %w", err)
 	}
-
-	configData, err := readDiskPayload(configDiskPath, maxDiskPayloadBytes)
+	config, actualHash, err := loadMeasuredConfig(configDiskPath, boot.ConfigPath, measuredConfigHash, cmdline.NonCC)
 	if err != nil {
-		return nil, fmt.Errorf("reading config disk: %w", err)
-	}
-
-	// Verify hash against kernel cmdline
-	if expectedHash == "" {
-		return nil, fmt.Errorf("getting expected config hash: parameter tinfoil-config-hash not found in cmdline")
-	}
-	if !hexHashPattern.MatchString(expectedHash) {
-		return nil, fmt.Errorf("invalid config hash format in cmdline: %s", expectedHash)
-	}
-
-	actualHash := sha256Hash(configData)
-	if expectedHash != actualHash { // Public values: no constant time comparison
-		return nil, fmt.Errorf("config hash mismatch: expected %s, got %s", expectedHash, actualHash)
-	}
-	log.Printf("Config hash verified: %s", actualHash)
-
-	// Write verified config to ramdisk
-	if err := os.WriteFile(boot.ConfigPath, configData, 0644); err != nil {
-		return nil, fmt.Errorf("writing config to ramdisk: %w", err)
-	}
-
-	config, err := runtimeconfig.Decode(configData, debug)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := validateGPUCount(config.GPUs); err != nil {
-		return nil, err
-	}
-	if err := validateModelCount(len(config.Models)); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	if err := loadExternalConfig(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	return config, nil
+	return config, actualHash, nil
+}
+
+// loadMeasuredConfig reads the config from its disk, checks the bytes against
+// the hash the host committed to at launch unless nonCC, writes them to
+// installPath and decodes them.
+func loadMeasuredConfig(diskPath, installPath string, launchHash func() (string, error), nonCC bool) (*Config, string, error) {
+	configData, err := readDiskPayload(diskPath, maxDiskPayloadBytes)
+	if err != nil {
+		return nil, "", fmt.Errorf("reading config disk: %w", err)
+	}
+
+	actualHash := sha256Hash(configData)
+	if !nonCC {
+		// Verify hash against the value the host committed to at launch
+		expectedHash, err := launchHash()
+		if err != nil {
+			return nil, "", err
+		}
+		if !hexHashPattern.MatchString(expectedHash) {
+			return nil, "", fmt.Errorf("invalid launch config hash: %s", expectedHash)
+		}
+		if expectedHash != actualHash { // Public values: no constant time comparison
+			return nil, "", fmt.Errorf("config hash mismatch: expected %s, got %s", expectedHash, actualHash)
+		}
+		log.Printf("Config hash verified: %s", actualHash)
+	} else {
+		log.Println("Non-CC boot: config hash verification and hardware attestation are disabled")
+	}
+
+	// Write config to ramdisk
+	if err := os.WriteFile(installPath, configData, 0644); err != nil {
+		return nil, "", fmt.Errorf("writing config to ramdisk: %w", err)
+	}
+
+	config, _, err := runtimeconfig.DecodeMeasured(configData)
+	if err != nil {
+		return nil, "", err
+	}
+	if nonCC {
+		config.ShimCfg.DummyAttestation = true
+	}
+
+	if err := validateGPUCount(config.GPUs); err != nil {
+		return nil, "", err
+	}
+	if err := validateModelCount(len(config.Models)); err != nil {
+		return nil, "", err
+	}
+
+	return config, actualHash, nil
 }
 
 func loadExternalConfig() error {

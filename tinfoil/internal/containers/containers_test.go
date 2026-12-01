@@ -1,8 +1,12 @@
 package containers
 
 import (
+	"context"
+	"errors"
+	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +15,7 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
+	"tinfoil/internal/configtest"
 	"tinfoil/internal/containernet"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/secretstore"
@@ -48,8 +53,8 @@ func TestAttestedKeyMountsAreExclusiveReadOnly(t *testing.T) {
 }
 
 func TestAttestationSocketRequiresExplicitGrant(t *testing.T) {
-	config, err := runtimeconfig.Decode([]byte(`
-cvm-version: 0.14.11
+	config, err := runtimeconfig.Decode(configtest.JSON(t, `
+cvm-version: `+configtest.CVMVersion+`
 shim:
   upstream-container: granted
   upstream-port: 8000
@@ -107,52 +112,6 @@ func TestOnlyOptedInSSHBecomesDirect(t *testing.T) {
 			app := host.PortBindings[dockernetwork.MustParsePort("3000/tcp")][0]
 			if ssh.HostIP.IsValid() == test.direct || app.HostIP.String() != containernet.PublishedHostIP {
 				t.Fatalf("wrong exposure: ssh=%+v app=%+v", ssh, app)
-			}
-		})
-	}
-}
-
-func TestParseGPUs(t *testing.T) {
-	tests := []struct {
-		name      string
-		input     interface{}
-		wantNil   bool
-		wantCount int
-		wantIDs   []string
-	}{
-		{"nil", nil, true, 0, nil},
-		{"false", false, true, 0, nil},
-		{"true", true, false, -1, nil},
-		{"all", "all", false, -1, nil},
-		{"specific ids", "0,1,2", false, 0, []string{"0", "1", "2"}},
-		{"int count", 4, false, 4, nil},
-		{"float count", float64(8), false, 8, nil},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req := parseGPUs(tt.input)
-			if tt.wantNil {
-				if req != nil {
-					t.Fatalf("expected nil, got %+v", req)
-				}
-				return
-			}
-			if req == nil {
-				t.Fatal("expected non-nil DeviceRequest")
-			}
-			if req.Count != tt.wantCount {
-				t.Errorf("count: got %d, want %d", req.Count, tt.wantCount)
-			}
-			if tt.wantIDs != nil {
-				if len(req.DeviceIDs) != len(tt.wantIDs) {
-					t.Fatalf("device IDs: got %v, want %v", req.DeviceIDs, tt.wantIDs)
-				}
-				for i, id := range req.DeviceIDs {
-					if id != tt.wantIDs[i] {
-						t.Errorf("device ID[%d]: got %q, want %q", i, id, tt.wantIDs[i])
-					}
-				}
 			}
 		})
 	}
@@ -276,6 +235,76 @@ func TestNetworkCreateOptionsStaticShimNet(t *testing.T) {
 	}
 	if got := opts.IPAM.Config[0].Gateway.String(); got != containernet.ShimNetGatewayIP {
 		t.Errorf("gateway: got %q, want %q", got, containernet.ShimNetGatewayIP)
+	}
+	if !opts.Internal {
+		t.Error("shim-net must be an internal network")
+	}
+	if networkCreateOptions("web").Internal {
+		t.Error("declared networks must stay routable for published ports and egress policy")
+	}
+}
+
+func TestBuildContainerCreateSpec_KeepsContainerLogsOnlyInDebugMode(t *testing.T) {
+	cfg := &Config{ShimCfg: &shimconfig.Config{UpstreamContainer: "model"}}
+	for _, c := range []Container{
+		{Name: "model", Image: "example.invalid/app"},
+		{Name: "admin", Image: "example.invalid/admin", CVMAdmin: true},
+	} {
+		_, host, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+		if err != nil {
+			t.Fatalf("%s: buildContainerCreateSpec: %v", c.Name, err)
+		}
+		if host.LogConfig.Type != "none" {
+			t.Errorf("%s: log driver = %q, want none outside debug mode", c.Name, host.LogConfig.Type)
+		}
+
+		_, host, _, _, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, true)
+		if err != nil {
+			t.Fatalf("%s: buildContainerCreateSpec in debug mode: %v", c.Name, err)
+		}
+		if host.LogConfig.Type != "" || len(host.LogConfig.Config) != 0 {
+			t.Errorf("%s: debug log config = %+v, want Docker's default", c.Name, host.LogConfig)
+		}
+	}
+}
+
+func TestBuildContainerCreateSpec_ResolverFollowsEgress(t *testing.T) {
+	cfg := &Config{
+		ShimCfg: &shimconfig.Config{UpstreamContainer: "model"},
+		Networks: map[string]*NetworkSpec{
+			"ipc":     {Egress: "closed"},
+			"control": {Egress: "allowlist"},
+			"web":     {Egress: "open"},
+		},
+	}
+	tests := []struct {
+		name      string
+		container string
+		networks  []string
+		isolated  bool
+	}{
+		{"shim upstream only", "model", nil, true},
+		{"closed network", "worker", []string{"ipc"}, true},
+		{"shim upstream on a closed network", "model", []string{"ipc"}, true},
+		{"allowlist network", "worker", []string{"control"}, false},
+		{"open network", "worker", []string{"web"}, false},
+		{"closed and open networks", "worker", []string{"ipc", "web"}, false},
+		{"no network", "worker", nil, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c := Container{Name: test.container, Image: "example.invalid/app", Networks: test.networks}
+			_, host, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+			if err != nil {
+				t.Fatalf("buildContainerCreateSpec: %v", err)
+			}
+			if got := slices.Equal(host.DNS, []netip.Addr{noEgressResolver}); got != test.isolated {
+				t.Fatalf("DNS = %v, isolated resolver = %t, want %t", host.DNS, got, test.isolated)
+			}
+			if !test.isolated && len(host.DNS) != 0 {
+				t.Fatalf("DNS = %v, want the engine default", host.DNS)
+			}
+		})
 	}
 }
 
@@ -536,5 +565,64 @@ func TestNonAdminSSHServiceGetsOnlyDeclaredExposure(t *testing.T) {
 	private := host.PortBindings[dockernetwork.MustParsePort("8080/tcp")][0]
 	if direct.HostIP.IsValid() || direct.HostPort != "22" || private.HostIP.String() != containernet.PublishedHostIP {
 		t.Fatalf("wrong exposure: direct=%+v private=%+v", direct, private)
+	}
+}
+
+func TestPullImagesInOrder_PullsEachImageOnceAndOneAtATime(t *testing.T) {
+	const pullTime = 5 * time.Millisecond
+	var mu sync.Mutex
+	var pulled []string
+	running, mostRunning := 0, 0
+	images := []string{"model", "speech", "model", "broken", "speech", "model", "broken"}
+	pulls := pullImagesInOrder(context.Background(), images, func(_ context.Context, image string) error {
+		mu.Lock()
+		pulled = append(pulled, image)
+		running++
+		mostRunning = max(mostRunning, running)
+		mu.Unlock()
+		time.Sleep(pullTime)
+		mu.Lock()
+		running--
+		mu.Unlock()
+		if image == "broken" {
+			return errors.New("pull failed")
+		}
+		return nil
+	})
+
+	errs := make([]error, len(images))
+	var wg sync.WaitGroup
+	for i, image := range images {
+		wg.Go(func() { errs[i] = pulls.Wait(context.Background(), image) })
+	}
+	wg.Wait()
+
+	if want := []string{"model", "speech", "broken"}; !slices.Equal(pulled, want) {
+		t.Errorf("pulled %v, want each image once in listed order %v", pulled, want)
+	}
+	if mostRunning != 1 {
+		t.Errorf("%d pulls ran at once, want one at a time", mostRunning)
+	}
+	for i, image := range images {
+		if failed := errs[i] != nil; failed != (image == "broken") {
+			t.Errorf("container %d on %s: err = %v", i, image, errs[i])
+		}
+	}
+}
+
+func TestImagePullsWait_EndsWhenTheLaunchIsCancelled(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	pulls := pullImagesInOrder(context.Background(), []string{"model"}, func(context.Context, string) error {
+		<-release
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := pulls.Wait(ctx, "model"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Wait = %v, want context.Canceled", err)
+	}
+	if err := pulls.Wait(context.Background(), "other"); err == nil {
+		t.Error("Wait for an image that was never queued must fail")
 	}
 }

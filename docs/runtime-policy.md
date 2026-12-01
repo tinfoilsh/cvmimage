@@ -145,12 +145,25 @@ keys to it, and bind SSH authorization to an owner-controlled source.
 
 ## Ordinary workloads
 
+Container egress permits TCP to the reserved virtual-peer range `10.254.0.0/24`
+on open networks; allowlisted networks require each destination to be listed.
+Closed networks and other private destinations stay blocked. Guest subnets may
+not overlap the range, and alias traffic cannot terminate at CVM services or use
+in-guest DNAT. The outer host must enforce bindings and block unbound aliases
+and host-local delivery. The CVM cannot verify external NAT destinations, so
+peer authentication remains required.
+
 A container may publish TCP ports with `ports: ["<host>:<container>"]`, which
 requires an attached network for Docker to translate onto, a host port no other
 container claims, and one the CVM does not listen on itself (443, 80, and the
 debug toolbox's 2222). The measurement says nothing about the published service's
 own integrity or confidentiality; keeping it free of runtime vulnerabilities
 is the deployer's job.
+
+A container resolves names outside the CVM only when one of its networks has
+`egress: allowlist` or `egress: open`. With only closed networks, including the
+implicit shim channel, it still resolves the containers that share its
+networks, and every other lookup fails immediately without leaving the CVM.
 
 Every container image must be an OCI reference containing an immutable digest,
 including in measured debug mode. The container manager pulls that exact
@@ -163,6 +176,8 @@ granted models outside the shared public ramdisk and the container manager
 binds each model read-only at `/tinfoil/models/<name>` only in the named
 containers. Ungranted plaintext model packs retain the legacy shared layout
 for compatibility; adding a grant moves them to the isolated layout.
+
+Docker keeps no container output outside debug mode: containers use the `none` logging driver, so `docker logs` fails instead of printing, and nothing a workload prints is stored in the CVM. In debug mode Docker keeps all of it, without a size limit, on the CVM's RAM disk beside images and the runtime's state.
 
 ## Locked storage volumes
 

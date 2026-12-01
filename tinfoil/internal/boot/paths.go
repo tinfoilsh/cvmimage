@@ -6,8 +6,7 @@ const (
 	PrivateDir = RamdiskDir + "/private"
 
 	// Public — mounted read-only into containers as /tinfoil.
-	ConfigPath          = PublicDir + "/config.yml"
-	AttestationPath     = PublicDir + "/attestation.json"
+	ConfigPath          = PublicDir + "/config.json"
 	AttestationMount    = PublicDir + "/attestation.sock"
 	ContainerStatusPath = PublicDir + "/container-status.json"
 	PublicModelsDir     = PublicDir + "/models"
@@ -26,11 +25,11 @@ const (
 	TLSKeyPath            = TLSDir + "/key.pem"
 	HPKEKeyPath           = PrivateDir + "/hpke_key.json"
 	CollateralRequestPath = PrivateDir + "/collateral-request.json"
-	ShimConfigPath        = PrivateDir + "/shim.yml"
-	EgressConfigPath      = PrivateDir + "/egress.yml"
-	ExternalConfigPath    = PrivateDir + "/external-config.yml"
+	ShimConfigPath        = PrivateDir + "/shim.json"
+	EgressConfigPath      = PrivateDir + "/egress.json"
+	ExternalConfigPath    = PrivateDir + "/external-config.json"
 	PrivateModelsDir      = PrivateDir + "/models"
-	RuntimeConfigPath     = PrivateDir + "/runtime-config.yml"
+	RuntimeConfigPath     = PrivateDir + "/runtime-config.json"
 	RuntimeBootedPath     = PrivateDir + "/runtime-booted"
 	DockerConfigDir       = PrivateDir + "/docker-config"
 	DockerConfigPath      = DockerConfigDir + "/config.json"
@@ -47,6 +46,7 @@ const (
 	VolumeSocketName          = "control.sock"
 	SealRegisterPath          = "/sys/devices/virtual/misc/tdx_guest/measurements/rtmr3:sha384"
 	ContainersReadyPath       = "/run/tinfoil/containers.ready"
+	TimeRelayURL              = "https://atc.tinfoil.sh"
 	ShimPIDPath               = "/run/tinfoil/pids/tinfoil-shim.pid"
 	EgressPIDPath             = "/run/tinfoil/pids/tinfoil-egress.pid"
 

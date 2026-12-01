@@ -1,4 +1,4 @@
-{ pkgs }:
+{ pkgs, gpuSupport }:
 
 let
   commonEnv.GOTOOLCHAIN = "local";
@@ -11,10 +11,10 @@ let
   # Pin the Go toolchain explicitly; bump this together with the src hash
   # whenever the toolchain needs an update.
   upstreamGo = pkgs.go_1_27.overrideAttrs (old: {
-    version = "1.27.3";
+    version = "1.27.4";
     src = pkgs.fetchurl {
-      url = "https://go.dev/dl/go1.27.3.src.tar.gz";
-      hash = "sha256-bndJA1zzYPBrJXXRYup535/ajvZxiJ5cN1+OUHd/Jrs=";
+      url = "https://go.dev/dl/go1.27.4.src.tar.gz";
+      hash = "sha256-c8+4VxrsDAEXdofbhxY9Rqog6XeWcncokaoXZU2aYJk=";
     };
     patches = builtins.filter (
       patch:
@@ -30,17 +30,18 @@ let
   }
   // commonEnv;
   cgoBase = {
-    env = cgoEnv;
+    env = if gpuSupport then cgoEnv else commonEnv // { CGO_ENABLED = "0"; };
   };
 
   common = {
     version = "0";
     src = pkgs.lib.cleanSource ../tinfoil;
-    vendorHash = "sha256-k5Rw8wHO8vDIdW1dE6Yd3CDpcF7nWiXAZhy98MIgIqo=";
+    vendorHash = "sha256-A0QodT/gRbtkh7/9tOQOOIWipeoeQ6tCxC02/z/1r4U=";
     ldflags = [
       "-s"
       "-w"
     ];
+    tags = pkgs.lib.optional gpuSupport "tinfoil_gpu";
     allowedReferences = [ ];
     doCheck = false;
   };
@@ -51,7 +52,7 @@ let
       common
       // cgoBase
       // {
-        ldflags = common.ldflags ++ [
+        ldflags = common.ldflags ++ pkgs.lib.optionals gpuSupport [
           "-linkmode=external"
           "-extldflags=-Wl,--build-id=none,--dynamic-linker=/lib64/ld-linux-x86-64.so.2"
         ];
@@ -80,7 +81,7 @@ let
   debugPID1 = buildCgoCommand {
     pname = "tinfoil-debug-pid1";
     subPackages = [ "cmd/pid1" ];
-    tags = [ "tinfoil_debug_image" ];
+    tags = common.tags ++ [ "tinfoil_debug_image" ];
     postInstall = ''
       mv "$out/bin/pid1" "$out/bin/tinfoil-pid1"
     '';
@@ -91,6 +92,7 @@ let
     // {
       pname = "tinfoil-initrd";
       subPackages = [ "cmd/initrd" ];
+      tags = [ ];
       env = commonEnv // {
         CGO_ENABLED = "0";
       };
@@ -115,15 +117,30 @@ let
     src = checkSource;
     sourceRoot = "source/tinfoil";
     inherit (common) vendorHash;
-    inherit (cgoBase) env;
+    env = cgoEnv;
     doCheck = true;
     buildPhase = "true";
     checkPhase = ''
       runHook preCheck
-      go test ./...
-      go test -race ./cmd/pid1 ./internal/boot/... ./internal/nvml
-      go test -tags=tinfoil_debug_image ./cmd/pid1
-      go vet ./...
+      for tags in "" tinfoil_gpu; do
+        go test -tags="$tags" ./...
+        go test -race -tags="$tags" ./cmd/pid1 ./internal/boot/...
+        go test -tags="tinfoil_debug_image,$tags" ./cmd/pid1
+        go vet -tags="$tags" ./...
+      done
+      go test -race -tags=tinfoil_gpu ./internal/nvml
+      if go list -deps ./cmd/... | grep -E '/(nvml|nvidia)$'; then
+        echo "CPU runtime includes GPU dependencies" >&2
+        exit 1
+      fi
+      # The runtime reads JSON only: no command may link a YAML parser.
+      for tags in "" tinfoil_gpu; do
+        deps="$(go list -deps -tags="$tags" ./cmd/...)"
+        if grep -i yaml <<<"$deps"; then
+          echo "runtime links a YAML parser" >&2
+          exit 1
+        fi
+      done
       runHook postCheck
     '';
     installPhase = "touch $out";

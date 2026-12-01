@@ -4,12 +4,45 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	wire "github.com/tinfoilsh/tinfoil-go/collaterals"
-	"github.com/tinfoilsh/tinfoil-go/document/collateral"
+	"github.com/tinfoilsh/tinfoil-go/verify/document/collateral"
 )
+
+func TestMaintenanceRefreshesWithoutAttestationTraffic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var calls atomic.Int32
+		cache := NewCache(Request{}, fetchFunc(func(context.Context, Request) (wire.Response, error) {
+			if calls.Add(1) == 2 {
+				return wire.Response{}, errors.New("temporary outage")
+			}
+			return response(time.Now().Add(time.Hour), "entry"), nil
+		}))
+		go cache.Maintain(ctx)
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Fatal("private maintenance did not fetch initial evidence")
+		}
+		time.Sleep(time.Hour / 2)
+		synctest.Wait()
+		if calls.Load() != 2 {
+			t.Fatal("idle deployment did not refresh before expiry")
+		}
+		time.Sleep(retryAfter)
+		synctest.Wait()
+		if calls.Load() != 3 {
+			t.Fatal("idle deployment did not retry the failed refresh")
+		}
+		cancel()
+		synctest.Wait()
+	})
+}
 
 type fetchFunc func(context.Context, Request) (wire.Response, error)
 
@@ -20,9 +53,11 @@ func (f fetchFunc) Fetch(ctx context.Context, request Request) (wire.Response, e
 func TestCacheFetchesLazily(t *testing.T) {
 	now := time.Now()
 	calls := 0
-	cache := NewCache(Request{Repo: "repo"}, fetchFunc(func(_ context.Context, _ Request) (wire.Response, error) {
+	cache := NewCache(Request{Profile: wire.FormatV3, Repo: "repo"}, fetchFunc(func(_ context.Context, _ Request) (wire.Response, error) {
 		calls++
-		return response(now.Add(48*time.Hour), "first"), nil
+		result := response(now.Add(48*time.Hour), "first")
+		result.Format = wire.FormatV3
+		return result, nil
 	}))
 	cache.now = func() time.Time { return now }
 
@@ -30,17 +65,17 @@ func TestCacheFetchesLazily(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 || len(got) != 1 || got[0].ID != "first" {
+	if calls != 1 || got.Format != wire.FormatV3 || len(got.Collateral) != 1 || got.Collateral[0].ID != "first" {
 		t.Fatalf("calls=%d collateral=%v", calls, got)
 	}
-	got[0].Data[0] = 'X'
-	got[0].Subjects[0] = "changed"
+	got.Collateral[0].Data[0] = 'X'
+	got.Collateral[0].Subjects[0] = "changed"
 	got, err = cache.Current(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 || string(got[0].Data) != `{"value":true}` || got[0].Subjects[0] != "subject" {
-		t.Fatalf("cache was not reused safely: calls=%d collateral=%s", calls, got[0].Data)
+	if calls != 1 || string(got.Collateral[0].Data) != `{"value":true}` || got.Collateral[0].Subjects[0] != "subject" {
+		t.Fatalf("cache was not reused safely: calls=%d collateral=%s", calls, got.Collateral[0].Data)
 	}
 }
 
@@ -113,7 +148,7 @@ func TestCacheFailsClosedAfterExpiry(t *testing.T) {
 
 func response(expiresAt time.Time, id string) wire.Response {
 	return wire.Response{
-		Format:    wire.FormatV2,
+		Format:    wire.FormatV3,
 		ExpiresAt: expiresAt,
 		Collateral: []collateral.Entry{{
 			ID:       id,

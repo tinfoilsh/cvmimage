@@ -4,49 +4,35 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
+
+	wire "github.com/tinfoilsh/tinfoil-go/collaterals"
 	"tinfoil/internal/attestationmaterial"
 )
 
 func TestLoadCollateralRequest(t *testing.T) {
-	want := attestationmaterial.Request{
-		Repo:     "tinfoilsh/workload",
-		Tag:      "v1",
-		Version:  attestationmaterial.RequestVersionDocument,
-		Document: json.RawMessage(`{}`),
-	}
-	got, err := loadCollateralRequest(writeCollateralRequestArtifact(t, want))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("request = %#v, want %#v", got, want)
-	}
-}
-
-func TestLoadCollateralRequestRejectsIncompleteArtifact(t *testing.T) {
-	for name, request := range map[string]attestationmaterial.Request{
-		"empty":            {},
-		"missing document": {Version: attestationmaterial.RequestVersionDocument, Repo: "repo"},
-		"missing repo":     {Version: attestationmaterial.RequestVersionDocument, Document: json.RawMessage(`{}`)},
+	for _, want := range []attestationmaterial.Request{
+		{Version: attestationmaterial.RequestVersionDocument, Profile: wire.FormatV3, Document: json.RawMessage(`{}`), Repo: "org/project", Tag: "v1", Digest: strings.Repeat("a", 64)},
+		{Version: attestationmaterial.RequestVersionDocument, Profile: wire.FormatV3, Document: json.RawMessage(`{}`), Config: []byte("config\r\n")},
 	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := loadCollateralRequest(writeCollateralRequestArtifact(t, request)); err == nil {
-				t.Fatal("incomplete collateral request accepted")
-			}
-		})
+		data, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := t.TempDir() + "/collateral-request.json"
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := loadCollateralRequest(path)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("request = %#v, error = %v", got, err)
+		}
+		if err := os.WriteFile(path, []byte(`{"version":1,"platform":"tdx","quote_base64":"quote"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadCollateralRequest(path); err == nil {
+			t.Fatal("raw collateral request accepted")
+		}
 	}
-}
-
-func writeCollateralRequestArtifact(t *testing.T, request attestationmaterial.Request) string {
-	t.Helper()
-	data, err := json.Marshal(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := t.TempDir() + "/collateral-request.json"
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	return path
 }

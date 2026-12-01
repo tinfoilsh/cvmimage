@@ -6,22 +6,23 @@
 package attestation
 
 import (
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	sevabi "github.com/google/go-sev-guest/abi"
 	sevclient "github.com/google/go-sev-guest/client"
 	tdxclient "github.com/google/go-tdx-guest/client"
-	envelope "github.com/tinfoilsh/tinfoil-go/document"
-	"github.com/tinfoilsh/tinfoil-go/document/collateral"
+	sharedconfig "github.com/tinfoilsh/tinfoil-config"
+	wire "github.com/tinfoilsh/tinfoil-go/collaterals"
+	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
+	"github.com/tinfoilsh/tinfoil-go/verify/document/collateral"
 
-	"tinfoil/internal/legacy"
-
-	"tinfoil/internal/compress"
+	"tinfoil/internal/boot"
+	"tinfoil/internal/kernelcmdline"
 )
 
 const (
@@ -32,7 +33,6 @@ const (
 type Identity struct {
 	TLSKeyFP [32]byte
 	HPKEKey  [32]byte
-	// Workload keys are endorsed by v3 quotes only; V2ReportData omits them.
 	Workload []envelope.CryptoMaterialItem
 }
 
@@ -44,16 +44,39 @@ func (a Identity) CryptoMaterial() []envelope.CryptoMaterialItem {
 	return append(items, a.Workload...)
 }
 
-func (a Identity) V2ReportData() [64]byte {
-	var result [64]byte
-	copy(result[:32], a.TLSKeyFP[:])
-	copy(result[32:], a.HPKEKey[:])
-	return result
+// Guest device paths, one per platform.
+const (
+	SEVGuestDevice = "/dev/sev-guest"
+	TDXGuestDevice = "/dev/tdx_guest"
+)
+
+// DevicePlatform names the platform from the guest device present, without
+// opening it.
+func DevicePlatform() (string, error) {
+	if _, err := os.Stat(SEVGuestDevice); err == nil {
+		return PlatformSEVSNP, nil
+	}
+	if _, err := os.Stat(TDXGuestDevice); err == nil {
+		return PlatformTDX, nil
+	}
+	return "", fmt.Errorf("no attestation device found (checked %s, %s)", SEVGuestDevice, TDXGuestDevice)
 }
 
 // Report fetches the raw hardware attestation report and platform identifier.
 func Report(userData [64]byte) (report []byte, platform string, err error) {
-	if _, statErr := os.Stat("/dev/sev-guest"); statErr == nil {
+	cmdline, err := kernelcmdline.Read()
+	if err != nil {
+		return nil, "", err
+	}
+	if cmdline.NonCC {
+		return nil, "", fmt.Errorf("hardware attestation is disabled in non-CC mode")
+	}
+	platform, err = DevicePlatform()
+	if err != nil {
+		return nil, "", err
+	}
+	switch platform {
+	case PlatformSEVSNP:
 		var qp sevclient.LinuxConfigFsQuoteProvider
 		report, err = qp.GetRawQuote(userData)
 		if err != nil {
@@ -63,7 +86,7 @@ func Report(userData [64]byte) (report []byte, platform string, err error) {
 			report = report[:sevabi.ReportSize]
 		}
 		return report, PlatformSEVSNP, nil
-	} else if _, statErr := os.Stat("/dev/tdx_guest"); statErr == nil {
+	case PlatformTDX:
 		var qp tdxclient.QuoteProvider
 		qp, err = tdxclient.GetQuoteProvider()
 		if err != nil {
@@ -77,8 +100,9 @@ func Report(userData [64]byte) (report []byte, platform string, err error) {
 			return nil, "", fmt.Errorf("failed to get quote: %w", err)
 		}
 		return report, PlatformTDX, nil
+	default:
+		return nil, "", fmt.Errorf("unsupported platform %q", platform)
 	}
-	return nil, "", fmt.Errorf("no attestation device found (checked /dev/sev-guest, /dev/tdx_guest)")
 }
 
 const (
@@ -112,35 +136,6 @@ func evidenceFormat(platform string) (string, error) {
 	}
 }
 
-// V2Document wraps a raw report into the legacy V2 format (base64+gzip).
-func V2Document(rawReport []byte, platform string) (*legacy.Document, error) {
-	compressed, err := compress.Gzip(rawReport)
-	if err != nil {
-		return nil, fmt.Errorf("failed to compress report: %w", err)
-	}
-	var format legacy.PredicateType
-	switch platform {
-	case PlatformSEVSNP:
-		format = legacy.SevGuestV2
-	case PlatformTDX:
-		format = legacy.TdxGuestV2
-	default:
-		return nil, fmt.Errorf("unsupported platform for V2: %s", platform)
-	}
-	return &legacy.Document{
-		Format: format,
-		Body:   base64.StdEncoding.EncodeToString(compressed),
-	}, nil
-}
-
-// DummyReport returns a non-cryptographic attestation document for dev/localhost use.
-func DummyReport(userData [64]byte) *legacy.Document {
-	return &legacy.Document{
-		Format: legacy.DummyV2,
-		Body:   hex.EncodeToString(userData[:]),
-	}
-}
-
 // BuildAttestation assembles a fresh v3 attestation document: it serializes
 // the two endorsed sections exactly once, derives REPORT_DATA from their
 // hashes and the nonce, obtains a hardware quote over that REPORT_DATA, and
@@ -151,10 +146,14 @@ func BuildAttestation(
 	material []envelope.CryptoMaterialItem,
 	nonce []byte,
 	deviceEvidence []envelope.DeviceEvidenceItem,
-	collateral []collateral.Entry,
+	collateral wire.Response,
 ) (json.RawMessage, error) {
+	entries, err := withConfigAttachment(collateral.Collateral, boot.ConfigPath)
+	if err != nil {
+		return nil, fmt.Errorf("preparing config attachment: %w", err)
+	}
 	return envelope.Build(envelope.BuildInput{
-		Nonce: nonce, CryptoMaterial: material, DeviceEvidence: deviceEvidence, Collateral: collateral,
+		Nonce: nonce, CryptoMaterial: material, DeviceEvidence: deviceEvidence, Collateral: entries, CollateralFormat: collateral.Format,
 	}, func(reportData [64]byte) (string, []byte, error) {
 		rawQuote, platform, err := reportWithRetry(reportData)
 		if err != nil {
@@ -163,4 +162,62 @@ func BuildAttestation(
 		format, err := evidenceFormat(platform)
 		return format, rawQuote, err
 	})
+}
+
+func withConfigAttachment(entries []collateral.Entry, path string) ([]collateral.Entry, error) {
+	// Preflight documents must not contain collateral.
+	if len(entries) == 0 {
+		return entries, nil
+	}
+	configIndex := -1
+	for i, entry := range entries {
+		if entry.ID == collateral.ConfigID {
+			if entry.Format != collateral.ConfigEndorsementV2Format {
+				return entries, nil
+			}
+			configIndex = i
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var config struct {
+		Security sharedconfig.SecurityConfig `json:"security"`
+	}
+	if err := json.Unmarshal(data, &config); err != nil {
+		return nil, err
+	}
+	if !config.Security.IncludeConfigInAttestation {
+		data = nil
+	}
+	fields := make(map[string]json.RawMessage)
+	if configIndex >= 0 {
+		if err := json.Unmarshal(entries[configIndex].Data, &fields); err != nil {
+			return nil, err
+		}
+		if fields == nil {
+			return nil, fmt.Errorf("config endorsement must be an object")
+		}
+	} else if len(data) == 0 {
+		return entries, nil
+	}
+	delete(fields, "config_base64")
+	if len(data) != 0 {
+		fields["config_base64"], err = json.Marshal(data)
+		if err != nil {
+			return nil, err
+		}
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	entries = slices.Clone(entries)
+	if configIndex >= 0 {
+		entries[configIndex].Data = encoded
+	} else {
+		entries = append(entries, collateral.Entry{ID: collateral.ConfigID, Role: collateral.RoleReferenceValues, Format: collateral.ConfigV1Format, Data: encoded})
+	}
+	return entries, nil
 }

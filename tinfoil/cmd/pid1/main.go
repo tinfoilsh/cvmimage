@@ -19,8 +19,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/boot"
-	"tinfoil/internal/kernelcmdline"
-	"tinfoil/internal/nvidia"
 	"tinfoil/internal/pid1/hardening"
 	pidruntime "tinfoil/internal/pid1/runtime"
 	"tinfoil/internal/pid1/supervisor"
@@ -35,26 +33,20 @@ const (
 	oneShotStopGrace     = 2 * time.Second
 	serviceTermGrace     = 10 * time.Second
 	serviceKillGrace     = 5 * time.Second
-	nvidiaDeviceWait     = 15 * time.Second
-	nvidiaDevicePoll     = 500 * time.Millisecond
-	cdiGenerateLimit     = 30 * time.Second
 
-	containerdName    = "containerd"
-	dockerName        = "dockerd"
-	containersName    = "tinfoil-containers"
-	shimName          = "tinfoil-shim"
-	egressName        = "tinfoil-egress"
-	volumesName       = "tinfoil-volume"
-	persistencedName  = "nvidia-persistenced"
-	fabricManagerName = "nvidia-fabricmanager"
-	containerdSocket  = "/run/containerd/containerd.sock"
-	dockerSocket      = "/run/docker.sock"
-	readyPath         = "/run/tinfoil-pid1.ready"
-	selfExecPath      = "/proc/self/exe"
-	pid1Env           = "TINFOIL_PID1"
-	pid1EnvValue      = "tinfoil-pid1"
-	kmsgInfoPrefix    = "<6>"
-	fabricConfigPath  = "/usr/share/nvidia/nvswitch/fabricmanager.cfg"
+	containerdName   = "containerd"
+	dockerName       = "dockerd"
+	containersName   = "tinfoil-containers"
+	shimName         = "tinfoil-shim"
+	egressName       = "tinfoil-egress"
+	volumesName      = "tinfoil-volume"
+	containerdSocket = "/run/containerd/containerd.sock"
+	dockerSocket     = "/run/docker.sock"
+	readyPath        = "/run/tinfoil-pid1.ready"
+	selfExecPath     = "/proc/self/exe"
+	pid1Env          = "TINFOIL_PID1"
+	pid1EnvValue     = "tinfoil-pid1"
+	kmsgInfoPrefix   = "<6>"
 )
 
 var consoleMu sync.Mutex
@@ -84,9 +76,12 @@ func runPID1() {
 	defer stop()
 	err := run(parent)
 	if err == nil {
-		initLogf("shutdown complete; powering off")
-		if powerErr := unix.Reboot(unix.LINUX_REBOOT_CMD_POWER_OFF); powerErr != nil {
-			initLogf("power off failed: %v; parking", powerErr)
+		// Images without ACPI S5 cannot power off; a reset reaches the host
+		// on every image, and tinfoild runs QEMU with -no-reboot so it exits.
+		initLogf("shutdown complete; resetting")
+		unix.Sync()
+		if resetErr := unix.Reboot(unix.LINUX_REBOOT_CMD_RESTART); resetErr != nil {
+			initLogf("reset failed: %v; parking", resetErr)
 		}
 	} else {
 		initLogf("fatal after cleanup: %v; parking", err)
@@ -114,6 +109,7 @@ type lifecycleDeps struct {
 	debugFailure     func(context.Context, error)
 	reportFailure    func(context.Context, error) error
 	setupFS          func(pidruntime.LogFunc) error
+	cpuFeatures      func(pidruntime.LogFunc) error
 	sysctls          func(pidruntime.LogFunc) error
 	ramdisk          func(pidruntime.LogFunc) error
 	localAttestation func() (*os.File, error)
@@ -123,14 +119,9 @@ type lifecycleDeps struct {
 	measuredConfig   func() (*runtimeconfig.Config, error)
 	term             time.Duration
 	kill             time.Duration
-	cmdline          kernelcmdline.Values
 }
 
 func run(parent context.Context) (result error) {
-	cmdline, err := kernelcmdline.Read()
-	if err != nil {
-		return err
-	}
 	readiness := newReadiness(requiredServiceNames(), setReady)
 	manager := supervisor.NewManager(initLogf)
 	services := supervisor.New(parent, manager, supervisor.Config{Observe: readiness.Update})
@@ -142,26 +133,12 @@ func run(parent context.Context) (result error) {
 		oneShot: func(ctx context.Context, command supervisor.Command) error {
 			return runOneShot(ctx, manager, command, oneShotStopGrace)
 		},
-		nvidia: func(ctx context.Context) error {
-			control := newSystemNVIDIA()
-			return runNVIDIABootstrap(
-				ctx,
-				control,
-				func(childCtx context.Context, command supervisor.Command) error {
-					return runOneShot(childCtx, manager, command, oneShotStopGrace)
-				},
-				services.Start,
-				func(status nvidia.BootstrapStatus) error {
-					return nvidia.WriteBootstrapStatus(boot.NVIDIABootstrapStatusPath, status)
-				},
-			)
-		},
-		debugFailure: parkDebugFailure,
-		measuredConfig: func() (*runtimeconfig.Config, error) {
-			return readMeasuredConfig(cmdline.Debug)
-		},
+		nvidia:           func(ctx context.Context) error { return initializeGPU(ctx, manager, services) },
+		debugFailure:     parkDebugFailure,
+		measuredConfig:   readMeasuredConfig,
 		lockModules:      hardening.LockKernelModules,
 		setupFS:          pidruntime.SetupFilesystems,
+		cpuFeatures:      pidruntime.RequireCPUFeatures,
 		sysctls:          pidruntime.ApplySysctls,
 		ramdisk:          pidruntime.SetupRamdisk,
 		localAttestation: func() (*os.File, error) { return newLocalAttestationSocket(boot.AttestationSocket) },
@@ -170,7 +147,6 @@ func run(parent context.Context) (result error) {
 		exists:           pathExists,
 		term:             serviceTermGrace,
 		kill:             serviceKillGrace,
-		cmdline:          cmdline,
 	}
 	deps.reportFailure = func(ctx context.Context, failure error) error {
 		return reportFailure(ctx, manager, failure)
@@ -259,6 +235,9 @@ func runLifecycle(parent context.Context, deps lifecycleDeps, readiness *readine
 	if err := deps.setupFS(initLogf); err != nil {
 		return fmt.Errorf("runtime filesystems: %w", err)
 	}
+	if err := deps.cpuFeatures(initLogf); err != nil {
+		return fmt.Errorf("CPU features: %w", err)
+	}
 	var err error
 	console, err = deps.startConsole(parent)
 	if err != nil {
@@ -294,14 +273,14 @@ func runLifecycle(parent context.Context, deps lifecycleDeps, readiness *readine
 
 	if err := deps.services.Start(bootCtx, supervisor.Service{
 		Name: containerdName, Required: true, Restart: true,
-		Command: command(containerdName, "/usr/bin/containerd"),
+		Command: hardenedCommand(hardening.ServiceContainerd, "/usr/bin/containerd"),
 		Ready:   endpointReady("unix", containerdSocket, containerdReadyLimit),
 	}); err != nil {
 		return err
 	}
 	if err := deps.services.Start(bootCtx, supervisor.Service{
 		Name: dockerName, Required: true, Restart: true,
-		Command: command(dockerName, "/usr/bin/dockerd",
+		Command: hardenedCommand(hardening.ServiceDocker, "/usr/bin/dockerd",
 			"-H", "unix://"+dockerSocket, "--containerd="+containerdSocket),
 		Ready: endpointReady("unix", dockerSocket, dockerReadyLimit),
 	}); err != nil {
@@ -316,11 +295,7 @@ func runLifecycle(parent context.Context, deps lifecycleDeps, readiness *readine
 	if err := deps.services.Start(bootCtx, shimService(localAttestationSocket, false)); err != nil {
 		return err
 	}
-	bootCommand := hardenedCommand(
-		hardening.ServiceBoot, boot.BootBinary,
-		"--config-hash="+deps.cmdline.ConfigHash,
-		fmt.Sprintf("--debug=%t", deps.cmdline.Debug),
-	)
+	bootCommand := hardenedCommand(hardening.ServiceBoot, boot.BootBinary)
 	bootCommand = withSecretHandoff(bootCommand, secretHandoff)
 	if err := deps.oneShot(bootCtx, bootCommand); err != nil {
 		return err
@@ -335,8 +310,7 @@ func runLifecycle(parent context.Context, deps lifecycleDeps, readiness *readine
 	if err := ownSealRegister(config); err != nil {
 		return fmt.Errorf("seal register: %w", err)
 	}
-	containersCommand := hardenedCommand(hardening.ServiceContainers, boot.ContainersBinary,
-		fmt.Sprintf("--debug=%t", deps.cmdline.Debug))
+	containersCommand := hardenedCommand(hardening.ServiceContainers, boot.ContainersBinary)
 	containersCommand = withSecretHandoff(containersCommand, secretHandoff)
 	if err := deps.services.Start(bootCtx, supervisor.Service{
 		Name: containersName, Required: true, Restart: true,
@@ -388,263 +362,18 @@ func shimService(attestationSocket *os.File, statusOnly bool) supervisor.Service
 	}
 }
 
-type nvidiaBootstrapControl interface {
-	GPUCount() (int, error)
-	HasNVSwitch() (bool, error)
-	HoldGPUEnableReferences() error
-	EnableGPURuntimePowerManagement() error
-	LoadCoreKernelModules() error
-	WaitForCoreDeviceNodes(context.Context, int) error
-	PreparePersistencedRuntime() error
-	WaitForPersistenced(context.Context) error
-	LoadUVMKernelModules() error
-	WaitForUVMDeviceNodes(context.Context, int) error
-	LoadModesetKernelModules() error
-	DetectFabricMode() (nvidia.FabricMode, error)
-	PrepareFabricManagerRuntime() error
-	WaitForFabricManager(context.Context) error
-	WaitForNVML(context.Context, int) error
-	CreateCDITemporary() (string, error)
-	PublishCDI(string) error
-}
-
-type systemNVIDIA struct {
-	services *nvidia.Services
-}
-
-func newSystemNVIDIA() *systemNVIDIA {
-	return &systemNVIDIA{services: nvidia.NewServices()}
-}
-
-func (*systemNVIDIA) GPUCount() (int, error)     { return nvidia.GPUCount() }
-func (*systemNVIDIA) HasNVSwitch() (bool, error) { return nvidia.HasNVSwitch() }
-func (*systemNVIDIA) HoldGPUEnableReferences() error {
-	return nvidia.HoldGPUEnableReferences()
-}
-func (*systemNVIDIA) EnableGPURuntimePowerManagement() error {
-	return nvidia.EnableGPURuntimePowerManagement()
-}
-func (*systemNVIDIA) LoadCoreKernelModules() error { return nvidia.LoadCoreKernelModules() }
-func (*systemNVIDIA) WaitForCoreDeviceNodes(ctx context.Context, expectedGPUs int) error {
-	return waitForNVIDIADeviceNodes(ctx, func() error {
-		return nvidia.SetupCoreDeviceNodes(expectedGPUs)
-	}, nvidiaDeviceWait, nvidiaDevicePoll)
-}
-func (s *systemNVIDIA) PreparePersistencedRuntime() error {
-	return s.services.PreparePersistencedRuntime()
-}
-func (s *systemNVIDIA) WaitForPersistenced(ctx context.Context) error {
-	return s.services.WaitForPersistenced(ctx)
-}
-func (*systemNVIDIA) LoadUVMKernelModules() error { return nvidia.LoadUVMKernelModules() }
-func (*systemNVIDIA) WaitForUVMDeviceNodes(ctx context.Context, expectedGPUs int) error {
-	return waitForNVIDIADeviceNodes(ctx, func() error {
-		return nvidia.SetupUVMDeviceNodes(expectedGPUs)
-	}, nvidiaDeviceWait, nvidiaDevicePoll)
-}
-func (*systemNVIDIA) LoadModesetKernelModules() error {
-	return nvidia.LoadModesetKernelModules()
-}
-func (*systemNVIDIA) DetectFabricMode() (nvidia.FabricMode, error) {
-	return nvidia.DetectFabricMode()
-}
-func (s *systemNVIDIA) PrepareFabricManagerRuntime() error {
-	return s.services.PrepareFabricManagerRuntime()
-}
-func (s *systemNVIDIA) WaitForFabricManager(ctx context.Context) error {
-	return s.services.WaitForFabricManager(ctx)
-}
-func (s *systemNVIDIA) WaitForNVML(ctx context.Context, count int) error {
-	return s.services.WaitForNVML(ctx, count)
-}
-func (s *systemNVIDIA) CreateCDITemporary() (string, error) {
-	return s.services.CreateCDITemporary()
-}
-func (s *systemNVIDIA) PublishCDI(path string) error { return s.services.PublishCDI(path) }
-
-func runNVIDIABootstrap(
-	ctx context.Context,
-	control nvidiaBootstrapControl,
-	oneShot func(context.Context, supervisor.Command) error,
-	startService func(context.Context, supervisor.Service) error,
-	writeStatus func(nvidia.BootstrapStatus) error,
-) error {
-	gpuCount, err := control.GPUCount()
-	if err == nil && gpuCount == 0 {
-		var hasSwitch bool
-		hasSwitch, err = control.HasNVSwitch()
-		if err == nil && !hasSwitch {
-			return writeStatus(nvidia.NoGPUBootstrapStatus())
-		}
-		if err == nil {
-			err = errors.New("NVIDIA NVSwitch topology has no detected GPUs")
-		}
-	}
-	if err == nil {
-		err = runNVIDIABootstrapSteps(ctx, control, oneShot, startService, gpuCount)
-	}
-	if err != nil {
-		initLogf("NVIDIA bootstrap failed: %v", err)
-		if statusErr := writeStatus(nvidia.FailedBootstrapStatus()); statusErr != nil {
-			return fmt.Errorf("persist failed NVIDIA bootstrap status after %v: %w", err, statusErr)
-		}
-		return nil
-	}
-	if err := writeStatus(nvidia.ReadyBootstrapStatus(gpuCount)); err != nil {
-		return fmt.Errorf("persist ready NVIDIA bootstrap status: %w", err)
-	}
-	return nil
-}
-
-func runNVIDIABootstrapSteps(
-	ctx context.Context,
-	control nvidiaBootstrapControl,
-	oneShot func(context.Context, supervisor.Command) error,
-	startService func(context.Context, supervisor.Service) error,
-	gpuCount int,
-) error {
-	if gpuCount < 1 {
-		return fmt.Errorf("invalid detected NVIDIA GPU count %d", gpuCount)
-	}
-	if err := control.HoldGPUEnableReferences(); err != nil {
-		return fmt.Errorf("hold NVIDIA PCI enable references: %w", err)
-	}
-	if err := control.EnableGPURuntimePowerManagement(); err != nil {
-		return fmt.Errorf("enable NVIDIA runtime power management: %w", err)
-	}
-	if err := control.LoadCoreKernelModules(); err != nil {
-		return fmt.Errorf("load NVIDIA core kernel modules: %w", err)
-	}
-	if err := control.WaitForCoreDeviceNodes(ctx, gpuCount); err != nil {
-		return fmt.Errorf("set up NVIDIA core device nodes: %w", err)
-	}
-	if err := control.PreparePersistencedRuntime(); err != nil {
-		return fmt.Errorf("prepare nvidia-persistenced runtime: %w", err)
-	}
-	persistenced := command(
-		persistencedName,
-		"/usr/bin/nvidia-persistenced",
-		"--user", "nvidia-persistenced", "--uvm-persistence-mode", "--verbose",
-	)
-	if err := startService(ctx, supervisor.Service{
-		Name: persistenced.Name, Restart: true, Forking: true, Command: persistenced,
-		Ready: control.WaitForPersistenced,
-	}); err != nil {
-		return fmt.Errorf("start nvidia-persistenced: %w", err)
-	}
-	if err := control.LoadUVMKernelModules(); err != nil {
-		return fmt.Errorf("load NVIDIA UVM kernel modules: %w", err)
-	}
-	if err := control.WaitForUVMDeviceNodes(ctx, gpuCount); err != nil {
-		return fmt.Errorf("set up NVIDIA UVM device nodes: %w", err)
-	}
-	if err := control.LoadModesetKernelModules(); err != nil {
-		return fmt.Errorf("load NVIDIA modeset kernel modules: %w", err)
-	}
-	if err := control.WaitForUVMDeviceNodes(ctx, gpuCount); err != nil {
-		return fmt.Errorf("set up NVIDIA modeset device nodes: %w", err)
-	}
-	fabricMode, err := control.DetectFabricMode()
-	if err != nil {
-		var nvl5 *nvidia.ErrNVL5RequiresNVLSM
-		if errors.As(err, &nvl5) {
-			return nvl5
-		}
-		return fmt.Errorf("detect NVIDIA fabric mode: %w", err)
-	}
-	switch fabricMode {
-	case nvidia.FabricModeNone:
-	case nvidia.FabricModeFabricManager:
-		if err := control.PrepareFabricManagerRuntime(); err != nil {
-			return fmt.Errorf("prepare NVIDIA Fabric Manager runtime: %w", err)
-		}
-		command := fabricManagerCommand()
-		if err := startService(ctx, supervisor.Service{
-			Name: command.Name, Restart: true, Command: command,
-			Ready: control.WaitForFabricManager,
-		}); err != nil {
-			return fmt.Errorf("start NVIDIA Fabric Manager: %w", err)
-		}
-	default:
-		return fmt.Errorf("unsupported NVIDIA fabric mode %d", fabricMode)
-	}
-	if err := control.WaitForNVML(ctx, gpuCount); err != nil {
-		return fmt.Errorf("wait for NVIDIA NVML: %w", err)
-	}
-	temporary, err := control.CreateCDITemporary()
-	if err != nil {
-		return fmt.Errorf("create NVIDIA CDI temporary file: %w", err)
-	}
-	defer os.Remove(temporary)
-	cdiCtx, cancelCDI := context.WithTimeout(ctx, cdiGenerateLimit)
-	defer cancelCDI()
-	if err := oneShot(cdiCtx, command(
-		"nvidia-ctk-cdi",
-		"/usr/bin/nvidia-ctk",
-		"cdi", "generate", "--output="+temporary,
-	)); err != nil {
-		return fmt.Errorf("generate NVIDIA CDI specification: %w", err)
-	}
-	if err := control.PublishCDI(temporary); err != nil {
-		return fmt.Errorf("publish NVIDIA CDI specification: %w", err)
-	}
-	return nil
-}
-
-func waitForNVIDIADeviceNodes(
-	ctx context.Context,
-	setup func() error,
-	limit time.Duration,
-	poll time.Duration,
-) error {
-	waitCtx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
-
-	var lastErr error
-	for {
-		if err := setup(); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-		timer := time.NewTimer(poll)
-		select {
-		case <-waitCtx.Done():
-			timer.Stop()
-			return fmt.Errorf("NVIDIA device readiness failed (%v): %w", lastErr, waitCtx.Err())
-		case <-timer.C:
-		}
-	}
-}
-
-func fabricManagerCommand() supervisor.Command {
-	cmd := command(
-		fabricManagerName,
-		"/usr/bin/nv-fabricmanager",
-		"-c", fabricConfigPath,
-	)
-	env := make([]string, 0, len(cmd.Env))
-	for _, entry := range cmd.Env {
-		key, _, _ := strings.Cut(entry, "=")
-		if key != "FM_CONFIG_FILE" && key != "FM_PID_FILE" {
-			env = append(env, entry)
-		}
-	}
-	cmd.Env = env
-	return cmd
-}
-
 // readMeasuredConfig reads the config tinfoil-boot verified against the hash on
 // the kernel command line and wrote to the public ramdisk. That write is part of
 // the boot one-shot, which is what makes it readable here: volume workers start
 // immediately after it and well before the containers binary, which reads the
 // same file for the same reason.
-func readMeasuredConfig(debug bool) (*runtimeconfig.Config, error) {
+func readMeasuredConfig() (*runtimeconfig.Config, error) {
 	verified, err := os.ReadFile(boot.ConfigPath)
 	if err != nil {
 		return nil, err
 	}
-	return runtimeconfig.Decode(verified, debug)
+	config, _, err := runtimeconfig.DecodeMeasured(verified)
+	return config, err
 }
 
 func startVolumeWorkers(ctx context.Context, deps lifecycleDeps, config *runtimeconfig.Config) error {
@@ -695,7 +424,7 @@ func shutdownGroups() [][]string {
 		{shimName},
 		{containersName},
 		{egressName},
-		{fabricManagerName, persistencedName},
+		gpuServiceNames(),
 		{dockerName},
 		{containerdName},
 	}

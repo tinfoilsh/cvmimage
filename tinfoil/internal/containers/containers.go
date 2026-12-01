@@ -33,10 +33,24 @@ import (
 )
 
 const (
-	healthPollInterval         = 5 * time.Second
+	healthPollInterval         = time.Second
 	defaultPidsLimit     int64 = 65536
 	openEgressGwPriority       = 100
 )
+
+// containerLogsOff keeps no container output. Nothing in the CVM reads it
+// outside debug mode, and it can hold whatever a workload prints about the
+// requests it serves. Debug mode leaves Docker's default, which keeps all of
+// it.
+var containerLogsOff = container.LogConfig{Type: "none"}
+
+// noEgressResolver is the resolver given to a container with no
+// egress-capable network. Docker's embedded resolver forwards to inherited
+// resolvers from the CVM's own namespace, where the container firewall never
+// sees the queries. It queries an explicit resolver from the container's
+// namespace, and nothing answers on the container's loopback, so names
+// outside the container's networks fail at once.
+var noEgressResolver = netip.MustParseAddr("127.0.0.1")
 
 func setupContainerNetwork(ctx context.Context, cli *client.Client, cfg *Config, debug bool) error {
 	for name := range cfg.Networks {
@@ -95,6 +109,9 @@ func ensureShimNetwork(ctx context.Context, cli *client.Client, upstreamContaine
 		existing.IPAM.Config[0].Gateway.String() != containernet.ShimNetGatewayIP {
 		return fmt.Errorf("docker network %q must use subnet %s", containernet.ShimNetName, containernet.ShimNetSubnetCIDR)
 	}
+	if !existing.Internal {
+		return fmt.Errorf("docker network %q must be internal", containernet.ShimNetName)
+	}
 	if len(existing.Containers) > 1 {
 		return fmt.Errorf("docker network %q must have at most one attached container, found %d", containernet.ShimNetName, len(existing.Containers))
 	}
@@ -114,6 +131,7 @@ func networkCreateOptions(name string) client.NetworkCreateOptions {
 		},
 	}
 	if name == containernet.ShimNetName {
+		opts.Internal = true
 		opts.IPAM = &dockernetwork.IPAM{
 			Config: []dockernetwork.IPAMConfig{{
 				Subnet:  netip.MustParsePrefix(containernet.ShimNetSubnetCIDR),
@@ -175,6 +193,13 @@ func LaunchAndWaitHealthyExcept(ctx context.Context, tracker *boot.Tracker, conf
 	// lifecycle: pull → start → wait-healthy.
 	var mu sync.Mutex
 	flush := func() { tracker.RecordSubstages(boot.StageContainers, substages) }
+	images := make([]string, len(launchContainers))
+	for i, c := range launchContainers {
+		images[i] = c.Image
+	}
+	pulls := pullImagesInOrder(ctx, images, func(ctx context.Context, image string) error {
+		return pullImage(ctx, cli, image)
+	})
 
 	errs := make([]error, len(launchContainers))
 	var wg sync.WaitGroup
@@ -182,7 +207,7 @@ func LaunchAndWaitHealthyExcept(ctx context.Context, tracker *boot.Tracker, conf
 		wg.Add(1)
 		go func(i int, c Container) {
 			defer wg.Done()
-			errs[i] = runContainer(ctx, cli, c, config, extConfig, secrets, &substages, &mu, flush, debug)
+			errs[i] = runContainer(ctx, cli, pulls, c, config, extConfig, secrets, &substages, &mu, flush, debug)
 		}(i, c)
 	}
 	wg.Wait()
@@ -243,6 +268,7 @@ func RemoveManagedExcept(ctx context.Context, config *Config, preserved map[stri
 func runContainer(
 	ctx context.Context,
 	cli *client.Client,
+	pulls *imagePulls,
 	c Container,
 	cfg *Config,
 	extConfig *shimconfig.ExternalConfig,
@@ -270,7 +296,7 @@ func runContainer(
 	// Pull
 	pullStart := time.Now()
 	log.Printf("Pulling image %s (%s)", c.Name, c.Image)
-	if err := pullImage(ctx, cli, c.Image); err != nil {
+	if err := pulls.Wait(ctx, c.Image); err != nil {
 		detail := fmt.Sprintf("pulling image: %v", err)
 		record("pull", boot.StatusFailed, time.Since(pullStart), detail)
 		finish(boot.StatusFailed, detail)
@@ -396,6 +422,14 @@ func attachOrder(c Container, cfg *Config) (first string, rest []string) {
 	return first, rest
 }
 
+// hasEgressNetwork reports whether any of the container's declared networks
+// can route outside the CVM.
+func hasEgressNetwork(c Container, cfg *Config) bool {
+	return slices.ContainsFunc(c.Networks, func(name string) bool {
+		return cfg.Networks[name].Egress != "closed"
+	})
+}
+
 func createAndStartContainer(ctx context.Context, cli *client.Client, c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) error {
 	containerConfig, hostConfig, networkingConfig, rest, err := buildContainerCreateSpec(c, cfg, extConfig, secrets, debug)
 	if err != nil {
@@ -464,6 +498,8 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 			Timeout:     parseDuration(c.Healthcheck.Timeout),
 			Retries:     c.Healthcheck.Retries,
 			StartPeriod: parseDuration(c.Healthcheck.StartPeriod),
+			// Without it Docker's first probe waits a full interval, which gates boot.
+			StartInterval: healthPollInterval,
 		}
 	}
 
@@ -486,6 +522,9 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		ReadonlyRootfs: c.ReadOnly == nil && !c.CVMAdmin || c.ReadOnly != nil && *c.ReadOnly,
 		Tmpfs:          c.Tmpfs,
 		Binds:          []string{boot.PublicDir + ":/tinfoil:ro"},
+	}
+	if !debug {
+		hostConfig.LogConfig = containerLogsOff
 	}
 	if c.CVMAdmin {
 		containerConfig.User = "0:0"
@@ -510,6 +549,9 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.NetworkMode = "none"
 	} else {
 		hostConfig.NetworkMode = container.NetworkMode(first)
+		if !hasEgressNetwork(c, cfg) {
+			hostConfig.DNS = []netip.Addr{noEgressResolver}
+		}
 	}
 
 	// Restart policy
@@ -556,6 +598,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 	hostIP := netip.MustParseAddr(containernet.PublishedHostIP)
 	if !c.CVMAdmin && runtimeconfig.ReservedDebugRuntimeEnabled(c.Name, debug) {
 		hostConfig.NetworkMode = "bridge"
+		hostConfig.DNS = nil
 		// Unset: tinctl ssh dials the toolbox from outside the CVM.
 		hostIP = netip.Addr{}
 		c.Ports = []string{fmt.Sprintf("%d:%d", reservedDebugHostPort, reservedDebugHostPort)}
@@ -581,8 +624,8 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 	}
 
 	// GPU configuration
-	if req := parseGPUs(c.GPUs); req != nil {
-		hostConfig.DeviceRequests = []container.DeviceRequest{*req}
+	if err := configureGPUs(c.GPUs, hostConfig); err != nil {
+		return nil, nil, nil, nil, err
 	}
 
 	// Pin the egress-capable network's GwPriority so Docker installs the
@@ -649,6 +692,57 @@ func registryAuth(imageName string) string {
 	}
 	encoded, _ := json.Marshal(auth)
 	return base64.URLEncoding.EncodeToString(encoded)
+}
+
+// imagePulls holds the pulls of the images a launch needs. Each distinct
+// image is pulled once, and one image at a time, in the order the containers
+// list them. Docker extracts a layer again for every concurrent pull that
+// needs it, so containers that start together on one image, or on images that
+// share layers, would each hold a copy of those layers on the RAM disk until
+// their pull ends.
+type imagePulls struct {
+	byImage map[string]*imagePull
+}
+
+type imagePull struct {
+	image string
+	done  chan struct{}
+	err   error
+}
+
+// pullImagesInOrder starts pulling images and returns at once.
+func pullImagesInOrder(ctx context.Context, images []string, pull func(ctx context.Context, image string) error) *imagePulls {
+	pulls := &imagePulls{byImage: map[string]*imagePull{}}
+	var order []*imagePull
+	for _, image := range images {
+		if _, queued := pulls.byImage[image]; queued {
+			continue
+		}
+		p := &imagePull{image: image, done: make(chan struct{})}
+		pulls.byImage[image] = p
+		order = append(order, p)
+	}
+	go func() {
+		for _, p := range order {
+			p.err = pull(ctx, p.image)
+			close(p.done)
+		}
+	}()
+	return pulls
+}
+
+// Wait returns the result of image's pull once it has ended.
+func (p *imagePulls) Wait(ctx context.Context, image string) error {
+	pull, queued := p.byImage[image]
+	if !queued {
+		return fmt.Errorf("image %s was not queued for pulling", image)
+	}
+	select {
+	case <-pull.done:
+		return pull.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // pullImage pulls an image using the Docker SDK with auth from the boot-written Docker config
@@ -793,39 +887,6 @@ func buildEnv(envItems []interface{}, secrets []string, extConfig *shimconfig.Ex
 	}
 
 	return env
-}
-
-// parseGPUs parses gpus: "all", "0,1,2,3", true, or count
-func parseGPUs(gpus interface{}) *container.DeviceRequest {
-	if gpus == nil {
-		return nil
-	}
-
-	req := &container.DeviceRequest{
-		Driver:       "nvidia",
-		Capabilities: [][]string{{"gpu"}},
-	}
-
-	switch v := gpus.(type) {
-	case bool:
-		if !v {
-			return nil
-		}
-		req.Count = -1
-	case string:
-		if v == "all" {
-			req.Count = -1
-		} else {
-			req.DeviceIDs = strings.Split(v, ",")
-		}
-	case int:
-		req.Count = v
-	case float64:
-		req.Count = int(v)
-	default:
-		return nil
-	}
-	return req
 }
 
 func parseDuration(s string) time.Duration {

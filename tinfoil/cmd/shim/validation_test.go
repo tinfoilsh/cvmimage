@@ -16,7 +16,6 @@ import (
 	"tinfoil/internal/config"
 	"tinfoil/internal/key"
 	"tinfoil/internal/key/online"
-	"tinfoil/internal/legacy"
 )
 
 // TestOnlineValidationPreservesErrorsThroughEHBP pins that a control plane
@@ -79,7 +78,7 @@ func TestOnlineValidationPreservesErrorsThroughEHBP(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				handler := NewShimServer(validator, nil, &legacy.Document{}, tinfoilattestation.Identity{}, 0, id, nil, nil, &config.Config{}, &config.ExternalConfig{}, "", nil)
+				handler := NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, &config.Config{}, &config.ExternalConfig{}, "", nil)
 				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
 				req.Header.Set("Authorization", "Bearer test-key")
 				req.Header.Set("Origin", origin)

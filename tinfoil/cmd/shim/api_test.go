@@ -13,26 +13,25 @@ import (
 	"time"
 
 	"github.com/tinfoilsh/encrypted-http-body-protocol/identity"
-	envelope "github.com/tinfoilsh/tinfoil-go/document"
-	"github.com/tinfoilsh/tinfoil-go/document/collateral"
+	wire "github.com/tinfoilsh/tinfoil-go/collaterals"
+	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
 	"golang.org/x/time/rate"
 
 	tinfoilattestation "tinfoil/internal/attestation"
 	"tinfoil/internal/config"
 	"tinfoil/internal/key"
-	"tinfoil/internal/legacy"
 )
 
-type staticCollateralSource []collateral.Entry
+type staticCollateralSource wire.Response
 
-func (s staticCollateralSource) Current(context.Context) ([]collateral.Entry, error) {
-	return s, nil
+func (s staticCollateralSource) Current(context.Context) (wire.Response, error) {
+	return wire.Response(s), nil
 }
 
 type errorCollateralSource struct{}
 
-func (errorCollateralSource) Current(context.Context) ([]collateral.Entry, error) {
-	return nil, errors.New("expired")
+func (errorCollateralSource) Current(context.Context) (wire.Response, error) {
+	return wire.Response{}, errors.New("expired")
 }
 
 type fakeValidator struct {
@@ -58,12 +57,7 @@ func testAuthServer(t *testing.T, validator key.Validator, authenticatedEndpoint
 		AuthenticatedEndpoints: &authenticatedEndpoints,
 	}
 	extCfg := &config.ExternalConfig{}
-	att := &legacy.Document{
-		Format: "https://tinfoil.sh/predicate/dummy/v2",
-		Body:   "deadbeef",
-	}
-
-	return NewShimServer(validator, nil, att, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, extCfg, "127.0.0.1:9999", nil)
+	return NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, extCfg, "127.0.0.1:9999", nil)
 }
 
 func testServer(t *testing.T, paths []string, upstreamPort int) http.Handler {
@@ -84,12 +78,8 @@ func testFullServer(t *testing.T, paths []string, upstreamPort int) http.Handler
 		Paths:        paths,
 	}
 	extCfg := &config.ExternalConfig{}
-	att := &legacy.Document{
-		Format: "https://tinfoil.sh/predicate/dummy/v2",
-		Body:   "deadbeef",
-	}
 	upstreamAddr := fmt.Sprintf("127.0.0.1:%d", upstreamPort)
-	return NewShimServer(nil, nil, att, tinfoilattestation.Identity{}, 0, id, nil, staticCollateralSource{}, cfg, extCfg, upstreamAddr, nil)
+	return NewShimServer(nil, nil, tinfoilattestation.Identity{}, 0, id, nil, staticCollateralSource{}, cfg, extCfg, upstreamAddr, nil)
 }
 
 func testObservabilityServer(t *testing.T, paths []string) http.Handler {
@@ -102,11 +92,7 @@ func testObservabilityServer(t *testing.T, paths []string) http.Handler {
 
 	cfg := &config.Config{Paths: paths}
 	extCfg := &config.ExternalConfig{}
-	att := &legacy.Document{
-		Format: "https://tinfoil.sh/predicate/dummy/v2",
-		Body:   "deadbeef",
-	}
-	return NewObservabilityServer(att, tinfoilattestation.Identity{}, 0, id, nil, staticCollateralSource{}, cfg, extCfg)
+	return NewObservabilityServer(tinfoilattestation.Identity{}, 0, id, nil, staticCollateralSource{}, cfg, extCfg)
 }
 
 func TestV3AttestationReturns503WhenCollateralExpired(t *testing.T) {
@@ -115,7 +101,6 @@ func TestV3AttestationReturns503WhenCollateralExpired(t *testing.T) {
 		t.Fatalf("creating identity: %v", err)
 	}
 	handler := NewObservabilityServer(
-		&legacy.Document{Format: legacy.DummyV2, Body: "deadbeef"},
 		tinfoilattestation.Identity{},
 		0,
 		id,
@@ -136,32 +121,21 @@ func TestV3AttestationReturns503WhenCollateralExpired(t *testing.T) {
 	}
 }
 
-func TestAttestationEndpointCompatibility(t *testing.T) {
+func TestAttestationRequiresNonce(t *testing.T) {
 	for name, handler := range map[string]http.Handler{
 		"shim":          testFullServer(t, nil, 9999),
 		"observability": testObservabilityServer(t, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
-			for _, query := range []string{"", "?nonce=", "?cache=1"} {
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, attestationPath+query, nil))
-				if rec.Code != http.StatusOK {
-					t.Fatalf("legacy status = %d: %s", rec.Code, rec.Body.String())
-				}
-				var document legacy.Document
-				if err := json.Unmarshal(rec.Body.Bytes(), &document); err != nil {
-					t.Fatal(err)
-				}
-				if document.Format != legacy.DummyV2 || document.Body != "deadbeef" || rec.Header().Get(attestationFormatHeader) != string(document.Format) {
-					t.Fatalf("legacy response changed: headers=%v body=%s", rec.Header(), rec.Body.String())
-				}
-			}
-			for _, path := range []string{attestationV3Path, attestationV3Path + "/"} {
-				for _, query := range []string{"", "?nonce=", "?nonce=ab", "?nonce=" + strings.Repeat("zz", envelope.NonceSize), "?nonce=" + strings.Repeat("00", envelope.NonceSize) + "&nonce=ab", "?nonce=ab&%zz=value", "?nonce=" + strings.Repeat("00", envelope.NonceSize) + "&cache=1"} {
+			for _, path := range []string{attestationPath, attestationV3Path, attestationV3Path + "/"} {
+				for _, query := range []string{"", "?nonce=", "?cache=1", "?nonce=ab", "?nonce=" + strings.Repeat("00", envelope.NonceSize+1), "?nonce=" + strings.Repeat("zz", envelope.NonceSize), "?nonce=" + strings.Repeat("00", envelope.NonceSize) + "&nonce=ab", "?nonce=ab&%zz=value", "?nonce=" + strings.Repeat("00", envelope.NonceSize) + "&cache=1"} {
 					rec := httptest.NewRecorder()
 					handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+query, nil))
 					if rec.Code != http.StatusBadRequest {
 						t.Errorf("%s%s: status = %d, want %d: %s", path, query, rec.Code, http.StatusBadRequest, rec.Body.String())
+					}
+					if got := rec.Header().Get(attestationFormatHeader); got != envelope.AttestationV3Format {
+						t.Errorf("%s%s: attestation format = %q, want %q", path, query, got, envelope.AttestationV3Format)
 					}
 				}
 			}
@@ -514,7 +488,7 @@ func TestValidationFailurePreservesStatusThroughEHBP(t *testing.T) {
 					t.Fatal(err)
 				}
 				validator := &fakeValidator{err: &key.ValidationError{StatusCode: tc.err.status, Type: tc.err.errType, Code: tc.err.code, Message: tc.err.message}}
-				handler := NewShimServer(validator, nil, &legacy.Document{}, tinfoilattestation.Identity{}, 0, id, nil, nil, &config.Config{}, &config.ExternalConfig{}, "", nil)
+				handler := NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, &config.Config{}, &config.ExternalConfig{}, "", nil)
 				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
 				req.Header.Set("Authorization", "Bearer test-key")
 				var requestContext *identity.RequestContext
@@ -574,10 +548,9 @@ func TestLocalRateLimitSendsRetryAfter(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{UpstreamPort: 9999}
-	att := &legacy.Document{Format: "https://tinfoil.sh/predicate/dummy/v2", Body: "deadbeef"}
 	// One token per minute with a burst of one: the second request is over budget.
 	limiter := NewRateLimiter(1.0/60, 1)
-	handler := NewShimServer(nil, limiter, att, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, "127.0.0.1:9999", nil)
+	handler := NewShimServer(nil, limiter, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, "127.0.0.1:9999", nil)
 
 	send := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
@@ -611,7 +584,7 @@ func TestPreflightAnswerIsReusable(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{UpstreamPort: 9999, OriginDomains: []string{allowed}}
-	handler := NewShimServer(nil, nil, &legacy.Document{}, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, "127.0.0.1:9999", nil)
+	handler := NewShimServer(nil, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, "127.0.0.1:9999", nil)
 
 	cases := []struct {
 		origin string

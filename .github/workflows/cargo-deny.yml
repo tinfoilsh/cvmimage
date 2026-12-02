@@ -1,0 +1,27 @@
+name: cargo deny
+
+on:
+  push:
+  schedule: # daily at 11:23 UTC
+    - cron: "23 11 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  cargo-deny:
+    name: Scan Rust dependencies
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check advisories and sources
+        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+        with:
+          command: check advisories sources
+          arguments: --all-features --locked

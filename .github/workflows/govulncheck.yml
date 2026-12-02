@@ -1,0 +1,39 @@
+name: govulncheck
+
+on:
+  push:
+  schedule: # daily at 11:23 UTC
+    - cron: "23 11 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  GOVULNCHECK_VERSION: v1.10.0
+
+jobs:
+  govulncheck:
+    name: Scan Go dependencies
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: tinfoil
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tinfoil/go.mod
+          cache: false
+
+      - name: Scan the CPU and GPU builds for known vulnerabilities
+        run: |
+          for tags in "" tinfoil_gpu; do
+            go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" -tags "$tags" -show verbose ./...
+          done

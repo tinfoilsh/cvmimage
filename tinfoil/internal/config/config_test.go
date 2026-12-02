@@ -58,7 +58,7 @@ func TestShimSettingsRoundTrip(t *testing.T) {
 	settings := &Config{
 		UpstreamPort: 8080, UpstreamContainer: "app", Paths: []string{"/v1/*"}, OriginDomains: []string{"https://app.example.com"},
 		TLSMode: "acme", TLSEnv: "staging", TLSChallengeMode: "dns", TLSWildcard: true, TLSOwnSANDomain: true,
-		ControlPlane: "https://api.example.com", ATC: "http://100.64.0.1:8085", Authenticated: true, AuthenticatedEndpoints: &endpoints,
+		ControlPlane: "https://api.example.com", ATC: "http://100.64.0.1:8085", Authenticated: true, AuthenticatedEndpoints: &endpoints, ScopedAuth: true,
 		RateLimit: 2.5, RateBurst: 7, DrainConnections: true, DrainTimeout: 90*time.Second + time.Nanosecond,
 		Email: "ops@example.com", PublishAttestation: true, DummyAttestation: true, ExpectedGPUs: 2,
 	}

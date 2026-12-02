@@ -209,6 +209,7 @@ func TestCacheKeepsRequestsApart(t *testing.T) {
 		{APIKey: "k", Domain: "other", RequestedHost: "h", Path: "/a"},
 		{APIKey: "k", Domain: "d", RequestedHost: "other", Path: "/a"},
 		{APIKey: "k", Domain: "d", RequestedHost: "h", Path: "/other"},
+		{APIKey: "k", Domain: "d", RequestedHost: "h", Path: "/a", ScopeRequired: true},
 	} {
 		if err := cache.Validate(req); !errors.Is(err, errRefused) {
 			t.Fatalf("%+v: got %v, want the refusal", req, err)

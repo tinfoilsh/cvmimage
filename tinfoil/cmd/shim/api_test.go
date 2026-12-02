@@ -2,16 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	jose "github.com/go-jose/go-jose/v4"
+	josejwt "github.com/go-jose/go-jose/v4/jwt"
 	"github.com/tinfoilsh/encrypted-http-body-protocol/identity"
 	wire "github.com/tinfoilsh/tinfoil-go/collaterals"
 	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
@@ -20,6 +24,7 @@ import (
 	tinfoilattestation "tinfoil/internal/attestation"
 	"tinfoil/internal/config"
 	"tinfoil/internal/key"
+	localjwt "tinfoil/internal/key/jwt"
 )
 
 type staticCollateralSource wire.Response
@@ -301,6 +306,78 @@ func TestMetricsValidation_OtherPathsKeepChain(t *testing.T) {
 	}
 	if len(online.calls) != 0 {
 		t.Fatalf("online validator must not be consulted when JWT leg succeeds, calls=%d", len(online.calls))
+	}
+}
+
+// With scoped auth the control plane decides every credential, so its refusal
+// stands for an access token the enclave could have verified itself.
+func TestScopedAuthLeavesEveryCredentialToTheControlPlane(t *testing.T) {
+	const keyID, opaqueKey = "test-key", "tk-opaque-key"
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: public, KeyID: keyID, Algorithm: string(jose.EdDSA), Use: "sig"}}})
+	}))
+	defer control.Close()
+	controlURL, err := url.Parse(control.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.EdDSA, Key: jose.JSONWebKey{Key: private, KeyID: keyID}}, (&jose.SignerOptions{}).WithType("at+jwt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	accessToken, err := josejwt.Signed(signer).Claims(josejwt.Claims{
+		Issuer: control.URL, Subject: "user", Audience: josejwt.Audience{localjwt.AccessTokenAudience}, ID: "token",
+		IssuedAt: josejwt.NewNumericDate(now), Expiry: josejwt.NewNumericDate(now.Add(time.Hour)),
+	}).Claims(map[string]any{"scope": localjwt.RequiredScope, "client_id": "client"}).Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer upstream.Close()
+	id, err := identity.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, scoped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("scoped=%t", scoped), func(t *testing.T) {
+			online := &fakeValidator{err: &key.ValidationError{StatusCode: http.StatusForbidden}}
+			cfg := &config.Config{ControlPlane: control.URL, Authenticated: true, ScopedAuth: scoped}
+			validator := newKeyValidator(cfg, controlURL, online)
+			handler := NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, upstream.Listener.Addr().String(), nil)
+			send := func(credential string) int {
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
+				req.Header.Set("Authorization", "Bearer "+credential)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				return rec.Code
+			}
+			tokenStatus, keyStatus := send(accessToken), send(opaqueKey)
+
+			wantTokenStatus, asked := http.StatusOK, []string{opaqueKey}
+			if scoped {
+				wantTokenStatus, asked = http.StatusForbidden, []string{accessToken, opaqueKey}
+				if _, cached := validator.(*metricsValidator).chain.(*key.Cache); !cached {
+					t.Fatalf("chain = %T, want the cached online validator alone", validator.(*metricsValidator).chain)
+				}
+			}
+			if tokenStatus != wantTokenStatus || keyStatus != http.StatusForbidden {
+				t.Fatalf("access token/opaque key status = %d/%d, want %d/%d", tokenStatus, keyStatus, wantTokenStatus, http.StatusForbidden)
+			}
+			if len(online.calls) != len(asked) {
+				t.Fatalf("control plane was asked about %d credentials, want %d", len(online.calls), len(asked))
+			}
+			for index, call := range online.calls {
+				if call.APIKey != asked[index] || call.ScopeRequired != scoped {
+					t.Fatalf("validation request %d = %+v, want credential %q with scope required = %t", index, call, asked[index], scoped)
+				}
+			}
+		})
 	}
 }
 

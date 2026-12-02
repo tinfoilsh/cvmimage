@@ -22,7 +22,7 @@ require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/common v0.72.0
 	github.com/stretchr/testify v1.12.1
-	github.com/tinfoilsh/encrypted-http-body-protocol v0.6.0
+	github.com/tinfoilsh/encrypted-http-body-protocol v0.7.1
 	github.com/tinfoilsh/modelwrap v0.3.0
 	github.com/tinfoilsh/tinfoil-config v0.3.1
 	github.com/tinfoilsh/tinfoil-go v0.17.0

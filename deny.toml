@@ -1,0 +1,15 @@
+# Checked by `cargo deny check advisories sources`.
+
+[graph]
+all-features = true
+
+[advisories]
+unsound = "all"
+unmaintained = "all"
+yanked = "deny"
+unused-ignored-advisory = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

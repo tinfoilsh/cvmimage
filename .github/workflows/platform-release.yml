@@ -85,7 +85,7 @@ jobs:
               exit 1
               ;;
           esac
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build platform endorsements
@@ -100,14 +100,14 @@ jobs:
           echo "digest=sha256:$(sha256sum platform/platform-endorsements.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
           echo "classic=sha256:$(sha256sum platform/platform-endorsements-classic.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - name: Attest platform endorsements
-        uses: actions/attest@7667f588f2f73a90cea6c7ac70e78266c4f76616 # v3.1.0
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: platform-endorsements.json
           subject-digest: ${{ steps.hash.outputs.digest }}
           predicate-type: https://tinfoil.sh/predicate/platform-endorsements/v2
           predicate-path: platform/platform-endorsements.json
       - name: Attest classic platform endorsements
-        uses: actions/attest@7667f588f2f73a90cea6c7ac70e78266c4f76616 # v3.1.0
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: platform-endorsements-classic.json
           subject-digest: ${{ steps.hash.outputs.classic }}

@@ -25,7 +25,7 @@ require (
 	github.com/tinfoilsh/encrypted-http-body-protocol v0.6.0
 	github.com/tinfoilsh/modelwrap v0.2.1
 	github.com/tinfoilsh/tinfoil-config v0.3.1
-	github.com/tinfoilsh/tinfoil-go v0.17.0-rc.14
+	github.com/tinfoilsh/tinfoil-go v0.17.0
 	golang.org/x/crypto v0.59.0
 	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.63.0
@@ -47,6 +47,7 @@ require (
 	github.com/google/go-configfs-tsm v0.3.3 // indirect
 	github.com/google/logger v1.1.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/kr/pretty v0.3.1 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/maxatome/go-testdeep v1.15.0 // indirect
 	github.com/miekg/dns v1.1.73 // indirect
@@ -68,4 +69,5 @@ require (
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
+	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c // indirect
 )

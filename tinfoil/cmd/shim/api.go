@@ -233,6 +233,7 @@ func NewShimServer(
 				Domain:        strings.ToLower(externalConfig.Env["DOMAIN"]),
 				RequestedHost: requestedHost(r),
 				Path:          r.URL.Path,
+				ScopeRequired: config.ScopedAuth,
 			}
 
 			if err := validator.Validate(validationReq); err != nil {

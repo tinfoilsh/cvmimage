@@ -12,6 +12,9 @@ type Request struct {
 	Domain        string `json:"domain,omitempty"`
 	RequestedHost string `json:"requested_host,omitempty"`
 	Path          string `json:"path,omitempty"`
+	// ScopeRequired asks the control plane to refuse the key when no key
+	// scope is set for the hostname.
+	ScopeRequired bool `json:"scope_required,omitempty"`
 }
 
 type Validator interface {

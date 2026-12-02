@@ -57,6 +57,31 @@ func TestVerifyOnline(t *testing.T) {
 	assert.NotNil(t, v.Validate(key.Request{APIKey: "bad-key"}))
 }
 
+// The control plane reads scope_required by name and its absence as false.
+func TestScopeRequiredIsSentOnlyWhenSet(t *testing.T) {
+	var sent string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		sent = string(body)
+	}))
+	defer server.Close()
+	v := &Validator{server: server.URL, client: server.Client()}
+	for _, tc := range []struct {
+		req  key.Request
+		want string
+	}{
+		{key.Request{APIKey: "test-key", Path: "/v1/models"}, `{"api_key":"test-key","path":"/v1/models"}`},
+		{key.Request{APIKey: "test-key", Path: "/v1/models", ScopeRequired: true}, `{"api_key":"test-key","path":"/v1/models","scope_required":true}`},
+	} {
+		if err := v.Validate(tc.req); err != nil {
+			t.Fatal(err)
+		}
+		if sent != tc.want {
+			t.Fatalf("validation request = %s, want %s", sent, tc.want)
+		}
+	}
+}
+
 func TestRejectHTTP(t *testing.T) {
 	_, err := NewValidator("http://localhost:8080/validate")
 	assert.NotNil(t, err)

@@ -245,22 +245,7 @@ func upgradeWhenReady(ctx context.Context, handler *atomic.Value, cert *atomic.P
 				if err != nil {
 					return fmt.Errorf("initializing API key verifier: %w", err)
 				}
-
-				// Verify OAuth JWT access tokens locally against the control
-				// plane's JWKS so they need no per-request round trip; opaque
-				// keys still fall through to the online validator. The JWKS
-				// loads best-effort and self-heals via refresh, so a
-				// control-plane blip at boot never disables local verification.
-				jwksURL := controlPlaneURL.JoinPath(".well-known", "jwks.json").String()
-				jwtValidator := localjwt.NewValidator(jwksURL, config.ControlPlane, localjwt.AccessTokenAudience, localjwt.RequiredScope)
-				log.Println("Local JWT validation enabled (OAuth access tokens verified in-enclave)")
-				// An accepted opaque key proceeds while the control plane is
-				// asked again in the background, so steady traffic does not
-				// wait on it. /metrics always waits for the answer.
-				validator = &metricsValidator{
-					online: onlineValidator,
-					chain:  key.NewChain(jwtValidator, key.NewCache(onlineValidator)),
-				}
+				validator = newKeyValidator(config, controlPlaneURL, onlineValidator)
 			} else {
 				log.Println("Warning: API key verification disabled (unauthenticated endpoint)")
 			}
@@ -299,6 +284,27 @@ func upgradeWhenReady(ctx context.Context, handler *atomic.Value, cert *atomic.P
 		boot.RecordStage(boot.StageShim, boot.StatusOK, time.Since(start), "")
 	}
 	boot.Complete()
+}
+
+// newKeyValidator returns the validator of an authenticated shim. With scoped
+// auth the control plane decides every credential.
+func newKeyValidator(config *shimconfig.Config, controlPlaneURL *url.URL, onlineValidator key.Validator) key.Validator {
+	// An accepted opaque key proceeds while the control plane is
+	// asked again in the background, so steady traffic does not
+	// wait on it. /metrics always waits for the answer.
+	chain := key.Validator(key.NewCache(onlineValidator))
+	if !config.ScopedAuth {
+		// Verify OAuth JWT access tokens locally against the control
+		// plane's JWKS so they need no per-request round trip; opaque
+		// keys still fall through to the online validator. The JWKS
+		// loads best-effort and self-heals via refresh, so a
+		// control-plane blip at boot never disables local verification.
+		jwksURL := controlPlaneURL.JoinPath(".well-known", "jwks.json").String()
+		jwtValidator := localjwt.NewValidator(jwksURL, config.ControlPlane, localjwt.AccessTokenAudience, localjwt.RequiredScope)
+		log.Println("Local JWT validation enabled (OAuth access tokens verified in-enclave)")
+		chain = key.NewChain(jwtValidator, chain)
+	}
+	return &metricsValidator{online: onlineValidator, chain: chain}
 }
 
 // waitForArtifact polls load until it succeeds or boot fails.

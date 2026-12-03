@@ -212,6 +212,51 @@
     "profile": "none",
     "qemu_source": "qemu:10.1.0"
   },
+  "small_0d_4gb_2cpu_new": {
+    "acpi_memory": "4096M",
+    "cpus": 2,
+    "disks": 3,
+    "memory": "4096M",
+    "pci_hole64_size": "4096G",
+    "profile": "none",
+    "qemu_source": "qemu:10.1.0"
+  },
+  "small_0d_8gb_2cpu_new": {
+    "acpi_memory": "8192M",
+    "cpus": 2,
+    "disks": 3,
+    "memory": "8192M",
+    "pci_hole64_size": "4096G",
+    "profile": "none",
+    "qemu_source": "qemu:10.1.0"
+  },
+  "small_0d_8gb_4cpu_new": {
+    "acpi_memory": "8192M",
+    "cpus": 4,
+    "disks": 3,
+    "memory": "8192M",
+    "pci_hole64_size": "4096G",
+    "profile": "none",
+    "qemu_source": "qemu:10.1.0"
+  },
+  "small_0d_16gb_2cpu_new": {
+    "acpi_memory": "16384M",
+    "cpus": 2,
+    "disks": 3,
+    "memory": "16384M",
+    "pci_hole64_size": "4096G",
+    "profile": "none",
+    "qemu_source": "qemu:10.1.0"
+  },
+  "small_0d_16gb_4cpu_new": {
+    "acpi_memory": "16384M",
+    "cpus": 4,
+    "disks": 3,
+    "memory": "16384M",
+    "pci_hole64_size": "4096G",
+    "profile": "none",
+    "qemu_source": "qemu:10.1.0"
+  },
   "small_0d_8gb_2cpu_4disk_new": {
     "acpi_memory": "8192M",
     "cpus": 2,

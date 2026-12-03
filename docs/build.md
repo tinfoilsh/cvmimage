@@ -139,7 +139,7 @@ the root filesystem, partition table, dm-verity metadata, and one validated
 artifact directory. Missing, duplicate, or malformed root-hash output fails
 the build.
 
-The disk contains only a fixed 2 GiB ext4 root partition and the exact
+The disk contains only a fixed 2 GiB EROFS root partition and the exact
 dm-verity hash partition calculated by `systemd-repart`. QEMU supplies the
 kernel, initrd, and firmware directly, so the image has no empty ESP. The build
 fails if the additive rootfs does not fit the fixed root partition.

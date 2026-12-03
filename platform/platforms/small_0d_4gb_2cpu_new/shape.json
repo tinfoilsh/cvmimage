@@ -1,0 +1,5 @@
+{
+  "cpus": 2,
+  "memory_mb": 4096,
+  "disks": 3
+}

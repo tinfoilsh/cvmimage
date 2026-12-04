@@ -2,6 +2,7 @@ package jwt
 
 import (
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -23,12 +24,17 @@ const (
 
 func mintToken(t *testing.T, priv ed25519.PrivateKey, kid, typ string, claims josejwt.Claims, scope string) string {
 	t.Helper()
-	signingKey := jose.JSONWebKey{Key: priv, KeyID: kid, Algorithm: string(jose.EdDSA)}
+	return signToken(t, jose.EdDSA, priv, kid, typ, claims, scope)
+}
+
+func signToken(t *testing.T, alg jose.SignatureAlgorithm, priv any, kid, typ string, claims josejwt.Claims, scope string) string {
+	t.Helper()
+	signingKey := jose.JSONWebKey{Key: priv, KeyID: kid, Algorithm: string(alg)}
 	opts := &jose.SignerOptions{}
 	if typ != "" {
 		opts = opts.WithType(jose.ContentType(typ))
 	}
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.EdDSA, Key: signingKey}, opts)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: alg, Key: signingKey}, opts)
 	if err != nil {
 		t.Fatalf("new signer: %v", err)
 	}
@@ -44,13 +50,17 @@ func mintToken(t *testing.T, priv ed25519.PrivateKey, kid, typ string, claims jo
 
 func jwksServer(t *testing.T, pub ed25519.PublicKey, kid string) *httptest.Server {
 	t.Helper()
-	set := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+	return serveJWKS(t, jose.JSONWebKey{
 		Key:       pub,
 		KeyID:     kid,
 		Algorithm: string(jose.EdDSA),
 		Use:       "sig",
-	}}}
-	body, err := json.Marshal(set)
+	})
+}
+
+func serveJWKS(t *testing.T, keys ...jose.JSONWebKey) *httptest.Server {
+	t.Helper()
+	body, err := json.Marshal(jose.JSONWebKeySet{Keys: keys})
 	if err != nil {
 		t.Fatalf("marshal jwks: %v", err)
 	}
@@ -107,6 +117,48 @@ func TestValidateAcceptsValidToken(t *testing.T) {
 	if err := v.Validate(chatRequest(token)); err != nil {
 		t.Fatalf("expected valid token, got %v", err)
 	}
+}
+
+func mldsaKey(t *testing.T, params mldsa.Parameters, alg jose.SignatureAlgorithm, kid string) (*mldsa.PrivateKey, jose.JSONWebKey) {
+	t.Helper()
+	priv, err := mldsa.GenerateKey(params)
+	if err != nil {
+		t.Fatalf("generate %s key: %v", alg, err)
+	}
+	return priv, jose.JSONWebKey{Key: priv.PublicKey(), KeyID: kid, Algorithm: string(alg), Use: "sig"}
+}
+
+func TestValidateAcceptsMLDSA44BesideEd25519(t *testing.T) {
+	const mldsaKID = "test-key-ml-dsa-44"
+	edPub, edPriv, _ := ed25519.GenerateKey(nil)
+	mldsaPriv, mldsaJWK := mldsaKey(t, mldsa.MLDSA44(), jose.MLDSA44, mldsaKID)
+
+	// The key set a rotation between the two algorithms publishes: a token
+	// under either key must validate while both are served.
+	srv := serveJWKS(t, jose.JSONWebKey{Key: edPub, KeyID: testKID, Algorithm: string(jose.EdDSA), Use: "sig"}, mldsaJWK)
+	defer srv.Close()
+	v := newTestValidator(t, srv.URL)
+
+	postQuantum := signToken(t, jose.MLDSA44, mldsaPriv, mldsaKID, "at+jwt", validClaims(time.Now()), RequiredScope)
+	if err := v.Validate(chatRequest(postQuantum)); err != nil {
+		t.Fatalf("expected ML-DSA-44 token to validate, got %v", err)
+	}
+	classical := mintToken(t, edPriv, testKID, "at+jwt", validClaims(time.Now()), RequiredScope)
+	if err := v.Validate(chatRequest(classical)); err != nil {
+		t.Fatalf("expected Ed25519 token to validate beside an ML-DSA-44 key, got %v", err)
+	}
+}
+
+func TestValidateRejectsUnlistedAlgorithm(t *testing.T) {
+	// The key is published and the signature is genuine, so only the
+	// algorithm allowlist refuses the token.
+	priv, jwk := mldsaKey(t, mldsa.MLDSA65(), jose.MLDSA65, testKID)
+	srv := serveJWKS(t, jwk)
+	defer srv.Close()
+	v := newTestValidator(t, srv.URL)
+
+	token := signToken(t, jose.MLDSA65, priv, testKID, "at+jwt", validClaims(time.Now()), RequiredScope)
+	expectStatus(t, v.Validate(chatRequest(token)), http.StatusUnauthorized)
 }
 
 func TestValidateFallsThroughForOpaqueKey(t *testing.T) {

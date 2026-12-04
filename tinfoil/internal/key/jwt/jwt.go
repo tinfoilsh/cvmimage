@@ -50,6 +50,12 @@ const (
 	fetchTimeout = 10 * time.Second
 )
 
+// signatureAlgorithms are the algorithms an access token may be signed with:
+// Ed25519, and the post-quantum ML-DSA-44 (FIPS 204, RFC 9964). A published
+// key verifies under one algorithm only, so the key a token names decides
+// which of them the token must carry.
+var signatureAlgorithms = []jose.SignatureAlgorithm{jose.EdDSA, jose.MLDSA44}
+
 // invalidToken refuses a token that is malformed, unsigned by a current key,
 // or expired, or that names the wrong issuer or audience.
 func invalidToken() *key.ValidationError {
@@ -197,7 +203,7 @@ func (v *Validator) Validate(req key.Request) error {
 		return key.ErrUnsupportedToken
 	}
 
-	token, err := josejwt.ParseSigned(req.APIKey, []jose.SignatureAlgorithm{jose.EdDSA})
+	token, err := josejwt.ParseSigned(req.APIKey, signatureAlgorithms)
 	if err != nil || len(token.Headers) == 0 {
 		return invalidToken()
 	}

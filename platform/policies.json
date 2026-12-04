@@ -395,5 +395,38 @@
         "extra_large_2d_b300_new"
       ]
     }
+  },
+  "tdx-b300-2-0-20-prod": {
+    "platform": "tdx",
+    "tdx": {
+      "qe_vendor_id": "939a7233f79c4ca9940a0db3957f0607",
+      "minimum_tee_tcb_svn": "03010200000000000000000000000000",
+      "mr_seam": "eddfa0c1750b39ba6c9b039c579a5039baea307f8290fc5e3636d70e6001749dc95a368b9d8a9c50c84d1c22b5642d3c",
+      "td_attributes": "0000001000000000",
+      "xfam": "e702060000000000",
+      "minimum_tcb_evaluation_data_number": 19,
+      "platform_measurements": [
+        "b200_56cpu_768gb_4gpu_4disk",
+        "tiny_0d_new",
+        "small_0d_new",
+        "small_0d_32gb_new",
+        "small_0d_4gb_2cpu_new",
+        "small_0d_8gb_2cpu_new",
+        "small_0d_8gb_4cpu_new",
+        "small_0d_16gb_2cpu_new",
+        "small_0d_16gb_4cpu_new",
+        "small_0d_8gb_2cpu_4disk_new",
+        "tiny_0d_4disk_new",
+        "small_0d_8gb_4cpu_4disk_new",
+        "small_0d_16gb_4cpu_4disk_new",
+        "small_0d_8gb_4cpu_5disk_new",
+        "medium_0d_new",
+        "medium_1d_cpu_new",
+        "medium_2d_new",
+        "32cpu_768gb_4gpu_4disk",
+        "extra_large_1d_b300_new",
+        "extra_large_2d_b300_new"
+      ]
+    }
   }
 }

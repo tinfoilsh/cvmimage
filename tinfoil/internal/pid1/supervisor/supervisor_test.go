@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ type fakeBackend struct {
 	beforeStart    func()
 	exitOnTERM     map[string]bool
 	cgroupSurvives map[string]bool
+	cgroupLingers  map[string]bool
 	cgroupKillErrs map[string]error
 	orphanPIDs     map[string][]int
 }
@@ -51,7 +53,7 @@ func newFakeBackend(sigchld chan os.Signal) *fakeBackend {
 		nextPID: 100, children: map[int]*fakeProcess{}, sigchld: sigchld,
 		started: make(chan int, 32), signaled: make(chan string, 32),
 		exitOnTERM: map[string]bool{}, cgroupSurvives: map[string]bool{}, cgroupKillErrs: map[string]error{},
-		orphanPIDs: map[string][]int{},
+		cgroupLingers: map[string]bool{}, orphanPIDs: map[string][]int{},
 	}
 }
 
@@ -132,7 +134,7 @@ func (p *fakeProcess) killCgroup() error {
 	p.backend.mu.Lock()
 	exited := p.exited
 	killErr := p.backend.cgroupKillErrs[p.name]
-	p.cgroupRunning = false
+	p.cgroupRunning = p.backend.cgroupLingers[p.name]
 	orphans := append([]int(nil), p.backend.orphanPIDs[p.name]...)
 	p.backend.orphanPIDs[p.name] = nil
 	p.backend.mu.Unlock()
@@ -737,6 +739,67 @@ func TestDrainKillsSurvivingCgroupAfterDirectChildExit(t *testing.T) {
 	}
 	if err := receive(t, result); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDrainExtendsLimitsForSlowStoppingService(t *testing.T) {
+	sigchld := make(chan os.Signal, 8)
+	backend := newFakeBackend(sigchld)
+	backend.cgroupSurvives["slow"] = true
+	backend.cgroupLingers["slow"] = true
+	manager := newManager(backend, sigchld, nil)
+	clock := newFakeClock()
+	supervisor := New(context.Background(), manager, Config{Clock: clock})
+	for _, service := range []Service{
+		{Name: "slow", StopGrace: time.Minute},
+		{Name: "peer"},
+	} {
+		service.Command = Command{Name: service.Name, Path: "/" + service.Name}
+		if err := supervisor.Start(context.Background(), service); err != nil {
+			t.Fatal(err)
+		}
+		_ = receive(t, backend.started)
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		result <- supervisor.Drain([][]string{{"slow", "peer"}}, time.Second, 2*time.Second)
+	}()
+	_ = receive(t, backend.signaled)
+	_ = receive(t, backend.signaled)
+	clock.fire(t, time.Minute)
+	_ = receive(t, backend.signaled)
+	_ = receive(t, backend.signaled)
+	clock.fire(t, time.Minute)
+	if err := receive(t, result); err == nil || !strings.Contains(err.Error(), "remained populated") {
+		t.Fatalf("Drain error = %v", err)
+	}
+}
+
+func TestCgroupScopeSignalsEveryMember(t *testing.T) {
+	directory := t.TempDir()
+	scope := &cgroupScope{path: directory}
+	if err := scope.signal(syscall.SIGUSR1); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("missing cgroup signal error = %v", err)
+	}
+	procs := filepath.Join(directory, "cgroup.procs")
+	if err := os.WriteFile(procs, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := scope.signal(syscall.SIGUSR1); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("empty cgroup signal error = %v", err)
+	}
+	received := make(chan os.Signal, 1)
+	signal.Notify(received, syscall.SIGUSR1)
+	defer signal.Stop(received)
+	if err := os.WriteFile(procs, fmt.Appendf(nil, "%d\n", os.Getpid()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := scope.signal(syscall.SIGUSR1); err != nil {
+		t.Fatal(err)
+	}
+	if got := receive(t, received); got != syscall.SIGUSR1 {
+		t.Fatalf("signal = %s", got)
 	}
 }
 

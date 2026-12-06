@@ -184,7 +184,8 @@ func runNVIDIABootstrapSteps(
 	)
 	if err := startService(ctx, supervisor.Service{
 		Name: persistenced.Name, Restart: true, Forking: true, Command: persistenced,
-		Ready: control.WaitForPersistenced,
+		Ready:     control.WaitForPersistenced,
+		StopGrace: time.Duration(gpuCount) * gpuReleaseGrace,
 	}); err != nil {
 		return fmt.Errorf("start nvidia-persistenced: %w", err)
 	}
@@ -284,6 +285,8 @@ func fabricManagerCommand() supervisor.Command {
 }
 
 const (
+	// The driver releases a confidential GPU's session in about four seconds.
+	gpuReleaseGrace   = 6 * time.Second
 	nvidiaDeviceWait  = 15 * time.Second
 	nvidiaDevicePoll  = 500 * time.Millisecond
 	cdiGenerateLimit  = 30 * time.Second

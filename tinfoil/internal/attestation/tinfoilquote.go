@@ -95,6 +95,7 @@ func tinfoilQuote(reportData [64]byte, quote []byte) ([]collateral.Entry, error)
 // dialTinfoilQuoteHost connects to the host's quoting service. The connection
 // ends tinfoilQuoteTimeout later, however slowly the host answers.
 func dialTinfoilQuoteHost() (*os.File, error) {
+	deadline := time.Now().Add(tinfoilQuoteTimeout)
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -113,7 +114,7 @@ func dialTinfoilQuoteHost() (*os.File, error) {
 		return nil, err
 	}
 	host := os.NewFile(uintptr(fd), "vsock")
-	if err := host.SetDeadline(time.Now().Add(tinfoilQuoteTimeout)); err != nil {
+	if err := host.SetDeadline(deadline); err != nil {
 		host.Close()
 		return nil, err
 	}

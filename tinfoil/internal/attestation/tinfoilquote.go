@@ -1,6 +1,7 @@
 package attestation
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -25,6 +26,10 @@ const (
 
 	tinfoilQuoteID       = "tinfoil-tdx-quote"
 	tinfoilRevocationsID = "tinfoil-tdx-revocations"
+
+	// A version 4 TDX quote holds its body after its header.
+	tdxQuoteHeaderSize = 48
+	tdxQuoteBodySize   = 584
 )
 
 type tinfoilQuoteRequest struct {
@@ -32,6 +37,9 @@ type tinfoilQuoteRequest struct {
 }
 
 type tinfoilQuoteReply struct {
+	Quote *struct {
+		Body []byte `json:"body"`
+	} `json:"quote"`
 	Collateral []struct {
 		Format string          `json:"format"`
 		Data   json.RawMessage `json:"data"`
@@ -45,13 +53,13 @@ type tinfoilQuoteReply struct {
 var tinfoilQuoteMissing atomic.Bool
 
 // optionalTinfoilQuote returns the collateral that carries the host's Tinfoil
-// quote for reportData. A document without it is still served: a verifier
-// that requires the second signature rejects it.
-func optionalTinfoilQuote(reportData [64]byte) ([]collateral.Entry, error) {
+// quote of a TDX quote for reportData. A document without it is still served:
+// a verifier that requires the second signature rejects it.
+func optionalTinfoilQuote(reportData [64]byte, quote []byte) ([]collateral.Entry, error) {
 	if platform, err := DevicePlatform(); err != nil || platform != PlatformTDX {
 		return nil, nil
 	}
-	entries, err := tinfoilQuote(reportData)
+	entries, err := tinfoilQuote(reportData, quote)
 	if missing := err != nil; tinfoilQuoteMissing.Swap(missing) != missing {
 		if missing {
 			log.Printf("Attestation documents carry no Tinfoil quote: %v", err)
@@ -62,7 +70,10 @@ func optionalTinfoilQuote(reportData [64]byte) ([]collateral.Entry, error) {
 	return entries, nil
 }
 
-func tinfoilQuote(reportData [64]byte) ([]collateral.Entry, error) {
+func tinfoilQuote(reportData [64]byte, quote []byte) ([]collateral.Entry, error) {
+	if len(quote) < tdxQuoteHeaderSize+tdxQuoteBodySize {
+		return nil, fmt.Errorf("TDX quote of %d bytes holds no body", len(quote))
+	}
 	device, err := tdxclient.OpenDevice()
 	if err != nil {
 		return nil, err
@@ -73,28 +84,47 @@ func tinfoilQuote(reportData [64]byte) ([]collateral.Entry, error) {
 		return nil, fmt.Errorf("getting TD report: result %d: %w", result, err)
 	}
 
+	host, err := dialTinfoilQuoteHost()
+	if err != nil {
+		return nil, fmt.Errorf("connecting to the host's quoting service: %w", err)
+	}
+	defer host.Close()
+	return requestTinfoilQuote(host, report.TdReport[:], quote[tdxQuoteHeaderSize:tdxQuoteHeaderSize+tdxQuoteBodySize])
+}
+
+// dialTinfoilQuoteHost connects to the host's quoting service. The connection
+// ends tinfoilQuoteTimeout later, however slowly the host answers.
+func dialTinfoilQuoteHost() (*os.File, error) {
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
-	host := os.NewFile(uintptr(fd), "vsock")
-	defer host.Close()
 	timeout := unix.NsecToTimeval(tinfoilQuoteTimeout.Nanoseconds())
-	for _, option := range []int{unix.SO_RCVTIMEO, unix.SO_SNDTIMEO} {
-		if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, option, &timeout); err != nil {
-			return nil, err
-		}
+	err = unix.SetsockoptTimeval(fd, unix.AF_VSOCK, unix.SO_VM_SOCKETS_CONNECT_TIMEOUT, &timeout)
+	if err == nil {
+		err = unix.Connect(fd, &unix.SockaddrVM{CID: unix.VMADDR_CID_HOST, Port: tinfoilQuotePort})
 	}
-	if err := unix.Connect(fd, &unix.SockaddrVM{CID: unix.VMADDR_CID_HOST, Port: tinfoilQuotePort}); err != nil {
-		return nil, fmt.Errorf("connecting to the host's quoting service: %w", err)
+	if err == nil {
+		// Deadlines need a non-blocking descriptor.
+		err = unix.SetNonblock(fd, true)
 	}
-	return requestTinfoilQuote(host, report.TdReport[:])
+	if err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	host := os.NewFile(uintptr(fd), "vsock")
+	if err := host.SetDeadline(time.Now().Add(tinfoilQuoteTimeout)); err != nil {
+		host.Close()
+		return nil, err
+	}
+	return host, nil
 }
 
 // requestTinfoilQuote exchanges one length-prefixed request and reply with
-// the host. The host is not trusted: only entries of the two expected formats
-// that decode are kept, under this guest's own IDs.
-func requestTinfoilQuote(host io.ReadWriter, tdReport []byte) ([]collateral.Entry, error) {
+// the host, for a TD report with the quote body that the document carries.
+// The host is not trusted: only entries of the two expected formats that
+// decode are kept, under this guest's own IDs.
+func requestTinfoilQuote(host io.ReadWriter, tdReport, body []byte) ([]collateral.Entry, error) {
 	request, err := json.Marshal(tinfoilQuoteRequest{TDReport: tdReport})
 	if err != nil {
 		return nil, err
@@ -118,7 +148,11 @@ func requestTinfoilQuote(host io.ReadWriter, tdReport []byte) ([]collateral.Entr
 		return nil, fmt.Errorf("parsing reply: %w", err)
 	}
 	if reply.Error != nil {
-		return nil, fmt.Errorf("host answered %s: %s", reply.Error.Code, reply.Error.Message)
+		return nil, fmt.Errorf("host answered %.64q: %.256q", reply.Error.Code, reply.Error.Message)
+	}
+	// A register that changed between the two reports gives another body.
+	if reply.Quote == nil || !bytes.Equal(reply.Quote.Body, body) {
+		return nil, fmt.Errorf("host signed another quote body than the document's")
 	}
 	ids := map[string]string{
 		collateral.TinfoilTDXQuoteV1Format:       tinfoilQuoteID,

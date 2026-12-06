@@ -40,7 +40,7 @@ func TestServicePoliciesAreExact(t *testing.T) {
 			exposeAttestationDevices: true,
 			deniedSyscalls:           restrictedServiceSyscalls,
 			restrictNamespaceOps:     true,
-			allowedSocketDomains:     []uint32{unix.AF_INET, unix.AF_INET6},
+			allowedSocketDomains:     []uint32{unix.AF_INET, unix.AF_INET6, unix.AF_VSOCK},
 		},
 		ServiceVolumes: {
 			noNewPrivileges: true,

@@ -151,9 +151,10 @@ func policyFor(service Service) (servicePolicy, bool) {
 			[]uint32{unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK},
 		), true
 	case ServiceShim:
+		// AF_VSOCK reaches the host's quoting service.
 		policy := restrictedServicePolicy(
 			[]int{unix.CAP_NET_BIND_SERVICE},
-			[]uint32{unix.AF_INET, unix.AF_INET6},
+			[]uint32{unix.AF_INET, unix.AF_INET6, unix.AF_VSOCK},
 		)
 		policy.exposeAttestationDevices = true
 		return policy, true

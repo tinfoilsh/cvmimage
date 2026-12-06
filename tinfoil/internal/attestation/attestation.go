@@ -152,9 +152,14 @@ func BuildAttestation(
 	if err != nil {
 		return nil, fmt.Errorf("preparing config attachment: %w", err)
 	}
-	return envelope.Build(envelope.BuildInput{
+	input := envelope.BuildInput{
 		Nonce: nonce, CryptoMaterial: material, DeviceEvidence: deviceEvidence, Collateral: entries, CollateralFormat: collateral.Format,
-	}, func(reportData [64]byte) (string, []byte, error) {
+	}
+	// Preflight documents must not contain collateral.
+	if len(entries) != 0 {
+		input.QuoteCollateral = optionalTinfoilQuote
+	}
+	return envelope.Build(input, func(reportData [64]byte) (string, []byte, error) {
 		rawQuote, platform, err := reportWithRetry(reportData)
 		if err != nil {
 			return "", nil, fmt.Errorf("obtaining hardware quote: %w", err)

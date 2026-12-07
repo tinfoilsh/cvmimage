@@ -71,7 +71,7 @@ func TestServiceSocketDomains(t *testing.T) {
 		{name: "shim-inet6", service: ServiceShim, domain: unix.AF_INET6, allowed: true},
 		{name: "shim-unix", service: ServiceShim, domain: unix.AF_UNIX},
 		{name: "shim-packet", service: ServiceShim, domain: unix.AF_PACKET},
-		{name: "shim-vsock", service: ServiceShim, domain: unix.AF_VSOCK},
+		{name: "shim-vsock", service: ServiceShim, domain: unix.AF_VSOCK, allowed: true},
 		{name: "egress-inet", service: ServiceEgress, domain: unix.AF_INET, allowed: true},
 		{name: "egress-inet6", service: ServiceEgress, domain: unix.AF_INET6, allowed: true},
 		{name: "egress-netlink", service: ServiceEgress, domain: unix.AF_NETLINK, allowed: true},
@@ -84,10 +84,10 @@ func TestServiceSocketDomains(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if test.allowed && test.domain == unix.AF_INET6 {
-				fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+			if test.allowed && (test.domain == unix.AF_INET6 || test.domain == unix.AF_VSOCK) {
+				fd, err := unix.Socket(test.domain, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 				if errors.Is(err, syscall.EAFNOSUPPORT) {
-					t.Skip("host kernel does not support IPv6 sockets")
+					t.Skip("host kernel does not support IPv6 or vsock sockets")
 				}
 				if err != nil {
 					t.Fatal(err)

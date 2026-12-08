@@ -6,10 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -20,7 +18,6 @@ import (
 	tinfoilattestation "tinfoil/internal/attestation"
 	"tinfoil/internal/boot"
 	"tinfoil/internal/config"
-	"tinfoil/internal/key"
 	"tinfoil/internal/metrics"
 
 	"github.com/tinfoilsh/encrypted-http-body-protocol/identity"
@@ -71,71 +68,6 @@ func pathAllowed(allowedPaths []string, path string) bool {
 	return false
 }
 
-func requestedHost(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.Host)
-	if err != nil {
-		host = r.Host
-	}
-	return strings.ToLower(host)
-}
-
-// requiresAuth reports whether path requires API key authentication.
-// If authenticatedEndpoints is nil (not configured), it defaults to only
-// requiring auth for /v1/chat/completions for backwards compatibility.
-// If authenticatedEndpoints is an empty slice, no paths require auth.
-func requiresAuth(authenticatedEndpoints *[]string, path string) bool {
-	if authenticatedEndpoints == nil {
-		return path == "/v1/chat/completions"
-	}
-	return pathAllowed(*authenticatedEndpoints, path)
-}
-
-// metricsValidator validates /metrics online-only: the local JWT leg accepts
-// any inference-scoped token without consulting the control plane, which would
-// bypass its admin-key requirement for /metrics. All other paths use the full
-// chain.
-type metricsValidator struct {
-	online key.Validator
-	chain  key.Validator
-}
-
-func (v *metricsValidator) Validate(req key.Request) error {
-	if req.Path == "/metrics" {
-		return v.online.Validate(req)
-	}
-	return v.chain.Validate(req)
-}
-
-// extractBearerToken returns the token portion of an Authorization header,
-// accepting any capitalization of the "Bearer" scheme.
-func extractBearerToken(header string) string {
-	const scheme = "bearer "
-	if len(header) < len(scheme) || !strings.EqualFold(header[:len(scheme)], scheme) {
-		return ""
-	}
-	return strings.TrimSpace(header[len(scheme):])
-}
-
-// writeValidationFailure returns the refusal the validator wrote. Its status
-// passes through unchanged so relays that cannot decrypt an EHBP error body
-// can still tell exhausted credit (402) from rate limiting (429).
-func writeValidationFailure(w http.ResponseWriter, err error) {
-	var refusal *key.ValidationError
-	if !errors.As(err, &refusal) || refusal.StatusCode < http.StatusBadRequest || refusal.StatusCode > maxHTTPErrorStatus {
-		writeAPIError(w, errServer)
-		return
-	}
-	if refusal.RetryAfter != "" {
-		w.Header().Set("Retry-After", refusal.RetryAfter)
-	}
-	writeAPIError(w, apiError{
-		status:  refusal.StatusCode,
-		errType: refusal.Type,
-		code:    refusal.Code,
-		message: refusal.Message,
-	})
-}
-
 func corsMiddleware(config *config.Config, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
@@ -175,8 +107,6 @@ func corsMiddleware(config *config.Config, next http.Handler) http.Handler {
 }
 
 func NewShimServer(
-	validator key.Validator,
-	rateLimiter *RateLimiter,
 	identityBody tinfoilattestation.Identity,
 	expectedGPUs int,
 	ehbpIdentity *identity.Identity,
@@ -219,55 +149,7 @@ func NewShimServer(
 		},
 	}
 
-	// A CONNECT carries no path for requiresAuth to match, so it always needs a key.
-	authorize := func(w http.ResponseWriter, r *http.Request) bool {
-		apiKey := extractBearerToken(r.Header.Get("Authorization"))
-		if validator != nil && (r.Method == http.MethodConnect || requiresAuth(config.AuthenticatedEndpoints, r.URL.Path)) {
-			if len(apiKey) == 0 {
-				writeAPIError(w, errAPIKeyRequired)
-				return false
-			}
-
-			validationReq := key.Request{
-				APIKey:        apiKey,
-				Domain:        strings.ToLower(externalConfig.Env["DOMAIN"]),
-				RequestedHost: requestedHost(r),
-				Path:          r.URL.Path,
-				ScopeRequired: config.ScopedAuth,
-			}
-
-			if err := validator.Validate(validationReq); err != nil {
-				log.Printf("Warning: failed to validate API key: %v", err)
-				writeValidationFailure(w, err)
-				return false
-			}
-		}
-
-		if rateLimiter != nil {
-			if apiKey == "" {
-				writeAPIError(w, errAPIKeyRequired)
-				return false
-			}
-			limiter := rateLimiter.Limit(apiKey)
-			if reservation := limiter.Reserve(); !reservation.OK() || reservation.Delay() > 0 {
-				// Reserve reports how long until a token frees up; cancel so
-				// the rejected request does not consume it.
-				delay := reservation.Delay()
-				reservation.Cancel()
-				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(delay)))
-				writeAPIError(w, errRateLimited)
-				return false
-			}
-		}
-		return true
-	}
-
-	proxyHandler := ehbpMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !authorize(w, r) {
-			return
-		}
-		proxy.ServeHTTP(w, r)
-	}))
+	proxyHandler := ehbpMiddleware(&proxy)
 
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(config.Paths) > 0 && !pathAllowed(config.Paths, r.URL.Path) {
@@ -279,11 +161,7 @@ func NewShimServer(
 
 	registerObservabilityHandlers(mux, ehbpMiddleware, identityBody, expectedGPUs, ehbpIdentity, tlsCert, collateralSource, externalConfig)
 
-	// Fail closed: an authenticated deployment with no validator must not tunnel.
-	if config.Authenticated && validator == nil {
-		tunnelTargets = nil
-	}
-	return wrapShimMux(config, tunnels(tunnelTargets, authorize, mux))
+	return wrapShimMux(config, tunnels(tunnelTargets, mux))
 }
 
 func NewObservabilityServer(

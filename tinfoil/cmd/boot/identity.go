@@ -19,14 +19,13 @@ import (
 // NodeIdentity holds the cryptographic identity generated during boot.
 type NodeIdentity struct {
 	TLSKey *ecdsa.PrivateKey
-	// HPKEKey is the MLKEM768-X25519 key that the attestation document
-	// endorses.
-	HPKEKey [attestation.MLKEM768X25519PublicKeySize]byte
-	// LegacyHPKEKey is the X25519 key that the certificate's hpke SANs
-	// carry for clients that predate the hybrid KEM.
-	LegacyHPKEKey [attestation.X25519PublicKeySize]byte
-	Domain        string
-	WorkloadKeys  []envelope.CryptoMaterialItem
+	// HPKEKey is the X25519 key that the attestation document's hpke item
+	// and the certificate's hpke SANs carry for existing clients.
+	HPKEKey [attestation.X25519PublicKeySize]byte
+	// HPKEPQKey is the MLKEM768-X25519 key that the hpke-pq item carries.
+	HPKEPQKey    [attestation.MLKEM768X25519PublicKeySize]byte
+	Domain       string
+	WorkloadKeys []envelope.CryptoMaterialItem
 }
 
 func generateIdentity(shimCfg *shimconfig.Config, externalConfig *shimconfig.ExternalConfig) (*NodeIdentity, error) {
@@ -46,7 +45,7 @@ func generateIdentity(shimCfg *shimconfig.Config, externalConfig *shimconfig.Ext
 		return nil, fmt.Errorf("loading HPKE identity: %w", err)
 	}
 
-	hpkeKey, legacyHPKEKey, err := attestation.HPKEPublicKeys(serverIdentity)
+	hpkePQKey, hpkeKey, err := attestation.HPKEPublicKeys(serverIdentity)
 	if err != nil {
 		return nil, err
 	}
@@ -58,10 +57,10 @@ func generateIdentity(shimCfg *shimconfig.Config, externalConfig *shimconfig.Ext
 
 	log.Printf("Identity generated: domain=%s", domain)
 	return &NodeIdentity{
-		TLSKey:        privateKey,
-		HPKEKey:       hpkeKey,
-		LegacyHPKEKey: legacyHPKEKey,
-		Domain:        domain,
+		TLSKey:    privateKey,
+		HPKEKey:   hpkeKey,
+		HPKEPQKey: hpkePQKey,
+		Domain:    domain,
 	}, nil
 }
 

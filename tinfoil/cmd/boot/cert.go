@@ -111,7 +111,7 @@ func certificateDomains(id *NodeIdentity, shimCfg *shimconfig.Config) ([]string,
 	}
 
 	var encodedDomains []string
-	hpkeKeyDomains, err := dcode.Encode(id.LegacyHPKEKey[:], "hpke."+encodedSANDomain)
+	hpkeKeyDomains, err := dcode.Encode(id.HPKEKey[:], "hpke."+encodedSANDomain)
 	if err != nil {
 		return nil, fmt.Errorf("encoding HPKE key: %w", err)
 	}

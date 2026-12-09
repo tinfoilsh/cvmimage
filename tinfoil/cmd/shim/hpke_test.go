@@ -32,7 +32,7 @@ func TestShimServesAndDecryptsBothHPKEKeys(t *testing.T) {
 		_, _ = io.Copy(w, r.Body)
 	}))
 	defer upstream.Close()
-	handler := NewShimServer(nil, nil, tinfoilattestation.Identity{HPKEKey: hybrid}, 0, id, nil, staticCollateralSource{},
+	handler := NewShimServer(nil, nil, tinfoilattestation.Identity{HPKEKey: legacy, HPKEPQKey: hybrid}, 0, id, nil, staticCollateralSource{},
 		&config.Config{}, &config.ExternalConfig{}, upstream.Listener.Addr().String(), nil)
 	server := httptest.NewServer(handler)
 	defer server.Close()

@@ -34,9 +34,10 @@ func fetchCPUAttestation(domain string, shimCfg *shimconfig.Config) (json.RawMes
 
 func (id *NodeIdentity) attestationBody() attestation.Identity {
 	return attestation.Identity{
-		TLSKeyFP: tlsutil.KeyFPBytes(id.TLSKey.Public().(*ecdsa.PublicKey)),
-		HPKEKey:  id.HPKEKey,
-		Workload: id.WorkloadKeys,
+		TLSKeyFP:  tlsutil.KeyFPBytes(id.TLSKey.Public().(*ecdsa.PublicKey)),
+		HPKEKey:   id.HPKEKey,
+		HPKEPQKey: id.HPKEPQKey,
+		Workload:  id.WorkloadKeys,
 	}
 }
 

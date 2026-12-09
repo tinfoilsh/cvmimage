@@ -192,13 +192,14 @@ func upgradeWhenReady(ctx context.Context, handler *atomic.Value, cert *atomic.P
 		if !ok {
 			return fmt.Errorf("TLS key is not ECDSA")
 		}
-		hpkeKey, _, err := tinfoilattestation.HPKEPublicKeys(serverIdentity)
+		hpkePQKey, hpkeKey, err := tinfoilattestation.HPKEPublicKeys(serverIdentity)
 		if err != nil {
 			return err
 		}
 		identityBody := tinfoilattestation.Identity{
-			TLSKeyFP: tlsutil.KeyFPBytes(&tlsPub.PublicKey),
-			HPKEKey:  hpkeKey,
+			TLSKeyFP:  tlsutil.KeyFPBytes(&tlsPub.PublicKey),
+			HPKEKey:   hpkeKey,
+			HPKEPQKey: hpkePQKey,
 		}
 
 		identityBody.Workload, err = waitForArtifact("Attested workload keys", func() ([]envelope.CryptoMaterialItem, error) {

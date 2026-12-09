@@ -1,7 +1,6 @@
 package attestation
 
 import (
-	"bytes"
 	"crypto/ecdh"
 	"crypto/hpke"
 	"encoding/binary"
@@ -56,9 +55,18 @@ func TestHPKEPublicKeysRejectsSingleKeyIdentity(t *testing.T) {
 	}
 }
 
-func TestCryptoMaterialEndorsesHybridHPKEKey(t *testing.T) {
-	var body Identity
-	copy(body.HPKEKey[:], bytes.Repeat([]byte{0xbb}, len(body.HPKEKey)))
+// TestReleasedVerifierReadsX25519HPKEItem checks that a document with both
+// HPKE items passes the envelope checks of the tinfoil-go release that this
+// module pins, that its hpke item is the X25519 key in the X25519 format,
+// which is the id and format that the released verifier's HPKEPublicKey and
+// its EHBP client select, and that its hpke-pq item is the hybrid key.
+func TestReleasedVerifierReadsX25519HPKEItem(t *testing.T) {
+	id, err := identity.NewIdentity()
+	require.NoError(t, err)
+	hybrid, legacy, err := HPKEPublicKeys(id)
+	require.NoError(t, err)
+	body := Identity{HPKEKey: legacy, HPKEPQKey: hybrid}
+
 	nonce := make([]byte, envelope.NonceSize)
 	encoded, err := envelope.Build(envelope.BuildInput{Nonce: nonce, CryptoMaterial: body.CryptoMaterial()},
 		func([64]byte) (string, []byte, error) {
@@ -70,9 +78,14 @@ func TestCryptoMaterialEndorsesHybridHPKEKey(t *testing.T) {
 
 	item, ok := doc.CryptoMaterialItem(envelope.CryptoMaterialIDHPKE)
 	require.True(t, ok, "document has no hpke item")
-	require.Equal(t, "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1", item.Format)
-	data, err := hex.DecodeString(item.Data)
+	require.Equal(t, envelope.KeyX25519HPKEV1Format, item.Format)
+	require.Equal(t, hex.EncodeToString(legacy[:]), item.Data)
+
+	pq, ok := doc.CryptoMaterialItem("hpke-pq")
+	require.True(t, ok, "document has no hpke-pq item")
+	require.Equal(t, "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1", pq.Format)
+	data, err := hex.DecodeString(pq.Data)
 	require.NoError(t, err)
 	require.Len(t, data, 1216)
-	require.Equal(t, body.HPKEKey[:], data)
+	require.Equal(t, id.MarshalPublicKey(), data)
 }

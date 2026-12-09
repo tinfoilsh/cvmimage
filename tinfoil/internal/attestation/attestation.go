@@ -31,6 +31,11 @@ const (
 	PlatformTDX    = "tdx"
 )
 
+// CryptoMaterialIDHPKEPQ is the id of the item that endorses the
+// MLKEM768-X25519 key. A verifier that doesn't know it ignores it and keeps
+// using the X25519 key in the hpke item. tinfoil-go does not define it yet.
+const CryptoMaterialIDHPKEPQ = "hpke-pq"
+
 // KeyMLKEM768X25519HPKEV1Format is a raw 1216-byte MLKEM768-X25519 (X-Wing)
 // public key for HPKE KEM 0x647a: the 1184-byte ML-KEM-768 encapsulation key
 // followed by the 32-byte X25519 key. tinfoil-go does not define it yet.
@@ -44,22 +49,26 @@ const (
 
 type Identity struct {
 	TLSKeyFP [32]byte
-	HPKEKey  [MLKEM768X25519PublicKeySize]byte
-	Workload []envelope.CryptoMaterialItem
+	// HPKEKey is the X25519 key, endorsed as the hpke item.
+	HPKEKey [X25519PublicKeySize]byte
+	// HPKEPQKey is the MLKEM768-X25519 key, endorsed as the hpke-pq item.
+	HPKEPQKey [MLKEM768X25519PublicKeySize]byte
+	Workload  []envelope.CryptoMaterialItem
 }
 
 func (a Identity) CryptoMaterial() []envelope.CryptoMaterialItem {
 	items := []envelope.CryptoMaterialItem{
 		{ID: envelope.CryptoMaterialIDTLS, Format: envelope.KeySPKIFPSHA256V1Format, Data: hex.EncodeToString(a.TLSKeyFP[:])},
-		{ID: envelope.CryptoMaterialIDHPKE, Format: KeyMLKEM768X25519HPKEV1Format, Data: hex.EncodeToString(a.HPKEKey[:])},
+		{ID: envelope.CryptoMaterialIDHPKE, Format: envelope.KeyX25519HPKEV1Format, Data: hex.EncodeToString(a.HPKEKey[:])},
+		{ID: CryptoMaterialIDHPKEPQ, Format: KeyMLKEM768X25519HPKEV1Format, Data: hex.EncodeToString(a.HPKEPQKey[:])},
 	}
 	return append(items, a.Workload...)
 }
 
-// HPKEPublicKeys returns the public keys of an EHBP identity: the
-// MLKEM768-X25519 key that the attestation document endorses, and the X25519
-// legacy key that the identity also serves so that clients that predate the
-// hybrid KEM keep working. It rejects an identity that lacks either key.
+// HPKEPublicKeys returns the public keys of an EHBP identity: its primary
+// MLKEM768-X25519 key and the X25519 legacy key that it also serves for
+// clients that predate the hybrid KEM. It rejects an identity that lacks
+// either key.
 func HPKEPublicKeys(id *identity.Identity) (hybrid [MLKEM768X25519PublicKeySize]byte, legacy [X25519PublicKeySize]byte, err error) {
 	exported, err := id.Export()
 	if err != nil {

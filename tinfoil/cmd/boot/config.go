@@ -152,6 +152,9 @@ func loadMeasuredConfig(diskPath, installPath string, launchHash func() (string,
 	if err := validateModelCount(len(config.Models)); err != nil {
 		return nil, "", err
 	}
+	if config.ShimCfg.Authenticated {
+		return nil, "", fmt.Errorf("shim API key authentication is not supported")
+	}
 
 	return config, actualHash, nil
 }

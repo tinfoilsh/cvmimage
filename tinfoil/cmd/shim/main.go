@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
-	"net/url"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
@@ -22,16 +21,12 @@ import (
 
 	"github.com/tinfoilsh/encrypted-http-body-protocol/identity"
 	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
-	"golang.org/x/time/rate"
 
 	tinfoilattestation "tinfoil/internal/attestation"
 	"tinfoil/internal/attestationmaterial"
 	"tinfoil/internal/attestedkeys"
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
-	"tinfoil/internal/key"
-	localjwt "tinfoil/internal/key/jwt"
-	"tinfoil/internal/key/online"
 	tlsutil "tinfoil/internal/tls"
 )
 
@@ -232,32 +227,6 @@ func upgradeWhenReady(ctx context.Context, handler *atomic.Value, cert *atomic.P
 			return fmt.Errorf("boot stage failed, not enabling proxy")
 		}
 
-		// API key validator
-		var validator key.Validator
-		if config.ControlPlane != "" {
-			controlPlaneURL, err := url.Parse(config.ControlPlane)
-			if err != nil {
-				return fmt.Errorf("parsing control plane URL: %w", err)
-			}
-
-			if config.Authenticated {
-				onlineValidator, err := online.NewValidator(controlPlaneURL.JoinPath("api", "shim", "validate-key").String())
-				if err != nil {
-					return fmt.Errorf("initializing API key verifier: %w", err)
-				}
-				validator = newKeyValidator(config, controlPlaneURL, onlineValidator)
-			} else {
-				log.Println("Warning: API key verification disabled (unauthenticated endpoint)")
-			}
-		} else {
-			log.Println("Warning: API key verification disabled (no control plane)")
-		}
-
-		var rateLimiter *RateLimiter
-		if config.RateLimit > 0 {
-			rateLimiter = NewRateLimiter(rate.Limit(config.RateLimit), config.RateBurst)
-		}
-
 		upstreamHost := resolveUpstreamHost(config.UpstreamContainer)
 		upstreamAddr := fmt.Sprintf("%s:%d", upstreamHost, config.UpstreamPort)
 		log.Printf("Shim upstream resolved: %s → %s", config.UpstreamContainer, upstreamAddr)
@@ -267,7 +236,7 @@ func upgradeWhenReady(ctx context.Context, handler *atomic.Value, cert *atomic.P
 			return fmt.Errorf("loading published ports: %w", err)
 		}
 
-		fullHandler := NewShimServer(validator, rateLimiter, identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig, upstreamAddr, targets)
+		fullHandler := NewShimServer(identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig, upstreamAddr, targets)
 		handler.Store(http.HandlerFunc(fullHandler.ServeHTTP))
 
 		log.Println("Shim fully operational")
@@ -284,27 +253,6 @@ func upgradeWhenReady(ctx context.Context, handler *atomic.Value, cert *atomic.P
 		boot.RecordStage(boot.StageShim, boot.StatusOK, time.Since(start), "")
 	}
 	boot.Complete()
-}
-
-// newKeyValidator returns the validator of an authenticated shim. With scoped
-// auth the control plane decides every credential.
-func newKeyValidator(config *shimconfig.Config, controlPlaneURL *url.URL, onlineValidator key.Validator) key.Validator {
-	// An accepted opaque key proceeds while the control plane is
-	// asked again in the background, so steady traffic does not
-	// wait on it. /metrics always waits for the answer.
-	chain := key.Validator(key.NewCache(onlineValidator))
-	if !config.ScopedAuth {
-		// Verify OAuth JWT access tokens locally against the control
-		// plane's JWKS so they need no per-request round trip; opaque
-		// keys still fall through to the online validator. The JWKS
-		// loads best-effort and self-heals via refresh, so a
-		// control-plane blip at boot never disables local verification.
-		jwksURL := controlPlaneURL.JoinPath(".well-known", "jwks.json").String()
-		jwtValidator := localjwt.NewValidator(jwksURL, config.ControlPlane, localjwt.AccessTokenAudience, localjwt.RequiredScope)
-		log.Println("Local JWT validation enabled (OAuth access tokens verified in-enclave)")
-		chain = key.NewChain(jwtValidator, chain)
-	}
-	return &metricsValidator{online: onlineValidator, chain: chain}
 }
 
 // waitForArtifact polls load until it succeeds or boot fails.

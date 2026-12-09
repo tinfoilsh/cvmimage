@@ -120,8 +120,8 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/theupdateframework/go-tuf/v2 v2.4.2 h1:w7976/W8uTwlsegP5nRymlpjPgrwSh+AXUf85is6nJk=
 github.com/theupdateframework/go-tuf/v2 v2.4.2/go.mod h1:JqBrIUnNLAaNq/8GmBcEMFWfAFBbqp/MkJEJseXKbks=
-github.com/tinfoilsh/encrypted-http-body-protocol v0.6.0 h1:ZuCt56AHK1bF8oJStkeFEfRkW+7sNfsfH47ggadfAuo=
-github.com/tinfoilsh/encrypted-http-body-protocol v0.6.0/go.mod h1:zF6e0gesDXC8AkrVWs7BxiRZV2xF5jgqH2rljdaGOk8=
+github.com/tinfoilsh/encrypted-http-body-protocol v0.7.2 h1:EXjPvgcXR6IZptaqGnMe89T07DepFa/ttaItxnYufhY=
+github.com/tinfoilsh/encrypted-http-body-protocol v0.7.2/go.mod h1:zF6e0gesDXC8AkrVWs7BxiRZV2xF5jgqH2rljdaGOk8=
 github.com/tinfoilsh/modelwrap v0.3.0 h1:XZnBu5YsCm35EOx3XQq93JH0gDqpuTyMUbFKrbETUL0=
 github.com/tinfoilsh/modelwrap v0.3.0/go.mod h1:y3ov37f4WkQVA0jwJ/Rg7yQtKZuZloaQC+U7GgSoa8w=
 github.com/tinfoilsh/tinfoil-config v0.3.1 h1:FlECV1u0xHmXSzRXWaVa0vsapcgW5eE5fdQ3fNtjeto=

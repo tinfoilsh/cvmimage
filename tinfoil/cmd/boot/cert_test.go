@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
 	"os"
@@ -137,7 +138,9 @@ func TestMeasuredFirewallDefinesHTTP01Chain(t *testing.T) {
 }
 
 func TestCertificateDomainsKeepHPKEWithoutLegacyAttestation(t *testing.T) {
-	id := &NodeIdentity{Domain: "enclave.example.com", HPKEKeyBytes: []byte("public HPKE key")}
+	id := &NodeIdentity{Domain: "enclave.example.com"}
+	copy(id.HPKEKey[:], bytes.Repeat([]byte{0xaa}, len(id.HPKEKey)))
+	copy(id.HPKEPQKey[:], bytes.Repeat([]byte{0xbb}, len(id.HPKEPQKey)))
 	for _, ownDomain := range []bool{false, true} {
 		for _, wildcard := range []bool{false, true} {
 			config := &shimconfig.Config{TLSMode: "cert-proxy", TLSChallengeMode: "dns", TLSOwnSANDomain: ownDomain, TLSWildcard: wildcard, PublishAttestation: true}
@@ -149,7 +152,8 @@ func TestCertificateDomainsKeepHPKEWithoutLegacyAttestation(t *testing.T) {
 			if ownDomain {
 				suffix = "hpke.example.com"
 			}
-			encoded, err := dcode.Encode(id.HPKEKeyBytes, suffix)
+			// The SANs carry the X25519 key, not the hybrid key.
+			encoded, err := dcode.Encode(id.HPKEKey[:], suffix)
 			if err != nil {
 				t.Fatal(err)
 			}

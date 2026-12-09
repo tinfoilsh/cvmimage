@@ -68,10 +68,11 @@ let
       "cmd/egress"
       "cmd/pid1"
       "cmd/shim"
+      "cmd/time"
       "cmd/volumeworker"
     ];
     postInstall = ''
-      for command in boot containers egress pid1 shim; do
+      for command in boot containers egress pid1 shim time; do
         mv "$out/bin/$command" "$out/bin/tinfoil-$command"
       done
       mv "$out/bin/volumeworker" "$out/bin/tinfoil-volume-worker"

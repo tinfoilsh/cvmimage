@@ -35,8 +35,8 @@ func anchorGuestClock(ctx context.Context) (string, error) {
 	return anchorClock(ctx, source, setSystemClock, clockRetryInterval)
 }
 
-// anchorClock sets UTC once from authenticated timestamps. Nothing adjusts the
-// clock afterward, so later readings are this anchor plus protected elapsed time.
+// anchorClock sets UTC once from authenticated timestamps. Afterward only
+// tinfoil-time adjusts the clock, by slewing it toward later timestamps.
 func anchorClock(parent context.Context, source clockSource, set func(time.Time) error, retry time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, clockBootstrapLimit)
 	defer cancel()

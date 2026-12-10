@@ -24,9 +24,15 @@ func (source *scriptedClockSource) Acquire(context.Context) (timeanchor.Anchor, 
 	return timeanchor.Anchor{UTC: now.UTC().Add(source.ahead), Observed: now}, nil
 }
 
+const (
+	slewDeadline  = 5 * time.Second
+	slewTolerance = 100 * time.Millisecond
+)
+
 func TestClockIsSlewedByItsDistanceFromAuthenticatedTime(t *testing.T) {
 	const ahead = 7 * time.Second
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), slewDeadline)
+	defer cancel()
 	source := &scriptedClockSource{failures: 2, ahead: ahead}
 	var slewed []time.Duration
 	keepClock(ctx, source, func(offset time.Duration) error {
@@ -37,7 +43,7 @@ func TestClockIsSlewedByItsDistanceFromAuthenticatedTime(t *testing.T) {
 	if source.calls != 3 || len(slewed) != 1 {
 		t.Fatalf("acquired %d times and slewed the clock %d times", source.calls, len(slewed))
 	}
-	if miss := (slewed[0] - ahead).Abs(); miss > time.Second {
+	if miss := (slewed[0] - ahead).Abs(); miss > slewTolerance {
 		t.Fatalf("slewed by %s for a clock %s behind", slewed[0], ahead)
 	}
 }

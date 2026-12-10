@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hpke"
 	"crypto/rand"
 	"fmt"
 	"log"
@@ -65,7 +67,9 @@ func generateIdentity(shimCfg *shimconfig.Config, externalConfig *shimconfig.Ext
 // identity.FromFile would create a fresh key world-readable (0644).
 func loadOrCreateHPKEIdentity(path string) (*identity.Identity, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
-		i, err := identity.NewIdentity()
+		// EHBP v0.7 NewIdentity also generates an MLKEM768-X25519 key,
+		// which the attestation document does not carry yet.
+		i, err := identity.NewIdentityForKEM(hpke.DHKEM(ecdh.X25519()))
 		if err != nil {
 			return nil, fmt.Errorf("creating HPKE identity: %w", err)
 		}

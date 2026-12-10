@@ -208,10 +208,10 @@ let
 
     ${pkgs.lib.optionalString gpuSupport ''
     install_new 0755 ${nvattest}/usr/bin/nvattest "$root/usr/bin/nvattest" -D
-    install_new 0644 ${nvattest}/usr/lib/x86_64-linux-gnu/libnvat.so.1.2.2 \
-      "$root/usr/lib/x86_64-linux-gnu/libnvat.so.1.2.2" -D
-    link_new libnvat.so.1.2.2 \
-      "$root/usr/lib/x86_64-linux-gnu/libnvat.so.1"
+    install_new 0644 ${nvattest}/usr/lib/x86_64-linux-gnu/libnvat.so.2.1.0 \
+      "$root/usr/lib/x86_64-linux-gnu/libnvat.so.2.1.0" -D
+    link_new libnvat.so.2.1.0 \
+      "$root/usr/lib/x86_64-linux-gnu/libnvat.so.2"
 
     mkdir -p "$root/usr/lib/tinfoil/kernel-modules"
     ${moduleInstalls}

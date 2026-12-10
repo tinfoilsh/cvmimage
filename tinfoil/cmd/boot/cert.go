@@ -44,7 +44,7 @@ func obtainCertificate(id *NodeIdentity, att *verifier.Document, shimCfg *shimco
 	}
 
 	var encodedDomains []string
-	hpkeKeyDomains, err := dcode.Encode(id.HPKEKeyBytes, "hpke."+encodedSANDomain)
+	hpkeKeyDomains, err := dcode.Encode(id.HPKEKey[:], "hpke."+encodedSANDomain)
 	if err != nil {
 		return fmt.Errorf("encoding HPKE key: %w", err)
 	}

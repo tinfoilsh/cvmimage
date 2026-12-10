@@ -10,7 +10,8 @@ let
   retryDelaySeconds = 8;
 
   # A transfer that stays below this rate for this long counts as failed, so
-  # that the retries and then the next URL take over.
+  # that the retries and then the next URL take over. A file with no second
+  # URL keeps waiting instead.
   minBytesPerSecond = 262144;
   slowSeconds = 30;
 
@@ -26,15 +27,20 @@ let
     );
 in
 args:
+let
+  fallbackUrls = archiveUrls args.url;
+in
 pkgs.fetchurl (
   removeAttrs args [ "url" ]
   // {
-    urls = [ args.url ] ++ archiveUrls args.url;
+    urls = [ args.url ] ++ fallbackUrls;
     curlOptsList = [
       "--retry"
       (toString retries)
       "--retry-delay"
       (toString retryDelaySeconds)
+    ]
+    ++ lib.optionals (fallbackUrls != [ ]) [
       "--speed-limit"
       (toString minBytesPerSecond)
       "--speed-time"

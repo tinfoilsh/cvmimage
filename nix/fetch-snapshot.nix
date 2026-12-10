@@ -1,5 +1,6 @@
 # Fetches a pinned file from snapshot.ubuntu.com, which can answer 5xx for
-# longer than fetchurl's default retries last, and for some files for minutes.
+# longer than fetchurl's default retries last, and for some files for minutes,
+# or serve a file at a few tens of kilobytes per second.
 { pkgs }:
 
 let
@@ -7,6 +8,11 @@ let
 
   retries = 8;
   retryDelaySeconds = 8;
+
+  # A transfer that stays below this rate for this long counts as failed, so
+  # that the retries and then the next URL take over.
+  minBytesPerSecond = 262144;
+  slowSeconds = 30;
 
   poolMarker = "/pool/";
   archivePool = "https://archive.ubuntu.com/ubuntu/pool/";
@@ -29,6 +35,10 @@ pkgs.fetchurl (
       (toString retries)
       "--retry-delay"
       (toString retryDelaySeconds)
+      "--speed-limit"
+      (toString minBytesPerSecond)
+      "--speed-time"
+      (toString slowSeconds)
     ];
   }
 )

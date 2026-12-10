@@ -1,10 +1,9 @@
 --- a/nv-attestation-cli/CMakeLists.txt
 +++ b/nv-attestation-cli/CMakeLists.txt
-@@ -95,10 +95,18 @@
+@@ -117,10 +117,16 @@
      endif()
  endif()
  
-+find_package(LibXml2 REQUIRED)
 +find_package(Threads REQUIRED)
 +find_package(ZLIB REQUIRED)
 +
@@ -12,7 +11,6 @@
      nvat::nvat
      nlohmann_json::nlohmann_json
      CLI11::CLI11
-+    LibXml2::LibXml2
 +    Threads::Threads
 +    ZLIB::ZLIB
 +    ${CMAKE_DL_LIBS}

@@ -52,7 +52,7 @@ let
 
   # The measured host owns CUDA, CDI, attestation, and fabric operation only.
   nvidiaPayloadPaths = [
-    "lib/firmware/nvidia/595.71.05/gsp_ga10x.bin"
+    "lib/firmware/nvidia/595.112.13/gsp_ga10x.bin"
     "usr/bin/nv-fabricmanager"
     "usr/bin/nvidia-cdi-hook"
     "usr/bin/nvidia-container-runtime"
@@ -61,26 +61,26 @@ let
     "usr/bin/nvidia-smi"
     "usr/lib/x86_64-linux-gnu/libcuda.so"
     "usr/lib/x86_64-linux-gnu/libcuda.so.1"
-    "usr/lib/x86_64-linux-gnu/libcuda.so.595.71.05"
+    "usr/lib/x86_64-linux-gnu/libcuda.so.595.112.13"
     "usr/lib/x86_64-linux-gnu/libnvfm.so.1"
     "usr/lib/x86_64-linux-gnu/libnvidia-cfg.so.1"
-    "usr/lib/x86_64-linux-gnu/libnvidia-cfg.so.595.71.05"
-    "usr/lib/x86_64-linux-gnu/libnvidia-gpucomp.so.595.71.05"
+    "usr/lib/x86_64-linux-gnu/libnvidia-cfg.so.595.112.13"
+    "usr/lib/x86_64-linux-gnu/libnvidia-gpucomp.so.595.112.13"
     "usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"
-    "usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.71.05"
+    "usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.13"
     "usr/lib/x86_64-linux-gnu/libnvidia-nscq.so"
     "usr/lib/x86_64-linux-gnu/libnvidia-nscq.so.2"
     "usr/lib/x86_64-linux-gnu/libnvidia-nscq.so.2.0"
-    "usr/lib/x86_64-linux-gnu/libnvidia-nscq.so.595.71.05"
+    "usr/lib/x86_64-linux-gnu/libnvidia-nscq.so.595.112.13"
     "usr/lib/x86_64-linux-gnu/libnvidia-nvvm.so.4"
-    "usr/lib/x86_64-linux-gnu/libnvidia-nvvm.so.595.71.05"
+    "usr/lib/x86_64-linux-gnu/libnvidia-nvvm.so.595.112.13"
     "usr/lib/x86_64-linux-gnu/libnvidia-nvvm70.so.4"
-    "usr/lib/x86_64-linux-gnu/libnvidia-pkcs11-openssl3.so.595.71.05"
+    "usr/lib/x86_64-linux-gnu/libnvidia-pkcs11-openssl3.so.595.112.13"
     "usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1"
-    "usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.595.71.05"
+    "usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.595.112.13"
     "usr/lib/x86_64-linux-gnu/libnvidia-sandboxutils.so.1"
-    "usr/lib/x86_64-linux-gnu/libnvidia-sandboxutils.so.595.71.05"
-    "usr/lib/x86_64-linux-gnu/libnvidia-tileiras.so.595.71.05"
+    "usr/lib/x86_64-linux-gnu/libnvidia-sandboxutils.so.595.112.13"
+    "usr/lib/x86_64-linux-gnu/libnvidia-tileiras.so.595.112.13"
     "usr/share/nvidia/files.d"
     "usr/share/nvidia/nvswitch"
   ];
@@ -208,10 +208,10 @@ let
 
     ${pkgs.lib.optionalString gpuSupport ''
     install_new 0755 ${nvattest}/usr/bin/nvattest "$root/usr/bin/nvattest" -D
-    install_new 0644 ${nvattest}/usr/lib/x86_64-linux-gnu/libnvat.so.1.2.2 \
-      "$root/usr/lib/x86_64-linux-gnu/libnvat.so.1.2.2" -D
-    link_new libnvat.so.1.2.2 \
-      "$root/usr/lib/x86_64-linux-gnu/libnvat.so.1"
+    install_new 0644 ${nvattest}/usr/lib/x86_64-linux-gnu/libnvat.so.2.1.0 \
+      "$root/usr/lib/x86_64-linux-gnu/libnvat.so.2.1.0" -D
+    link_new libnvat.so.2.1.0 \
+      "$root/usr/lib/x86_64-linux-gnu/libnvat.so.2"
 
     mkdir -p "$root/usr/lib/tinfoil/kernel-modules"
     ${moduleInstalls}

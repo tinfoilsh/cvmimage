@@ -1,6 +1,6 @@
 --- a/nv-attestation-sdk-cpp/CMakeLists.txt
 +++ b/nv-attestation-sdk-cpp/CMakeLists.txt
-@@ -37,33 +37,10 @@
+@@ -43,35 +43,10 @@
  
  list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
  
@@ -8,7 +8,8 @@
 -    Corrosion
 -    GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
 -    # Use a tag that has a fix for https://github.com/corrosion-rs/corrosion/issues/590
--    GIT_TAG 6be991bb34c348dfb8344be22f3606288ea5c7fd
+-    GIT_TAG v0.6.1
+-    GIT_SHALLOW TRUE
 -    EXCLUDE_FROM_ALL
 -)
 -FetchContent_MakeAvailable(Corrosion)
@@ -17,6 +18,7 @@
 -  regorus
 -  GIT_REPOSITORY https://github.com/microsoft/regorus.git
 -  GIT_TAG regorus-v0.4.0
+-  GIT_SHALLOW TRUE
 +add_library(regorus_ffi STATIC IMPORTED GLOBAL)
 +set_target_properties(regorus_ffi PROPERTIES
 +  IMPORTED_LOCATION "@REGORUS_LIBRARY@"
@@ -37,7 +39,7 @@
  
  set(JWT_DISABLE_PICOJSON ON CACHE BOOL "Disable picojson support in jwt-cpp")
  set(JWT_BUILD_EXAMPLES OFF CACHE BOOL "Disable building jwt-cpp examples")
-@@ -179,16 +156,18 @@
+@@ -335,16 +310,18 @@
    set(_EP_CFLAGS "${CMAKE_C_FLAGS} -fPIC")
  
    # Build OpenSSL statically — RHEL8 ships 1.1.1 but the code needs 3.x APIs
@@ -46,12 +48,12 @@
 +  set(OPENSSL_INSTALL_DIR "${OPENSSL_STAGE_DIR}/usr")
  
    ExternalProject_Add(openssl_external
--    URL https://github.com/openssl/openssl/releases/download/openssl-3.6.1/openssl-3.6.1.tar.gz
--    URL_HASH SHA256=b1bfedcd5b289ff22aee87c9d600f515767ebf45f77168cb6d64f231f518a82e
+-    URL https://github.com/openssl/openssl/releases/download/openssl-3.6.4/openssl-3.6.4.tar.gz
+-    URL_HASH SHA256=9bffaa1ad1e07b354c21bd3324ec02fa15579f45a7d0494b3e74bc449b7333ef
+-    CONFIGURE_COMMAND <SOURCE_DIR>/Configure
 +    DOWNLOAD_COMMAND ${CMAKE_COMMAND} -E copy_directory "@OPENSSL_SOURCE@" <SOURCE_DIR>
 +    COMMAND chmod -R u+w <SOURCE_DIR>
 +    PATCH_COMMAND patch -d <SOURCE_DIR> -p1 -i "@OPENSSL_PATCH@"
--    CONFIGURE_COMMAND <SOURCE_DIR>/Configure
 +    CONFIGURE_COMMAND "@PERL@" <SOURCE_DIR>/Configure
        "CC=${_EP_CC}"
        "CFLAGS=${_EP_CFLAGS}"
@@ -62,10 +64,10 @@
        --libdir=lib
        no-shared
        no-tests      # Skip ~100+ test binaries — not needed, saves link-time memory
-@@ -198,7 +177,10 @@
+@@ -354,7 +331,10 @@
        no-engine     # Disable deprecated ENGINE API — unused with static linking
        no-dtls       # Disable DTLS — SDK uses TLS only, not UDP-based DTLS
-     BUILD_COMMAND make -j${CMAKE_BUILD_PARALLEL_LEVEL}
+     BUILD_COMMAND make -j${NVAT_BUILD_JOBS}
 -    INSTALL_COMMAND make install_sw install_ssldirs
 +    INSTALL_COMMAND make DESTDIR=${OPENSSL_STAGE_DIR} install_sw
 +    COMMAND sed -i "s|prefix=/usr|prefix=${OPENSSL_INSTALL_DIR}|" ${OPENSSL_INSTALL_DIR}/lib/pkgconfig/libcrypto.pc
@@ -74,10 +76,23 @@
      BUILD_IN_SOURCE 1
    )
  
-@@ -224,8 +206,8 @@
+@@ -379,8 +359,10 @@
+   set(LIBXML2_INSTALL_DIR "${CMAKE_BINARY_DIR}/libxml2-install")
+ 
+   ExternalProject_Add(libxml2_external
+-    URL https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz
+-    URL_HASH SHA256=98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
++    DOWNLOAD_COMMAND ${CMAKE_COMMAND} -E copy_directory "@LIBXML2_SOURCE@" <SOURCE_DIR>
++    COMMAND chmod -R u+w <SOURCE_DIR>
++    # The copy gives each file a new time; equal times keep make from regenerating the autotools files.
++    COMMAND find <SOURCE_DIR> -exec touch -r <SOURCE_DIR>/configure {} +
+     CONFIGURE_COMMAND <SOURCE_DIR>/configure
+       --prefix=${LIBXML2_INSTALL_DIR}
+       --disable-shared
+@@ -411,8 +393,8 @@
  
    ExternalProject_Add(xmlsec_external
-     DEPENDS openssl_external
+     DEPENDS openssl_external libxml2_external
 -    URL https://github.com/lsh123/xmlsec/releases/download/xmlsec-1_2_39/xmlsec1-1.2.39.tar.gz
 -    URL_HASH SHA256=15f2f55ea5968e578fcd24b3b427e553876c86c147dc7f03923e98fc2768a1fa
 +    DOWNLOAD_COMMAND ${CMAKE_COMMAND} -E copy_directory "@XMLSEC_SOURCE@" <SOURCE_DIR>
@@ -85,32 +100,40 @@
      CONFIGURE_COMMAND <SOURCE_DIR>/configure
        --prefix=${XMLSEC_INSTALL_DIR}
        --disable-shared
-@@ -253,8 +235,8 @@
+@@ -441,8 +423,8 @@
  
    ExternalProject_Add(curl_external
      DEPENDS openssl_external
--    URL https://github.com/curl/curl/releases/download/curl-7_88_1/curl-7.88.1.tar.gz
--    URL_HASH SHA256=cdb38b72e36bc5d33d5b8810f8018ece1baa29a8f215b4495e495ded82bbf3c7
+-    URL https://github.com/curl/curl/releases/download/curl-8_22_0/curl-8.22.0.tar.gz
+-    URL_HASH SHA256=d54dd598bf05927a726deb38df31c6a255ba83ff1de57c5d1464dac3ed8f44a1
 +    DOWNLOAD_COMMAND ${CMAKE_COMMAND} -E copy_directory "@CURL_SOURCE@" <SOURCE_DIR>
 +    COMMAND chmod -R u+w <SOURCE_DIR>
      CONFIGURE_COMMAND <SOURCE_DIR>/configure
        --prefix=${CURL_INSTALL_DIR}
        --with-openssl=${OPENSSL_INSTALL_DIR}
-@@ -357,7 +339,7 @@
+@@ -454,6 +436,7 @@
+       --without-librtmp
+       --without-libpsl
+       --disable-ldap
++      --disable-docs
+       --disable-shared
+       --enable-static
+       "CC=${_EP_CC}"
+@@ -567,7 +550,7 @@
    PRIVATE
      src
      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 -    ${regorus_SOURCE_DIR}/bindings/ffi
 +    @REGORUS_INCLUDE@
-     # spdlog and fmt include dirs (linked statically via TARGET_FILE below)
      ${spdlog_SOURCE_DIR}/include
      ${fmt_SOURCE_DIR}/include
-@@ -408,7 +390,7 @@
+     ${zcbor_SOURCE_DIR}/include
+@@ -638,7 +621,7 @@
  )
  
  # Ensure dependencies are built before nvat
--add_dependencies(nvat regorus_ffi spdlog fmt curl_external xmlsec_external openssl_external)
-+add_dependencies(nvat spdlog fmt curl_external xmlsec_external openssl_external)
+-add_dependencies(nvat regorus_ffi spdlog fmt curl_external xmlsec_external openssl_external zcbor_lib)
++add_dependencies(nvat spdlog fmt curl_external xmlsec_external openssl_external zcbor_lib)
  
  # todo (p0): remove cmake configuration helpers
  install(TARGETS nvat

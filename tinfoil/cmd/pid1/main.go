@@ -39,6 +39,7 @@ const (
 	containersName   = "tinfoil-containers"
 	shimName         = "tinfoil-shim"
 	egressName       = "tinfoil-egress"
+	timeName         = "tinfoil-time"
 	volumesName      = "tinfoil-volume"
 	containerdSocket = "/run/containerd/containerd.sock"
 	dockerSocket     = "/run/docker.sock"
@@ -323,6 +324,12 @@ func runLifecycle(parent context.Context, deps lifecycleDeps, readiness *readine
 		Name: egressName, Restart: true,
 		Command: hardenedCommand(hardening.ServiceEgress, boot.EgressBinary),
 		PIDFile: boot.EgressPIDPath,
+	}); err != nil {
+		return err
+	}
+	if err := deps.services.Start(bootCtx, supervisor.Service{
+		Name: timeName, Restart: true,
+		Command: hardenedCommand(hardening.ServiceTime, boot.TimeBinary),
 	}); err != nil {
 		return err
 	}

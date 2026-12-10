@@ -17,6 +17,10 @@ func buildSPDMReport(tlvs []tlvEntry) []byte {
 		opaque = append(opaque, hdr...)
 		opaque = append(opaque, t.val...)
 	}
+	return spdmReportWithOpaque(opaque)
+}
+
+func spdmReportWithOpaque(opaque []byte) []byte {
 	var buf []byte
 	buf = append(buf, make([]byte, spdmRequestLen)...)
 	buf = append(buf, make([]byte, 5)...)
@@ -28,6 +32,23 @@ func buildSPDMReport(tlvs []tlvEntry) []byte {
 	buf = append(buf, opaque...)
 	buf = append(buf, make([]byte, 64)...)
 	return buf
+}
+
+// A value type the versioned layout puts between an entry's type and size.
+// The parser must skip it, so the tests use one that would read as a size.
+const testOpaqueValueType = 0x86
+
+func buildVersionedSPDMReport(profile uint16, major byte, tlvs []tlvEntry) []byte {
+	opaque := []byte(opaqueMagic)
+	opaque = binary.LittleEndian.AppendUint16(opaque, profile)
+	opaque = append(opaque, major, 0, 0, 0)
+	for _, t := range tlvs {
+		opaque = binary.LittleEndian.AppendUint16(opaque, t.typ)
+		opaque = binary.LittleEndian.AppendUint16(opaque, testOpaqueValueType)
+		opaque = binary.LittleEndian.AppendUint16(opaque, uint16(len(t.val)))
+		opaque = append(opaque, t.val...)
+	}
+	return spdmReportWithOpaque(opaque)
 }
 
 type tlvEntry struct {
@@ -356,4 +377,70 @@ func TestCheckOpaqueDataVersionMissing(t *testing.T) {
 	}
 	// should not panic when field is absent
 	checkOpaqueDataVersion(fields, "test-device")
+}
+
+func TestValidateTopologyVersionedOpaqueData(t *testing.T) {
+	gpuReports := make([][]byte, 8)
+	for i := range gpuReports {
+		gpuReports[i] = buildVersionedSPDMReport(opaqueProfile, opaqueMaxMajorVersion, []tlvEntry{
+			{typ: fieldPDI, val: switchPDIsForGPU()},
+		})
+	}
+	var switchReports [][]byte
+	for _, device := range [][]byte{switchDevA, switchDevB, switchDevC, switchDevD} {
+		switchReports = append(switchReports, buildVersionedSPDMReport(opaqueProfile, opaqueMaxMajorVersion, []tlvEntry{
+			{typ: fieldPDI, val: device},
+			{typ: fieldGPUPDIs, val: allGPUPDIs()},
+		}))
+	}
+	if err := validateTopology(gpuReports, switchReports, hopperGPUCount, hopperSwitchCount); err != nil {
+		t.Fatalf("expected topology OK, got: %v", err)
+	}
+
+	// The same fabric with one GPU wired to another switch must still be refused.
+	gpuReports[3] = buildVersionedSPDMReport(opaqueProfile, opaqueMaxMajorVersion, []tlvEntry{
+		{typ: fieldPDI, val: append(append([]byte{}, switchA...), append(switchB, append(switchC, gpuPDI5...)...)...)},
+	})
+	if err := validateTopology(gpuReports, switchReports, hopperGPUCount, hopperSwitchCount); err == nil {
+		t.Fatal("expected a GPU that sees another switch set to be refused")
+	}
+}
+
+func TestVersionedOpaqueDataVersionComesFromHeader(t *testing.T) {
+	report := buildVersionedSPDMReport(opaqueProfile, 2, []tlvEntry{
+		{typ: fieldOpaqueDataVersion, val: []byte{0x07, 0x00}},
+		{typ: fieldPDI, val: switchPDIsForGPU()},
+	})
+	fields, err := parseSPDMOpaqueFields(report)
+	if err != nil {
+		t.Fatalf("parseSPDMOpaqueFields: %v", err)
+	}
+	if got := fields[fieldOpaqueDataVersion]; len(got) != 1 || got[0] != 2 {
+		t.Errorf("opaque data version = %v, want the header's major version 2", got)
+	}
+	if got := fields[fieldPDI]; hex.EncodeToString(got) != hex.EncodeToString(switchPDIsForGPU()) {
+		t.Errorf("switch PDI field differs from what the report carries")
+	}
+}
+
+func TestVersionedOpaqueDataRefusals(t *testing.T) {
+	entries := []tlvEntry{{typ: fieldPDI, val: switchPDIsForGPU()}}
+	if _, err := parseSPDMOpaqueFields(buildVersionedSPDMReport(opaqueProfile, opaqueMaxMajorVersion+1, entries)); err == nil {
+		t.Error("expected a major version above the supported one to be refused")
+	}
+	if _, err := parseSPDMOpaqueFields(buildVersionedSPDMReport(opaqueProfile+1, opaqueMaxMajorVersion, entries)); err == nil {
+		t.Error("expected an unknown profile to be refused")
+	}
+
+	// An entry whose size runs past the end of the data.
+	opaque := []byte(opaqueMagic)
+	opaque = binary.LittleEndian.AppendUint16(opaque, opaqueProfile)
+	opaque = append(opaque, opaqueMaxMajorVersion, 0, 0, 0)
+	opaque = binary.LittleEndian.AppendUint16(opaque, fieldPDI)
+	opaque = binary.LittleEndian.AppendUint16(opaque, testOpaqueValueType)
+	opaque = binary.LittleEndian.AppendUint16(opaque, pdiSize)
+	opaque = append(opaque, switchA[:pdiSize-1]...)
+	if _, err := parseSPDMOpaqueFields(spdmReportWithOpaque(opaque)); err == nil {
+		t.Error("expected an entry that overruns the data to be refused")
+	}
 }

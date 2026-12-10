@@ -652,6 +652,54 @@ func TestLocalRateLimitSendsRetryAfter(t *testing.T) {
 	}
 }
 
+// TestShimAloneSetsCORSOriginAndCredentials pins that only the shim says who
+// may read a response and whether credentials are allowed: browsers refuse
+// either header when a workload's own copy repeats it. A workload may still
+// expose response headers of its own.
+func TestShimAloneSetsCORSOriginAndCredentials(t *testing.T) {
+	const origin = "https://app.example"
+	const workloadExposed = "X-Upstream"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Access-Control-Expose-Headers", workloadExposed)
+	}))
+	defer upstream.Close()
+	handler := testServer(t, nil, upstream.Listener.Addr().(*net.TCPAddr).Port)
+
+	get := func(requestOrigin string) http.Header {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		if requestOrigin != "" {
+			req.Header.Set("Origin", requestOrigin)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		return rec.Result().Header
+	}
+	withOrigin, withoutOrigin := get(origin), get("")
+
+	for name, want := range map[string]string{
+		"Access-Control-Allow-Origin":      origin,
+		"Access-Control-Allow-Credentials": "true",
+	} {
+		if got := withOrigin.Values(name); len(got) != 1 || got[0] != want {
+			t.Errorf("with Origin: %s = %q, want only %q", name, got, want)
+		}
+		if got := withoutOrigin.Values(name); len(got) != 0 {
+			t.Errorf("without Origin: %s = %q, want none", name, got)
+		}
+	}
+	exposed := strings.Join(withOrigin.Values("Access-Control-Expose-Headers"), ", ")
+	for _, name := range []string{attestationFormatHeader, workloadExposed} {
+		if !strings.Contains(exposed, name) {
+			t.Errorf("with Origin: Access-Control-Expose-Headers = %q, want it to name %s", exposed, name)
+		}
+	}
+}
+
 // TestPreflightAnswerIsReusable pins that a browser may keep an allowed
 // origin's preflight answer, and that a refused origin's is never cacheable.
 func TestPreflightAnswerIsReusable(t *testing.T) {

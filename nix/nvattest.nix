@@ -9,8 +9,8 @@ let
   };
 
   attestationSdk = source "attestation-sdk"
-    "https://github.com/NVIDIA/attestation-sdk/archive/9d12801cea8a198ea0f29640dfaf8a4017c841c5.tar.gz"
-    "sha256-e41BjJV4C1tRqYtZ347AYzIjBiwtGEBOJ3FRWbWItsg=";
+    "https://github.com/NVIDIA/attestation-sdk/archive/da4949b4cd8e9ab95a27fced2eb08163877786a3.tar.gz"
+    "sha256-XSMVVrAlCTC9rMiShiqLMey8JJusEbeYr7KBORQSMK8=";
   cli11 = source "cli11"
     "https://github.com/CLIUtils/CLI11/archive/bfffd37e1f804ca4fae1caae106935791696b6a9.tar.gz"
     "sha256-q5q6TgSex0xjdWFf/4e6dhrN0qWPDjIgWBpdkCTlLys=";
@@ -26,15 +26,21 @@ let
   jsonSource = source "json"
     "https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz"
     "sha256-tOInM4YYi/cbHCWP2R0jlFzlaTN0ZVgHFMWagz9Wnvk=";
+  zcborSource = source "zcbor"
+    "https://github.com/NordicSemiconductor/zcbor/archive/bd28ef9fc2abe154cb420c232910a1a9f8258114.tar.gz"
+    "sha256-ADoxsuqgRGyeSGp1vjYPzqX5h7mIsy4wOtiUFF0IvCg=";
   opensslSource = source "openssl"
-    "https://github.com/openssl/openssl/releases/download/openssl-3.6.1/openssl-3.6.1.tar.gz"
-    "sha256-pj8ekUqkZPEnevY3i+42uF//cWyr1tgWSaSn0V+DjjU=";
+    "https://github.com/openssl/openssl/releases/download/openssl-3.6.4/openssl-3.6.4.tar.gz"
+    "sha256-w5uwijJ/OnGwaBnpI37QUFd+qjzuncFC4VgyFGIez8A=";
+  libxml2Source = source "libxml2"
+    "https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz"
+    "sha256-4N3UrekDuHMtY2ZnUxWjJSfrOiAof3IaHKxtbRcznRo=";
   xmlsecSource = source "xmlsec"
     "https://github.com/lsh123/xmlsec/releases/download/xmlsec-1_2_39/xmlsec1-1.2.39.tar.gz"
     "sha256-v4gbjei20nkgCLOUyOvEkx9vT3TcfaVfHQ7wbVQx56A=";
   curlSource = source "curl"
-    "https://github.com/curl/curl/releases/download/curl-7_88_1/curl-7.88.1.tar.gz"
-    "sha256-A+ig2Cjyu4QE5gh9X5yvvHPjYMRT9jo45QmPAOBpgpA=";
+    "https://github.com/curl/curl/releases/download/curl-8_22_0/curl-8.22.0.tar.gz"
+    "sha256-3GBq7T5iU08VargRfd86qmAnheWRRd7ijH55PCw+ghY=";
   regorusSource = source "regorus"
     "https://github.com/microsoft/regorus/archive/${regorusRevision}.tar.gz"
     "sha256-bb4rCGFItwXQB+JlIObzkVOfEi8y+PFR3xMufTwB94U=";
@@ -71,7 +77,7 @@ let
 
   nvattestBuilt = pkgs.stdenv.mkDerivation {
     pname = "nvattest";
-    version = "1.2.2";
+    version = "2.1.0";
     src = attestationSdk;
     patches = [
       ./patches/nvattest-pinned-sources.patch
@@ -85,6 +91,7 @@ let
         --replace-fail '@OPENSSL_SOURCE@' '${opensslSource}' \
         --replace-fail '@OPENSSL_PATCH@' '${./patches/openssl-reproducible-buildinfo.patch}' \
         --replace-fail '@PERL@' '${pkgs.perl}/bin/perl' \
+        --replace-fail '@LIBXML2_SOURCE@' '${libxml2Source}' \
         --replace-fail '@XMLSEC_SOURCE@' '${xmlsecSource}' \
         --replace-fail '@CURL_SOURCE@' '${curlSource}'
     '';
@@ -95,7 +102,6 @@ let
       pkgs.patchelf
     ];
     buildInputs = [
-      pkgs.libxml2
       pkgs.zlib
     ];
     cmakeDir = "../nv-attestation-cli";
@@ -108,6 +114,7 @@ let
       "-DFETCHCONTENT_SOURCE_DIR_JWT-CPP=${jwtCpp}"
       "-DFETCHCONTENT_SOURCE_DIR_FMT=${fmtSource}"
       "-DFETCHCONTENT_SOURCE_DIR_SPDLOG=${spdlogSource}"
+      "-DFETCHCONTENT_SOURCE_DIR_ZCBOR=${zcborSource}"
       "-DCMAKE_INSTALL_PREFIX=/usr"
       "-DCMAKE_INSTALL_BINDIR=bin"
       "-DCMAKE_INSTALL_LIBDIR=lib"
@@ -123,7 +130,7 @@ let
     env = {
       SOURCE_DATE_EPOCH = "0";
       # Never seed self-referential -rpath tokens into NIX_LDFLAGS. The
-      # external openssl/xmlsec/curl steps keep default store rpaths so their
+      # external openssl/libxml2/xmlsec/curl steps keep default store rpaths so their
       # configure-time test binaries run; only the final link is rpath-free.
       NIX_NO_SELF_RPATH = "1";
     };
@@ -142,15 +149,15 @@ let
     installPhase = ''
       runHook preInstall
       install -Dm0755 nvattest "$out/usr/bin/nvattest"
-      install -Dm0644 nv-attestation-sdk-build/libnvat.so.1.2.2 \
-        "$out/usr/lib/x86_64-linux-gnu/libnvat.so.1.2.2"
+      install -Dm0644 nv-attestation-sdk-build/libnvat.so.2.1.0 \
+        "$out/usr/lib/x86_64-linux-gnu/libnvat.so.2.1.0"
       strip --strip-unneeded \
         "$out/usr/bin/nvattest" \
-        "$out/usr/lib/x86_64-linux-gnu/libnvat.so.1.2.2"
+        "$out/usr/lib/x86_64-linux-gnu/libnvat.so.2.1.0"
       patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 \
         --remove-rpath "$out/usr/bin/nvattest"
       patchelf --remove-rpath \
-        "$out/usr/lib/x86_64-linux-gnu/libnvat.so.1.2.2"
+        "$out/usr/lib/x86_64-linux-gnu/libnvat.so.2.1.0"
       runHook postInstall
     '';
     doCheck = false;

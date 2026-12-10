@@ -28,6 +28,19 @@ const (
 	fieldGPUPDIs           = 26 // Switch report: connected GPU PDIs, followed by port map
 	fieldOpaqueDataVersion = 34 // Opaque data format version
 
+	// Versioned opaque data starts with a header, and each of its entries
+	// carries a value type between the type and the size:
+	// [Magic(6) | Profile(2) | Major | Minor | Patch | Padding] [Type(2) | ValueType(2) | Size(2) | Value(Size)]...
+	// Data without the magic is in the legacy layout: [Type(2) | Size(2) | Value(Size)]...
+	opaqueMagic             = "NVDAOD"
+	opaqueHeaderLen         = 12
+	opaqueProfileOffset     = 6
+	opaqueMajorOffset       = 8
+	opaqueProfile           = 0
+	opaqueMaxMajorVersion   = 2
+	opaqueLegacyEntryLen    = 4
+	opaqueVersionedEntryLen = 6
+
 	// HGX H100/H200 PPCIe: 8 GPUs ↔ 4 NVSwitches.
 	hopperGPUCount    = 8
 	hopperSwitchCount = 4
@@ -85,12 +98,25 @@ func parseSPDMOpaqueFields(report []byte) (map[uint16][]byte, error) {
 	}
 	data = data[:opaqueLen]
 
-	// Parse TLV entries: [Type(2) | Size(2) | Value(Size)]...
+	entryLen := opaqueLegacyEntryLen
+	start := 0
+	versioned := len(data) >= opaqueHeaderLen && string(data[:len(opaqueMagic)]) == opaqueMagic
+	if versioned {
+		if profile := binary.LittleEndian.Uint16(data[opaqueProfileOffset:]); profile != opaqueProfile {
+			return nil, fmt.Errorf("unsupported opaque data profile %d", profile)
+		}
+		if major := data[opaqueMajorOffset]; major > opaqueMaxMajorVersion {
+			return nil, fmt.Errorf("unsupported opaque data version %d", major)
+		}
+		entryLen = opaqueVersionedEntryLen
+		start = opaqueHeaderLen
+	}
+
 	fields := make(map[uint16][]byte)
-	for off := 0; off+4 <= len(data); {
+	for off := start; off+entryLen <= len(data); {
 		typ := binary.LittleEndian.Uint16(data[off : off+2])
-		sz := int(binary.LittleEndian.Uint16(data[off+2 : off+4]))
-		off += 4
+		sz := int(binary.LittleEndian.Uint16(data[off+entryLen-2 : off+entryLen]))
+		off += entryLen
 		if off+sz > len(data) {
 			return nil, fmt.Errorf("opaque TLV overflow: type=%d size=%d", typ, sz)
 		}
@@ -99,6 +125,11 @@ func parseSPDMOpaqueFields(report []byte) (map[uint16][]byte, error) {
 		}
 		fields[typ] = data[off : off+sz]
 		off += sz
+	}
+	if versioned {
+		// The header's major version is the opaque data version; an entry of
+		// that type beside the header does not count.
+		fields[fieldOpaqueDataVersion] = data[opaqueMajorOffset : opaqueMajorOffset+1]
 	}
 	return fields, nil
 }

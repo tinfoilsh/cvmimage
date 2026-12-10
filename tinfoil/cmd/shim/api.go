@@ -210,6 +210,7 @@ func NewShimServer(
 		},
 		ModifyResponse: func(res *http.Response) error {
 			res.Header.Del("Access-Control-Allow-Origin")
+			res.Header.Del("Access-Control-Allow-Credentials")
 			res.Header.Del(ehbpProtocol.ResponseNonceHeader)
 			return nil
 		},

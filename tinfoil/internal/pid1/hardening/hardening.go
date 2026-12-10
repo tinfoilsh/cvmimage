@@ -24,6 +24,7 @@ const (
 	ServiceContainers Service = "tinfoil-containers"
 	ServiceEgress     Service = "tinfoil-egress"
 	ServiceShim       Service = "tinfoil-shim"
+	ServiceTime       Service = "tinfoil-time"
 	ServiceVolumes    Service = "tinfoil-volume-worker"
 	ServiceContainerd Service = "containerd"
 	ServiceDocker     Service = "dockerd"
@@ -157,6 +158,11 @@ func policyFor(service Service) (servicePolicy, bool) {
 		)
 		policy.exposeAttestationDevices = true
 		return policy, true
+	case ServiceTime:
+		return restrictedServicePolicy(
+			[]int{unix.CAP_SYS_TIME},
+			[]uint32{unix.AF_INET, unix.AF_INET6},
+		), true
 	case ServiceVolumes:
 		return servicePolicy{
 			noNewPrivileges: true,

@@ -3,18 +3,22 @@
 let
   inherit (pkgs) lib;
   inherit (kernel) kernelPackages release;
-  version = "595.71.05";
+  version = "595.112.13";
   moduleNames = [
     "nvidia.ko"
     "nvidia-uvm.ko"
     "nvidia-modeset.ko"
   ];
 
-  _versionCheck =
-    assert kernelPackages.nvidiaPackages.production.version == version;
-    true;
   kernelSource = "${kernelPackages.kernel.dev}/lib/modules/${release}/source";
   nvidiaOpen = kernelPackages.nvidiaPackages.production.open.overrideAttrs (old: {
+    version = "${version}-${kernelPackages.kernel.version}";
+    src = pkgs.fetchFromGitHub {
+      owner = "NVIDIA";
+      repo = "open-gpu-kernel-modules";
+      tag = version;
+      hash = "sha256-9n9MVztvpVGfCaJ5trPabAHq0ytU/lWpvaXULnauuW8=";
+    };
     patches = (old.patches or [ ]) ++ [
       ./patches/nvidia-open-failed-allocation-keeps-pages-private.patch
     ];
@@ -32,7 +36,6 @@ let
   });
 
   modules =
-    assert _versionCheck;
     pkgs.runCommand "tinfoil-nvidia-open-${version}-${release}"
       {
         nativeBuildInputs = [

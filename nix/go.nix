@@ -11,10 +11,10 @@ let
   # Pin the Go toolchain explicitly; bump this together with the src hash
   # whenever the toolchain needs an update.
   upstreamGo = pkgs.go_1_27.overrideAttrs (old: {
-    version = "1.27.4";
+    version = "1.27.5";
     src = pkgs.fetchurl {
-      url = "https://go.dev/dl/go1.27.4.src.tar.gz";
-      hash = "sha256-c8+4VxrsDAEXdofbhxY9Rqog6XeWcncokaoXZU2aYJk=";
+      url = "https://go.dev/dl/go1.27.5.src.tar.gz";
+      hash = "sha256-cri6xmlmaxpycG8HA7q/iTbzFhg6/UzcR5rbKlmzR3k=";
     };
     patches = builtins.filter (
       patch:
@@ -36,7 +36,7 @@ let
   common = {
     version = "0";
     src = pkgs.lib.cleanSource ../tinfoil;
-    vendorHash = "sha256-NszBMPX1cK5cPhD+q4n87ihpcVYh89Wugsu6ieVVqc4=";
+    vendorHash = "sha256-Az50VRtAMu892WsOC7KSmYr22C4Bgpj6CjFxVBD/5N4=";
     ldflags = [
       "-s"
       "-w"
@@ -68,10 +68,11 @@ let
       "cmd/egress"
       "cmd/pid1"
       "cmd/shim"
+      "cmd/time"
       "cmd/volumeworker"
     ];
     postInstall = ''
-      for command in boot containers egress pid1 shim; do
+      for command in boot containers egress pid1 shim time; do
         mv "$out/bin/$command" "$out/bin/tinfoil-$command"
       done
       mv "$out/bin/volumeworker" "$out/bin/tinfoil-volume-worker"

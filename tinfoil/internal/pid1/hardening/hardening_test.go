@@ -42,6 +42,14 @@ func TestServicePoliciesAreExact(t *testing.T) {
 			restrictNamespaceOps:     true,
 			allowedSocketDomains:     []uint32{unix.AF_INET, unix.AF_INET6},
 		},
+		ServiceTime: {
+			noNewPrivileges:      true,
+			boundCapabilities:    []int{unix.CAP_SYS_TIME},
+			restrictFilesystems:  true,
+			deniedSyscalls:       restrictedServiceSyscalls,
+			restrictNamespaceOps: true,
+			allowedSocketDomains: []uint32{unix.AF_INET, unix.AF_INET6},
+		},
 		ServiceVolumes: {
 			noNewPrivileges: true,
 			boundCapabilities: []int{

@@ -1,48 +1,115 @@
 --- a/drivers/firmware/efi/libstub/Makefile
 +++ b/drivers/firmware/efi/libstub/Makefile
-@@ -86,2 +86,3 @@
--lib-$(CONFIG_ARM64)		+= kaslr.o arm64.o arm64-stub.o smbios.o
+@@ -84,7 +84,8 @@
+ 
+ lib-$(CONFIG_ARM)		+= arm32-stub.o
+ lib-$(CONFIG_ARM64)		+= kaslr.o arm64.o arm64-stub.o smbios.o
 -lib-$(CONFIG_X86)		+= x86-stub.o smbios.o
-+lib-$(CONFIG_ARM64)		+= kaslr.o arm64.o arm64-stub.o smbios.o
 +lib-$(CONFIG_X86)		+= x86-stub.o
 +lib-$(CONFIG_X86)		+= $(if $(CONFIG_DMI),smbios.o)
+ lib-$(CONFIG_X86_64)		+= x86-5lvl.o
+ lib-$(CONFIG_RISCV)		+= kaslr.o riscv.o riscv-stub.o
+ lib-$(CONFIG_LOONGARCH)		+= loongarch.o loongarch-stub.o
 --- a/drivers/firmware/efi/libstub/x86-stub.c
 +++ b/drivers/firmware/efi/libstub/x86-stub.c
-@@ -205,0 +206 @@
+@@ -203,6 +203,7 @@
+ 	}
+ }
+ 
 +#ifdef CONFIG_DMI
-@@ -365,0 +367 @@
+ struct smbios_entry_point {
+ 	u8	anchor[4];
+ 	u8	ep_checksum;
+@@ -363,6 +364,7 @@
+ 			efi_err("Failed to set OS version via apple_set_os\n");
+ 	}
+ }
 +#endif
-@@ -482,0 +485 @@
+ 
+ efi_status_t efi_adjust_memory_range_protection(unsigned long start,
+ 						unsigned long size)
+@@ -480,7 +482,9 @@
+ 		if (IS_ENABLED(CONFIG_APPLE_PROPERTIES))
+ 			retrieve_apple_device_properties(boot_params);
+ 
 +#ifdef CONFIG_DMI
-@@ -483,0 +487 @@
+ 		apple_set_os();
 +#endif
+ 	}
+ }
+ 
 --- a/drivers/firmware/efi/efi.c
 +++ b/drivers/firmware/efi/efi.c
-@@ -146,0 +147 @@
+@@ -144,6 +144,7 @@
+ 		str += sprintf(str, "ACPI20=0x%lx\n", efi.acpi20);
+ 	if (efi.acpi != EFI_INVALID_TABLE_ADDR)
+ 		str += sprintf(str, "ACPI=0x%lx\n", efi.acpi);
 +#ifdef CONFIG_DMI
-@@ -155,0 +157 @@
+ 	/*
+ 	 * If both SMBIOS and SMBIOS3 entry points are implemented, the
+ 	 * SMBIOS3 entry point shall be preferred, so we list it first to
+@@ -153,6 +154,7 @@
+ 		str += sprintf(str, "SMBIOS3=0x%lx\n", efi.smbios3);
+ 	if (efi.smbios != EFI_INVALID_TABLE_ADDR)
+ 		str += sprintf(str, "SMBIOS=0x%lx\n", efi.smbios);
 +#endif
-@@ -622,0 +625 @@
+ 
+ 	return str - buf;
+ }
+@@ -620,8 +622,10 @@
+ static const efi_config_table_type_t common_tables[] __initconst = {
+ 	{ACPI_20_TABLE_GUID,			&efi.acpi20,		"ACPI 2.0"	},
+ 	{ACPI_TABLE_GUID,			&efi.acpi,		"ACPI"		},
 +#ifdef CONFIG_DMI
-@@ -624,0 +628 @@
+ 	{SMBIOS_TABLE_GUID,			&efi.smbios,		"SMBIOS"	},
+ 	{SMBIOS3_TABLE_GUID,			&efi.smbios3,		"SMBIOS 3.0"	},
 +#endif
+ 	{EFI_SYSTEM_RESOURCE_TABLE_GUID,	&efi.esrt,		"ESRT"		},
+ 	{EFI_MEMORY_ATTRIBUTES_TABLE_GUID,	&efi_mem_attr_table,	"MEMATTR"	},
+ 	{LINUX_EFI_RANDOM_SEED_TABLE_GUID,	&efi_rng_seed,		"RNG"		},
 --- a/arch/x86/platform/efi/efi.c
 +++ b/arch/x86/platform/efi/efi.c
-@@ -70,0 +71 @@
+@@ -68,8 +68,10 @@
+ static const unsigned long * const efi_tables[] = {
+ 	&efi.acpi,
+ 	&efi.acpi20,
 +#ifdef CONFIG_DMI
-@@ -72,0 +74 @@
+ 	&efi.smbios,
+ 	&efi.smbios3,
 +#endif
+ #ifdef CONFIG_X86_UV
+ 	&uv_systab_phys,
+ #endif
 --- a/arch/x86/platform/efi/quirks.c
 +++ b/arch/x86/platform/efi/quirks.c
-@@ -574,0 +575,3 @@
+@@ -572,6 +572,9 @@
+  */
+ int __init efi_reuse_config(u64 tables, int nr_tables)
+ {
 +#ifndef CONFIG_DMI
 +	return 0;
 +#else
-@@ -625,0 +629 @@
+ 	int i, sz, ret = 0;
+ 	void *p, *tablep;
+ 	struct efi_setup_data *data;
+@@ -623,6 +626,7 @@
+ 	early_memunmap(data, sizeof(*data));
+ out:
+ 	return ret;
 +#endif
+ }
+ 
+ void __init efi_apply_memmap_quirks(void)
 --- a/arch/x86/coco/sev/core.c
 +++ b/arch/x86/coco/sev/core.c
-@@ -1274,0 +1275 @@
+@@ -1268,8 +1268,10 @@
+  */
+ void __init snp_dmi_setup(void)
+ {
 +#ifdef CONFIG_DMI
-@@ -1276,0 +1278 @@
+ 	if (efi_enabled(EFI_CONFIG_TABLES))
+ 		dmi_setup();
 +#endif
+ }
+ 
+ static void dump_cpuid_table(void)

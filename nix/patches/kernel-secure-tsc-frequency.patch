@@ -1,0 +1,53 @@
+Take the Secure TSC frequency from GUEST_TSC_FREQ without lowering it by
+TSC_FACTOR.
+
+The AMD firmware sets GUEST_TSC_SCALE to the desired frequency divided by a
+mean native frequency that it assumes is TSC_FACTOR below nominal, to undo
+spread-spectrum clocking. On every SEV-SNP host we run, the native TSC is not
+spread: the host calibrates it to the nominal frequency within 10 ppm, and NTP
+agrees. The guest TSC therefore runs TSC_FACTOR faster than desired, at the
+rate GUEST_TSC_FREQ reports. Lowering that rate by TSC_FACTOR again made every
+guest clock gain about 0.2%, three minutes a day.
+
+GUEST_TSC_FREQ is in whole MHz, so the frequency stays within 1 MHz of the
+guest's real rate, about 330 ppm at 3 GHz.
+
+--- a/arch/x86/coco/sev/core.c
++++ b/arch/x86/coco/sev/core.c
+@@ -2025,31 +2025,23 @@
+ 
+ void __init snp_secure_tsc_init(void)
+ {
+-	struct snp_secrets_page *secrets;
+ 	unsigned long tsc_freq_mhz;
+-	void *mem;
+ 
+ 	if (!cc_platform_has(CC_ATTR_GUEST_SNP_SECURE_TSC))
+ 		return;
+ 
+-	mem = early_memremap_encrypted(sev_secrets_pa, PAGE_SIZE);
+-	if (!mem) {
+-		pr_err("Unable to get TSC_FACTOR: failed to map the SNP secrets page.\n");
+-		sev_es_terminate(SEV_TERM_SET_LINUX, GHCB_TERM_SECURE_TSC);
+-	}
+-
+-	secrets = (__force struct snp_secrets_page *)mem;
+-
+ 	setup_force_cpu_cap(X86_FEATURE_TSC_KNOWN_FREQ);
+ 	rdmsrq(MSR_AMD64_GUEST_TSC_FREQ, tsc_freq_mhz);
+ 
+ 	/* Extract the GUEST TSC MHZ from BIT[17:0], rest is reserved space */
+ 	tsc_freq_mhz &= GENMASK_ULL(17, 0);
+ 
+-	snp_tsc_freq_khz = SNP_SCALE_TSC_FREQ(tsc_freq_mhz * 1000, secrets->tsc_factor);
++	/*
++	 * GUEST_TSC_SCALE already compensates for TSC_FACTOR, so on a host whose
++	 * native TSC runs at nominal this is the guest TSC's real rate.
++	 */
++	snp_tsc_freq_khz = tsc_freq_mhz * 1000;
+ 
+ 	x86_platform.calibrate_cpu = securetsc_get_tsc_khz;
+ 	x86_platform.calibrate_tsc = securetsc_get_tsc_khz;
+-
+-	early_memunmap(mem, PAGE_SIZE);
+ }

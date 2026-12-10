@@ -63,6 +63,7 @@ const (
 	ContainersBinary   = "/usr/bin/tinfoil-containers"
 	ContainersSocket   = "/run/tinfoil/containers.sock"
 	EgressBinary       = "/usr/bin/tinfoil-egress"
+	TimeBinary         = "/usr/bin/tinfoil-time"
 	VolumeWorkerBinary = "/usr/bin/tinfoil-volume-worker"
 	ShimBinary         = "/usr/bin/tinfoil-shim"
 

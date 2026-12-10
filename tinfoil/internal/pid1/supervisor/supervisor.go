@@ -10,12 +10,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -462,11 +465,39 @@ func (c *cgroupScope) signal(sig syscall.Signal) error {
 			errs = append(errs, fmt.Errorf("invalid cgroup.procs entry %q", field))
 			continue
 		}
-		if err := syscall.Kill(pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if err := c.signalMember(pid, sig); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// signalMember signals through a handle that it opens before it reads the
+// membership again, so a process that took over the ID of an exited member is
+// never signaled.
+func (c *cgroupScope) signalMember(pid int, sig syscall.Signal) error {
+	handle, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(handle)
+	data, err := os.ReadFile(filepath.Join(c.path, "cgroup.procs"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(strings.Fields(string(data)), strconv.Itoa(pid)) {
+		return nil
+	}
+	if err := unix.PidfdSendSignal(handle, sig, nil, 0); !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
 }
 
 func (c *cgroupScope) kill() error {

@@ -812,6 +812,25 @@ func TestCgroupScopeSignalsEveryMember(t *testing.T) {
 	}
 }
 
+func TestCgroupScopeDoesNotSignalProcessOutsideCgroup(t *testing.T) {
+	directory := t.TempDir()
+	scope := &cgroupScope{path: directory}
+	outsider, input := startCgroupMember(t)
+	listing := fmt.Appendf(nil, "%d\n", os.Getpid())
+	if err := os.WriteFile(filepath.Join(directory, "cgroup.procs"), listing, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := scope.signalMember(outsider.Process.Pid, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := input.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitCgroupMember(t, outsider); err != nil {
+		t.Fatalf("process outside the cgroup exit = %v, want a clean exit", err)
+	}
+}
+
 const (
 	cgroupMemberEnvironment = "TINFOIL_CGROUP_MEMBER_CHILD"
 	cgroupMemberCount       = 3

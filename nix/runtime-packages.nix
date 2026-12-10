@@ -105,6 +105,7 @@ let
     "zlib1g"
     "libseccomp2"
   ] ++ pkgs.lib.optionals gpuSupport [
+    "libxml2-16"
     "libstdc++6"
     "libtirpc3t64"
     "libtirpc-common"

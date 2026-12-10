@@ -1,5 +1,5 @@
 # This is a generated file.  Do not modify!
-# Following are the Debian packages constituting the closure of: ca-certificates e2fsprogs iproute2 nftables libc6 libc-bin libcap2 libgcc-s1 zlib1g libseccomp2 libstdc++6 libtirpc3t64 libtirpc-common
+# Following are the Debian packages constituting the closure of: ca-certificates e2fsprogs iproute2 nftables libc6 libc-bin libcap2 libgcc-s1 zlib1g libseccomp2 libxml2-16 libstdc++6 libtirpc3t64 libtirpc-common
 
 { fetchurl }:
 
@@ -403,6 +403,15 @@
     (fetchurl {
       url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libs/libseccomp/libseccomp2_2.6.0-2ubuntu5_amd64.deb";
       sha256 = "c5e4b198f251da0ede226fd179830bd8767482821a1773f835358f726795cb16";
+    })
+
+  ]
+
+  [
+
+    (fetchurl {
+      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libx/libxml2/libxml2-16_2.15.2+dfsg-0.1ubuntu0.3_amd64.deb";
+      sha256 = "e82ce35fd61483c1febf83232e76e54a296a6a78391983a24a904ff640b75c09";
     })
 
   ]

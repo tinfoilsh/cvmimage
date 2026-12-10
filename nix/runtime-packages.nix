@@ -1,6 +1,8 @@
 { pkgs, gpuSupport }:
 
 let
+  fetchSnapshot = import ./fetch-snapshot.nix { inherit pkgs; };
+
   packageUrlPrefix = "https://snapshot.ubuntu.com/ubuntu/20261027T000000Z";
 
   packageIndex =
@@ -10,7 +12,7 @@ let
       component,
       sha256,
     }:
-    pkgs.fetchurl {
+    fetchSnapshot {
       name = "${timestamp}-${pocket}-${component}-Packages.xz";
       url = "https://snapshot.ubuntu.com/ubuntu/${timestamp}T000000Z/dists/${pocket}/${component}/binary-amd64/Packages.xz";
       inherit sha256;
@@ -117,5 +119,5 @@ in
     packages = packageNames;
   };
 
-  packages = pkgs.lib.flatten (import (if gpuSupport then ./runtime-packages-gpu-lock.nix else ./runtime-packages-lock.nix) { inherit (pkgs) fetchurl; });
+  packages = pkgs.lib.flatten (import (if gpuSupport then ./runtime-packages-gpu-lock.nix else ./runtime-packages-lock.nix) { fetchurl = fetchSnapshot; });
 }

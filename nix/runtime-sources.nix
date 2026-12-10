@@ -8,14 +8,14 @@ in
 {
   busybox = {
     name = "busybox-static";
-    url = "https://snapshot.ubuntu.com/ubuntu/20261027T000000Z/pool/main/b/busybox/busybox-static_1.37.0-7ubuntu1_amd64.deb";
+    url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/b/busybox/busybox-static_1.37.0-7ubuntu1_amd64.deb";
     sha256 = "fd605342f62268753076aa7d9321ff098b36ba53e47434145a9aedc28fd141a4";
   };
 
   docker = {
-    name = "docker-29.6.2-static";
-    url = "https://download.docker.com/linux/static/stable/x86_64/docker-29.6.2.tgz";
-    sha256 = "sha256-1iBK6pIjjiRT1URciFudLl64+CkVVo7FDt+dvhKjrHQ=";
+    name = "docker-29.10.1-static";
+    url = "https://download.docker.com/linux/static/stable/x86_64/docker-29.10.1.tgz";
+    sha256 = "sha256-BhZCBZ+n8u2bLwSjJ6lRz/QklYXPBLJmHCplORl8mWI=";
   };
 
   nvidiaDebs = [

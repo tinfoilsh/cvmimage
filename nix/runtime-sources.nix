@@ -13,9 +13,9 @@ in
   };
 
   docker = {
-    name = "docker-29.6.2-static";
-    url = "https://download.docker.com/linux/static/stable/x86_64/docker-29.6.2.tgz";
-    sha256 = "sha256-1iBK6pIjjiRT1URciFudLl64+CkVVo7FDt+dvhKjrHQ=";
+    name = "docker-29.10.1-static";
+    url = "https://download.docker.com/linux/static/stable/x86_64/docker-29.10.1.tgz";
+    sha256 = "sha256-BhZCBZ+n8u2bLwSjJ6lRz/QklYXPBLJmHCplORl8mWI=";
   };
 
   nvidiaDebs = [

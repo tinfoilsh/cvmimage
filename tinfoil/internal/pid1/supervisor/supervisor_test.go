@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"os/signal"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -789,17 +790,68 @@ func TestCgroupScopeSignalsEveryMember(t *testing.T) {
 	if err := scope.signal(syscall.SIGUSR1); !errors.Is(err, os.ErrProcessDone) {
 		t.Fatalf("empty cgroup signal error = %v", err)
 	}
-	received := make(chan os.Signal, 1)
-	signal.Notify(received, syscall.SIGUSR1)
-	defer signal.Stop(received)
-	if err := os.WriteFile(procs, fmt.Appendf(nil, "%d\n", os.Getpid()), 0600); err != nil {
+	var members []*exec.Cmd
+	var listing []byte
+	for range cgroupMemberCount {
+		member, _ := startCgroupMember(t)
+		members = append(members, member)
+		listing = fmt.Appendf(listing, "%d\n", member.Process.Pid)
+	}
+	if err := os.WriteFile(procs, listing, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := scope.signal(syscall.SIGUSR1); err != nil {
+	if err := scope.signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	if got := receive(t, received); got != syscall.SIGUSR1 {
-		t.Fatalf("signal = %s", got)
+	for _, member := range members {
+		var exit *exec.ExitError
+		err := waitCgroupMember(t, member)
+		if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGTERM {
+			t.Fatalf("member %d exit = %v, want termination by signal", member.Process.Pid, err)
+		}
+	}
+}
+
+const (
+	cgroupMemberEnvironment = "TINFOIL_CGROUP_MEMBER_CHILD"
+	cgroupMemberCount       = 3
+	cgroupMemberExitTimeout = 30 * time.Second
+)
+
+// TestCgroupMemberChild is the body of the child that startCgroupMember runs.
+func TestCgroupMemberChild(t *testing.T) {
+	if os.Getenv(cgroupMemberEnvironment) != "1" {
+		return
+	}
+	io.Copy(io.Discard, os.Stdin)
+}
+
+// startCgroupMember starts a child that exits cleanly when its input closes.
+func startCgroupMember(t *testing.T) (*exec.Cmd, io.Closer) {
+	t.Helper()
+	command := exec.Command(os.Args[0], "-test.run=^TestCgroupMemberChild$")
+	command.Env = append(os.Environ(), cgroupMemberEnvironment+"=1")
+	input, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { command.Process.Kill() })
+	return command, input
+}
+
+func waitCgroupMember(t *testing.T, member *exec.Cmd) error {
+	t.Helper()
+	exited := make(chan error, 1)
+	go func() { exited <- member.Wait() }()
+	select {
+	case err := <-exited:
+		return err
+	case <-time.After(cgroupMemberExitTimeout):
+		t.Fatalf("process %d did not exit", member.Process.Pid)
+		return nil
 	}
 }
 

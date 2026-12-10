@@ -63,12 +63,11 @@ func fetchCPUAttestation(id *NodeIdentity, shimCfg *shimconfig.Config) (*CPUAtte
 }
 
 func (id *NodeIdentity) attestationBody() attestation.Identity {
-	var hpkeKey [32]byte
-	copy(hpkeKey[:], id.HPKEKeyBytes)
 	return attestation.Identity{
-		TLSKeyFP: tlsutil.KeyFPBytes(id.TLSKey.Public().(*ecdsa.PublicKey)),
-		HPKEKey:  hpkeKey,
-		Workload: id.WorkloadKeys,
+		TLSKeyFP:  tlsutil.KeyFPBytes(id.TLSKey.Public().(*ecdsa.PublicKey)),
+		HPKEKey:   id.HPKEKey,
+		HPKEPQKey: id.HPKEPQKey,
+		Workload:  id.WorkloadKeys,
 	}
 }
 

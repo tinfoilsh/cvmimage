@@ -8,7 +8,7 @@ let
   inherit (pkgs) lib;
 
   version = "7.0.0";
-  release = "7.0.0-38-generic";
+  release = "7.0.0-48-generic";
   buildTimestamp = "Tue Jan  1 00:00:00 UTC 1980";
   policyConfigs = [
     ../kernel/config.d/10-tinfoil-cvm-policy.config
@@ -23,12 +23,12 @@ let
   policyConfigArgs = lib.concatMapStringsSep " " (path: "${path}") policyConfigs;
 
   sourceDeb = import ./fetch-snapshot.nix { inherit pkgs; } {
-    url = "https://snapshot.ubuntu.com/ubuntu/20261027T000000Z/pool/main/l/linux/linux-source-7.0.0_7.0.0-38.38_all.deb";
-    hash = "sha256-mXoToMf9AXKpOwwa6aT/x9PLv5HS/dkdhTNBk1gGh94=";
+    url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/l/linux/linux-source-7.0.0_7.0.0-48.48_all.deb";
+    hash = "sha256-+DDhlf2A+5M+26GrGF5HaBGpYbvv7odImy1KZ5IbqyI=";
   };
 
   source =
-    pkgs.runCommand "linux-source-7.0.0-38.38"
+    pkgs.runCommand "linux-source-7.0.0-48.48"
       {
         nativeBuildInputs = [
           pkgs.dpkg
@@ -53,8 +53,6 @@ let
       ./patches/kernel-ignore-host-paravirtual-features.patch
       ./patches/kernel-disable-virtio-pci-admin-legacy.patch
       ./patches/kernel-tdx-fast-quote-polling.patch
-      # CVE-2026-98432 is not yet fixed in Ubuntu 7.0.0-38.38.
-      ./patches/kernel-ipv4-options-rcu.patch
       ./patches/kernel-require-protected-time.patch
       ./patches/kernel-secure-tsc-frequency.patch
     ];

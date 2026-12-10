@@ -22,7 +22,7 @@ let
   ];
   policyConfigArgs = lib.concatMapStringsSep " " (path: "${path}") policyConfigs;
 
-  sourceDeb = pkgs.fetchurl {
+  sourceDeb = import ./fetch-snapshot.nix { inherit pkgs; } {
     url = "https://snapshot.ubuntu.com/ubuntu/20261027T000000Z/pool/main/l/linux/linux-source-7.0.0_7.0.0-38.38_all.deb";
     hash = "sha256-mXoToMf9AXKpOwwa6aT/x9PLv5HS/dkdhTNBk1gGh94=";
   };
@@ -56,6 +56,7 @@ let
       # CVE-2026-98432 is not yet fixed in Ubuntu 7.0.0-38.38.
       ./patches/kernel-ipv4-options-rcu.patch
       ./patches/kernel-require-protected-time.patch
+      ./patches/kernel-secure-tsc-frequency.patch
     ];
   };
 

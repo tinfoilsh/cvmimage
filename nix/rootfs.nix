@@ -19,7 +19,10 @@ let
 
   nvidiaComputeDeb = fetchDeb sources.nvidiaCompute;
   nvidiaDebs = map fetchDeb sources.nvidiaDebs;
-  busyboxDeb = fetchDeb sources.busybox;
+  busyboxDeb = import ./fetch-snapshot.nix { inherit pkgs; } {
+    name = "${sources.busybox.name}.deb";
+    inherit (sources.busybox) url sha256;
+  };
   dockerArchive = pkgs.fetchurl {
     inherit (sources.docker) name url;
     sha256 = sources.docker.sha256;

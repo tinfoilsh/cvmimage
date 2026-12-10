@@ -157,7 +157,10 @@ advertising Secure TSC, patched AMD firmware, and KVM with Secure TSC support
 (mainline Linux 6.18 or a backport). QEMU reads the feature selection from
 IGVM; do not also set `secure-tsc=on` on its guest object. The AMD firmware
 initializes the boot processor's protected TSC parameters, and Linux retrieves
-authenticated `TSC_INFO` to initialize secondary processors. This protects
+authenticated `TSC_INFO` to initialize secondary processors. The guest takes its
+TSC frequency from `GUEST_TSC_FREQ` without lowering it by `TSC_FACTOR`, so the
+host's native TSC must run at its nominal frequency, without spread-spectrum
+clocking; otherwise the guest clock runs slow by `TSC_FACTOR`. This protects
 elapsed time; it does not establish UTC. Feature-off images have a different
 launch digest and must not satisfy a verifier requiring this image.
 

@@ -28,6 +28,7 @@ import (
 	shimconfig "tinfoil/internal/config"
 	"tinfoil/internal/containernet"
 	"tinfoil/internal/ecrregistry"
+	"tinfoil/internal/nested"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/secretstore"
 )
@@ -532,6 +533,18 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.CapDrop = nil
 		// Explicitly override the daemon-wide NNP default for this profile only.
 		hostConfig.SecurityOpt = []string{"no-new-privileges:false"}
+	}
+	if c.Nested {
+		first, err := nested.FirstID(slices.IndexFunc(cfg.Containers, func(other Container) bool { return other.Name == c.Name }))
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("container %s: %w", c.Name, err)
+		}
+		containerConfig.User = "0:0"
+		hostConfig.Runtime = nested.Runtime
+		hostConfig.Annotations = map[string]string{nested.FirstIDAnnotation: first}
+		// Every capability, which the user namespace of the container holds
+		// to what belongs to the container.
+		hostConfig.CapAdd, hostConfig.CapDrop = []string{"ALL"}, nil
 	}
 	if c.Attestation {
 		hostConfig.Binds = append(hostConfig.Binds, boot.AttestationSocket+":"+boot.ContainerAttestationSocket+":ro")

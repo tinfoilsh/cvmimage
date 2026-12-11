@@ -136,3 +136,26 @@ func TestFirstID(t *testing.T) {
 		t.Errorf("a specification without the annotation: wanted %v, %v", wanted, err)
 	}
 }
+
+func TestEveryContainerOfAConfigGetsARangeOfItsOwn(t *testing.T) {
+	previous := uint64(0)
+	for index := range 64 {
+		text, err := FirstID(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, wanted, err := firstID(map[string]any{"annotations": map[string]any{FirstIDAnnotation: text}})
+		if err != nil || !wanted {
+			t.Fatalf("the range of container %d is not one the runtime takes: %q, %v", index, text, err)
+		}
+		if uint64(first) < previous+IDs {
+			t.Fatalf("the range of container %d starts at %d, inside the one before", index, first)
+		}
+		previous = uint64(first)
+	}
+	for _, index := range []int{-1, (rangesEnd - firstRange) / IDs} {
+		if text, err := FirstID(index); err == nil {
+			t.Errorf("container %d got the range from %s", index, text)
+		}
+	}
+}

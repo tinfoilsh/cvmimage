@@ -28,8 +28,18 @@ import (
 )
 
 const (
+	// Runtime is the name Docker's configuration gives this runtime.
+	Runtime = "nested"
 	// IDs is how many user ids, and group ids, a container has.
 	IDs = 65536
+	// firstRange and rangesEnd bound the ranges of a config's containers:
+	// above the ids of images and volumes, and below the ids that workloads
+	// give the workers they start under ids of their own.
+	firstRange = 0x40000000
+	rangesEnd  = 0x50000000
+	// idLimit is the first id no range may hold: a program that reads an id
+	// as a signed number mishandles the ids from 2^31 on.
+	idLimit = 1 << 31
 	// FirstIDAnnotation names the first id of a container's range as the
 	// guest sees it. A bundle without it is left as Docker wrote it.
 	FirstIDAnnotation = "sh.tinfoil.nested.first-id"
@@ -48,6 +58,15 @@ const (
 	bindMount         = "bind"
 	readOnly, writing = "ro", "rw"
 )
+
+// FirstID returns the first id of the range of the config's container at
+// index, as the annotation states it. Every container has a range of its own.
+func FirstID(index int) (string, error) {
+	if index < 0 || index >= (rangesEnd-firstRange)/IDs {
+		return "", fmt.Errorf("no id range for container %d", index)
+	}
+	return strconv.Itoa(firstRange + index*IDs), nil
+}
 
 // Prepare turns the bundle's container into one with a user namespace of its
 // own when the bundle asks for one. dir is where the roots of such containers
@@ -94,7 +113,7 @@ func firstID(spec map[string]any) (first uint32, wanted bool, err error) {
 		return 0, false, nil
 	}
 	parsed, err := strconv.ParseUint(value, 10, 32)
-	if err != nil || parsed == 0 || parsed+IDs > 1<<31 {
+	if err != nil || parsed == 0 || parsed+IDs > idLimit {
 		return 0, true, fmt.Errorf("annotation %s is %q, want the first of %d ids above 0 and below 2^31", FirstIDAnnotation, value, IDs)
 	}
 	return uint32(parsed), true, nil

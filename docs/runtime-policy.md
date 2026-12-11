@@ -17,8 +17,8 @@ The measured daemon policy includes these mode `0644` files:
   state below the private ramdisk and is installed only by the additive rootfs.
 - `/etc/docker/daemon.json` disables inter-container communication and the
   userland proxy, uses Docker's nftables backend, enables no-new-privileges and
-  the containerd snapshotter, and registers only the pinned NVIDIA runtime by
-  absolute path.
+  the containerd snapshotter, and registers only the pinned NVIDIA runtime and
+  the runtime of [nested containers](#nested-containers) by absolute path.
 - `/etc/nftables.conf` installs the fail-closed input and forward baseline and
   declares the fixed `http01`, `inbound`, `container_input`, and
   `container_forward` chains. The measured baseline only jumps to them;
@@ -50,6 +50,33 @@ root process can run each of its workers under a user id of its own and end
 them. The NVIDIA runtime requires an explicit GPU selection bounded by
 the attested top-level GPU count; boolean, zero, negative, duplicate, and
 out-of-range selections are rejected.
+
+## Nested containers
+
+`nested: true` in the measured container config selects a fixed profile for a
+container that administers itself and nothing else: UID/GID `0:0` in a user
+namespace of its own, with every capability over the container's namespaces,
+mounts, network stack and cgroup. The container's ids map to a range of 65536
+ids that no other container has, so its root is an ordinary user to the CVM.
+no-new-privileges stays enabled and the rootfs read-only by default, as for
+ordinary workloads.
+
+Docker maps user ids for every container or for none, so these containers start
+through `/usr/bin/tinfoil-nested-runtime`, registered as the `nested` runtime.
+It changes the container Docker prepared before the pinned `runc` creates it:
+it adds the user namespace, mounts the root filesystem over id-mapped mounts of
+the image layers, id-maps the declared bind mounts, mounts the cgroup
+filesystem writable, and hands the container's cgroup to the container's root.
+The limits of that cgroup stay with the CVM.
+
+A nested container can create namespaces, mounts and child cgroups for the
+processes it starts. It cannot create another user namespace
+(`kernel.unprivileged_userns_clone` stays 0), create device nodes, change a
+CVM-wide setting or raise its own limits. It reaches more of the kernel than an
+ordinary container, and it can take any address on the networks it is attached
+to; the firewall applies a network's egress policy whatever the address. The
+profile does not combine with `cvm_admin`, `cap_add`, `seal_register`,
+`persistent_volumes` or the NVIDIA runtime.
 
 ## Attested workload keys
 

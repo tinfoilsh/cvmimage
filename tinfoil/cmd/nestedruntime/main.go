@@ -1,12 +1,13 @@
 // Command tinfoil-nested-runtime is the runtime Docker starts for containers
 // that get a user namespace of their own. It is runc with one step before
-// "create"; every other call goes to runc unchanged.
+// "create" and one before "exec"; every other call goes to runc unchanged.
 package main
 
 import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -20,6 +21,9 @@ import (
 
 const (
 	createVerb = "create"
+	execVerb   = "exec"
+	stateVerb  = "state"
+	rootOption = "--root"
 	runcName   = "runc"
 )
 
@@ -39,17 +43,57 @@ func main() {
 	}
 	self, err := os.Executable()
 	if err == nil {
-		if verb, rest := command(arguments); verb == createVerb && len(rest) > 0 {
-			err = nested.Prepare(bundle(rest), rest[len(rest)-1], boot.NestedDir, self)
-		}
-	}
-	if err == nil {
 		// runc lies beside this program.
 		runc := filepath.Join(filepath.Dir(self), runcName)
-		err = syscall.Exec(runc, append([]string{runcName}, arguments...), os.Environ())
+		switch verb, rest := command(arguments); {
+		case verb == createVerb && len(rest) > 0:
+			err = nested.Prepare(bundle(rest), rest[len(rest)-1], boot.NestedDir, self)
+		case verb == execVerb:
+			if id, found := target(rest); found {
+				err = ownPipes(runc, option(arguments, rootOption), id)
+			}
+		}
+		if err == nil {
+			err = syscall.Exec(runc, append([]string{runcName}, arguments...), os.Environ())
+		}
 	}
 	report(arguments, err)
 	os.Exit(1)
+}
+
+// target returns the container of an exec call as Docker's shim makes it:
+// the process comes in a file, and the container's id is all that follows
+// the options.
+func target(rest []string) (id string, found bool) {
+	if len(rest) == 0 || option(rest, "--process", "-p") == "" {
+		return "", false
+	}
+	return rest[len(rest)-1], true
+}
+
+// ownPipes gives the pipes of a process that joins a container to the
+// container's root when the container has a user namespace of its own. What
+// is wrong with a container that runc does not know is runc's to say.
+func ownPipes(runc, root, id string) error {
+	query := []string{stateVerb, id}
+	if root != "" {
+		query = append([]string{rootOption, root}, query...)
+	}
+	output, err := exec.Command(runc, query...).Output()
+	if err != nil {
+		return nil
+	}
+	var state struct {
+		Annotations map[string]any `json:"annotations"`
+	}
+	if err := json.Unmarshal(output, &state); err != nil {
+		return fmt.Errorf("read the state of container %s: %w", id, err)
+	}
+	first, wanted, err := nested.Range(state.Annotations)
+	if err != nil || !wanted {
+		return err
+	}
+	return nested.OwnPipes(first)
 }
 
 // exit ends a call that is no runc call.

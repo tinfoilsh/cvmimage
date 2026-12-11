@@ -28,3 +28,19 @@ func TestCommandFindsRuncsVerbBehindItsOptions(t *testing.T) {
 		t.Errorf("bundle given with an equals sign = %q", got)
 	}
 }
+
+func TestTargetIsTheContainerOfAnExecCallWithAProcessFile(t *testing.T) {
+	// As containerd's shim calls a runtime.
+	call := []string{"--root", "/run/docker/runtime-runc/moby", "--log", "/run/x/log.json", "--log-format", "json", "exec", "--process", "/run/x/process.json", "--detach", "--pid-file", "/run/x/exec.pid", "abc"}
+	verb, rest := command(call)
+	if id, found := target(rest); verb != "exec" || !found || id != "abc" {
+		t.Fatalf("verb %q, container %q, found %v", verb, id, found)
+	}
+	// By hand the command follows the container, and the last word is no id.
+	if id, found := target([]string{"abc", "sh", "-c", "true"}); found {
+		t.Errorf("an exec call without a process file named the container %q", id)
+	}
+	if _, found := target(nil); found {
+		t.Error("an exec call without arguments named a container")
+	}
+}

@@ -15,6 +15,10 @@
 //   - the cgroup file system writable, and a hook that hands the container's
 //     cgroup to the container's root, which runc does itself only where
 //     systemd manages cgroups.
+//
+// The pipes that carry the container's output are made by Docker's shim and
+// belong to the guest's root. They go to the container's root as well, so that
+// a program may open /dev/stdout or /dev/stderr by name.
 package nested
 
 import (
@@ -70,7 +74,8 @@ func FirstID(index int) (string, error) {
 
 // Prepare turns the bundle's container into one with a user namespace of its
 // own when the bundle asks for one. dir is where the roots of such containers
-// are reached, and self the program that runs as the hook.
+// are reached, and self the program that runs as the hook. The calling
+// process's standard streams are those of the container's first process.
 func Prepare(bundle, id, dir, self string) error {
 	path := filepath.Join(bundle, specFile)
 	raw, err := os.ReadFile(path)
@@ -83,7 +88,7 @@ func Prepare(bundle, id, dir, self string) error {
 	if err := decoder.Decode(&spec); err != nil {
 		return fmt.Errorf("read the container's specification: %w", err)
 	}
-	first, wanted, err := firstID(spec)
+	first, wanted, err := Range(object(spec, "annotations"))
 	if err != nil || !wanted {
 		return err
 	}
@@ -100,15 +105,23 @@ func Prepare(bundle, id, dir, self string) error {
 	}
 	rewrite(spec, first, reached, self)
 	changed, err := json.Marshal(spec)
-	if err != nil {
-		return err
+	if err == nil {
+		err = os.WriteFile(path, changed, 0o600)
 	}
-	return os.WriteFile(path, changed, 0o600)
+	if err == nil {
+		err = OwnPipes(first)
+	}
+	if err != nil {
+		// No hook of this container will take the place away.
+		Unmount(reached)
+	}
+	return err
 }
 
-// firstID returns the first id of the range the specification asks for.
-func firstID(spec map[string]any) (first uint32, wanted bool, err error) {
-	value, wanted := object(spec, "annotations")[FirstIDAnnotation].(string)
+// Range returns the first id of the range that a container's annotations ask
+// for.
+func Range(annotations map[string]any) (first uint32, wanted bool, err error) {
+	value, wanted := annotations[FirstIDAnnotation].(string)
 	if !wanted {
 		return 0, false, nil
 	}

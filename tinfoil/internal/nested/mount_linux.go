@@ -130,6 +130,9 @@ func remountRoot(root string, first uint32, dir string) error {
 	if err != nil {
 		return err
 	}
+	if remounted(lowers, dir) {
+		return nil
+	}
 	held, release, err := namespace(first)
 	if err != nil {
 		return fmt.Errorf("make a user namespace for the id range: %w", err)
@@ -161,12 +164,6 @@ func remountRoot(root string, first uint32, dir string) error {
 		}
 		layers = append(layers, layer)
 	}
-	if upper == "" && len(layers) == 1 {
-		if err := unix.Unmount(root, 0); err != nil {
-			return err
-		}
-		return unix.Mount(layers[0], root, "", unix.MS_BIND, "")
-	}
 	options := "lowerdir=" + strings.Join(layers, ":")
 	if upper != "" {
 		if err := os.Chown(upper, int(first), int(first)); err != nil {
@@ -183,6 +180,16 @@ func remountRoot(root string, first uint32, dir string) error {
 	return unix.Mount(overlay, root, overlay, 0, options)
 }
 
+// remounted reports whether an overlay with these layers is one remountRoot
+// made, whose layers lay below dir. Docker keeps a container's root mounted
+// while it restarts the container, and the root then still is the one of the
+// start before, over the same range of ids.
+func remounted(lowers []string, dir string) bool {
+	return !slices.ContainsFunc(lowers, func(lower string) bool {
+		return !strings.HasPrefix(lower, filepath.Clean(dir)+string(filepath.Separator))
+	})
+}
+
 // reach binds root at place, below directories the container's root may walk,
 // and returns place. Docker keeps root itself where only the guest's root
 // gets to.
@@ -191,9 +198,33 @@ func reach(root, place string) (string, error) {
 		return "", err
 	}
 	if err := unix.Mount(root, place, "", unix.MS_BIND, ""); err != nil {
+		os.Remove(place)
 		return "", err
 	}
 	return place, nil
+}
+
+// OwnPipes gives the pipes among the calling process's standard streams to
+// the root of a container whose range starts at first. A terminal or a file
+// in their place stays as it is.
+func OwnPipes(first uint32) error {
+	return ownPipes(int(first), int(first), unix.Stdin, unix.Stdout, unix.Stderr)
+}
+
+func ownPipes(user, group int, streams ...int) error {
+	for _, stream := range streams {
+		var status unix.Stat_t
+		if err := unix.Fstat(stream, &status); err != nil {
+			return err
+		}
+		if status.Mode&unix.S_IFMT != unix.S_IFIFO {
+			continue
+		}
+		if err := unix.Fchown(stream, user, group); err != nil {
+			return fmt.Errorf("hand a pipe to the container's root: %w", err)
+		}
+	}
+	return nil
 }
 
 const (
@@ -219,10 +250,26 @@ func Delegate(pid int, owner uint32) error {
 	if err != nil {
 		return err
 	}
-	return delegate(cgroupRoot, string(membership), strings.Fields(string(files)), owner)
+	directory, delegated, err := delegation(cgroupRoot, string(membership), strings.Fields(string(files)))
+	if err != nil {
+		return err
+	}
+	if err := os.Chown(directory, int(owner), -1); err != nil {
+		return err
+	}
+	for _, file := range delegated {
+		// A cgroup has only the listed files of its controllers.
+		if err := os.Chown(file, int(owner), -1); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
-func delegate(root, membership string, files []string, owner uint32) error {
+// delegation returns the directory of the cgroup that membership, in the
+// form of /proc/<pid>/cgroup, names below root, and where that cgroup has
+// the listed files.
+func delegation(root, membership string, files []string) (directory string, delegated []string, err error) {
 	var cgroup string
 	for line := range strings.Lines(membership) {
 		if path, found := strings.CutPrefix(strings.TrimSpace(line), unified); found {
@@ -230,18 +277,13 @@ func delegate(root, membership string, files []string, owner uint32) error {
 		}
 	}
 	if cgroup == "" || cgroup == "/" {
-		return errors.New("the container has no cgroup of its own")
+		return "", nil, errors.New("the container has no cgroup of its own")
 	}
-	directory := filepath.Join(root, cgroup)
-	if err := os.Chown(directory, int(owner), -1); err != nil {
-		return err
-	}
+	directory = filepath.Join(root, cgroup)
 	for _, file := range files {
-		if err := os.Chown(filepath.Join(directory, filepath.Base(file)), int(owner), -1); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+		delegated = append(delegated, filepath.Join(directory, filepath.Base(file)))
 	}
-	return nil
+	return directory, delegated, nil
 }
 
 // Unmount takes away a place made by reach. The mount goes when its last

@@ -32,7 +32,7 @@ func rewritten(t *testing.T, source string) map[string]any {
 	if err := decoder.Decode(&spec); err != nil {
 		t.Fatal(err)
 	}
-	first, wanted, err := firstID(spec)
+	first, wanted, err := Range(object(spec, "annotations"))
 	if err != nil || !wanted {
 		t.Fatalf("first id: wanted %v, %v", wanted, err)
 	}
@@ -121,10 +121,10 @@ func TestRewriteKeepsHooksAndDoesNotAddASecondUserNamespace(t *testing.T) {
 	}
 }
 
-func TestFirstID(t *testing.T) {
+func TestRange(t *testing.T) {
 	for value, valid := range map[string]bool{"2000000": true, "1": true, "0": false, "-5": false, "x": false, "2147483648": false, "2147418113": false, "2147418112": true} {
 		spec := map[string]any{"annotations": map[string]any{FirstIDAnnotation: value}}
-		first, wanted, err := firstID(spec)
+		first, wanted, err := Range(object(spec, "annotations"))
 		if !wanted || (err == nil) != valid {
 			t.Errorf("first id %q: wanted %v, error %v, want valid %v", value, wanted, err, valid)
 		}
@@ -132,7 +132,7 @@ func TestFirstID(t *testing.T) {
 			t.Errorf("first id %q gives a range that ends above 2^31", value)
 		}
 	}
-	if _, wanted, err := firstID(map[string]any{}); wanted || err != nil {
+	if _, wanted, err := Range(map[string]any{}); wanted || err != nil {
 		t.Errorf("a specification without the annotation: wanted %v, %v", wanted, err)
 	}
 }
@@ -144,7 +144,7 @@ func TestEveryContainerOfAConfigGetsARangeOfItsOwn(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		first, wanted, err := firstID(map[string]any{"annotations": map[string]any{FirstIDAnnotation: text}})
+		first, wanted, err := Range(map[string]any{FirstIDAnnotation: text})
 		if err != nil || !wanted {
 			t.Fatalf("the range of container %d is not one the runtime takes: %q, %v", index, text, err)
 		}

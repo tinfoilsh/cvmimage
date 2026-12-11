@@ -10,12 +10,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -396,7 +399,7 @@ func (p *osChild) pid() int { return p.processID }
 func (p *osChild) signal(sig syscall.Signal) error {
 	err := syscall.Kill(-p.processID, sig)
 	if errors.Is(err, syscall.ESRCH) {
-		return os.ErrProcessDone
+		return p.cgroup.signal(sig)
 	}
 	return err
 }
@@ -440,6 +443,61 @@ func (c *cgroupScope) populated() (bool, error) {
 		}
 	}
 	return false, errors.New("cgroup.events lacks populated state")
+}
+
+// signal reaches a daemon that left its launcher's process group.
+func (c *cgroupScope) signal(sig syscall.Signal) error {
+	data, err := os.ReadFile(filepath.Join(c.path, "cgroup.procs"))
+	if errors.Is(err, os.ErrNotExist) {
+		return os.ErrProcessDone
+	}
+	if err != nil {
+		return err
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return os.ErrProcessDone
+	}
+	var errs []error
+	for _, field := range fields {
+		pid, err := strconv.Atoi(field)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid cgroup.procs entry %q", field))
+			continue
+		}
+		if err := c.signalMember(pid, sig); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// signalMember signals through a handle that it opens before it reads the
+// membership again, so a process that took over the ID of an exited member is
+// never signaled.
+func (c *cgroupScope) signalMember(pid int, sig syscall.Signal) error {
+	handle, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(handle)
+	data, err := os.ReadFile(filepath.Join(c.path, "cgroup.procs"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(strings.Fields(string(data)), strconv.Itoa(pid)) {
+		return nil
+	}
+	if err := unix.PidfdSendSignal(handle, sig, nil, 0); !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
 }
 
 func (c *cgroupScope) kill() error {
@@ -487,6 +545,8 @@ type Service struct {
 	PIDFile  string
 	// Wait for ingress to finish before stopping any of its dependencies.
 	DrainUntilExit bool
+	// StopGrace extends a drain's limits for a service that is slow to stop.
+	StopGrace time.Duration
 }
 
 type Clock interface {
@@ -837,6 +897,10 @@ func (s *Supervisor) drainGroup(names []string, termGrace, killGrace time.Durati
 			if record.spec.DrainUntilExit {
 				termGrace = waitUntilExit
 			}
+			if termGrace != waitUntilExit {
+				termGrace = max(termGrace, record.spec.StopGrace)
+			}
+			killGrace = max(killGrace, record.spec.StopGrace)
 		}
 	}
 	s.mu.Unlock()

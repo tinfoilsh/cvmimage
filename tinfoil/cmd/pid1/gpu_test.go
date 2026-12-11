@@ -157,6 +157,9 @@ func TestNVIDIABootstrapExactOrderAndCommandContracts(t *testing.T) {
 	if len(services) != 2 || !services[0].Forking || !services[0].Restart || services[1].Forking || !services[1].Restart {
 		t.Fatalf("NVIDIA services = %#v", services)
 	}
+	if services[0].StopGrace != 8*gpuReleaseGrace || services[1].StopGrace != 0 {
+		t.Fatalf("NVIDIA stop grace = %s, %s", services[0].StopGrace, services[1].StopGrace)
+	}
 	env := environmentMap(commands[1].Env)
 	if _, ok := env["FM_CONFIG_FILE"]; ok {
 		t.Fatalf("Fabric Manager inherited FM_CONFIG_FILE: %#v", env)

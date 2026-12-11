@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -31,6 +33,7 @@ type fakeBackend struct {
 	beforeStart    func()
 	exitOnTERM     map[string]bool
 	cgroupSurvives map[string]bool
+	cgroupLingers  map[string]bool
 	cgroupKillErrs map[string]error
 	orphanPIDs     map[string][]int
 }
@@ -51,7 +54,7 @@ func newFakeBackend(sigchld chan os.Signal) *fakeBackend {
 		nextPID: 100, children: map[int]*fakeProcess{}, sigchld: sigchld,
 		started: make(chan int, 32), signaled: make(chan string, 32),
 		exitOnTERM: map[string]bool{}, cgroupSurvives: map[string]bool{}, cgroupKillErrs: map[string]error{},
-		orphanPIDs: map[string][]int{},
+		cgroupLingers: map[string]bool{}, orphanPIDs: map[string][]int{},
 	}
 }
 
@@ -132,7 +135,7 @@ func (p *fakeProcess) killCgroup() error {
 	p.backend.mu.Lock()
 	exited := p.exited
 	killErr := p.backend.cgroupKillErrs[p.name]
-	p.cgroupRunning = false
+	p.cgroupRunning = p.backend.cgroupLingers[p.name]
 	orphans := append([]int(nil), p.backend.orphanPIDs[p.name]...)
 	p.backend.orphanPIDs[p.name] = nil
 	p.backend.mu.Unlock()
@@ -737,6 +740,137 @@ func TestDrainKillsSurvivingCgroupAfterDirectChildExit(t *testing.T) {
 	}
 	if err := receive(t, result); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDrainExtendsLimitsForSlowStoppingService(t *testing.T) {
+	sigchld := make(chan os.Signal, 8)
+	backend := newFakeBackend(sigchld)
+	backend.cgroupSurvives["slow"] = true
+	backend.cgroupLingers["slow"] = true
+	manager := newManager(backend, sigchld, nil)
+	clock := newFakeClock()
+	supervisor := New(context.Background(), manager, Config{Clock: clock})
+	for _, service := range []Service{
+		{Name: "slow", StopGrace: time.Minute},
+		{Name: "peer"},
+	} {
+		service.Command = Command{Name: service.Name, Path: "/" + service.Name}
+		if err := supervisor.Start(context.Background(), service); err != nil {
+			t.Fatal(err)
+		}
+		_ = receive(t, backend.started)
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		result <- supervisor.Drain([][]string{{"slow", "peer"}}, time.Second, 2*time.Second)
+	}()
+	_ = receive(t, backend.signaled)
+	_ = receive(t, backend.signaled)
+	clock.fire(t, time.Minute)
+	_ = receive(t, backend.signaled)
+	_ = receive(t, backend.signaled)
+	clock.fire(t, time.Minute)
+	if err := receive(t, result); err == nil || !strings.Contains(err.Error(), "remained populated") {
+		t.Fatalf("Drain error = %v", err)
+	}
+}
+
+func TestCgroupScopeSignalsEveryMember(t *testing.T) {
+	directory := t.TempDir()
+	scope := &cgroupScope{path: directory}
+	if err := scope.signal(syscall.SIGUSR1); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("missing cgroup signal error = %v", err)
+	}
+	procs := filepath.Join(directory, "cgroup.procs")
+	if err := os.WriteFile(procs, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := scope.signal(syscall.SIGUSR1); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("empty cgroup signal error = %v", err)
+	}
+	var members []*exec.Cmd
+	var listing []byte
+	for range cgroupMemberCount {
+		member, _ := startCgroupMember(t)
+		members = append(members, member)
+		listing = fmt.Appendf(listing, "%d\n", member.Process.Pid)
+	}
+	if err := os.WriteFile(procs, listing, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := scope.signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	for _, member := range members {
+		var exit *exec.ExitError
+		err := waitCgroupMember(t, member)
+		if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGTERM {
+			t.Fatalf("member %d exit = %v, want termination by signal", member.Process.Pid, err)
+		}
+	}
+}
+
+func TestCgroupScopeDoesNotSignalProcessOutsideCgroup(t *testing.T) {
+	directory := t.TempDir()
+	scope := &cgroupScope{path: directory}
+	outsider, input := startCgroupMember(t)
+	listing := fmt.Appendf(nil, "%d\n", os.Getpid())
+	if err := os.WriteFile(filepath.Join(directory, "cgroup.procs"), listing, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := scope.signalMember(outsider.Process.Pid, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := input.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitCgroupMember(t, outsider); err != nil {
+		t.Fatalf("process outside the cgroup exit = %v, want a clean exit", err)
+	}
+}
+
+const (
+	cgroupMemberEnvironment = "TINFOIL_CGROUP_MEMBER_CHILD"
+	cgroupMemberCount       = 3
+	cgroupMemberExitTimeout = 30 * time.Second
+)
+
+// TestCgroupMemberChild is the body of the child that startCgroupMember runs.
+func TestCgroupMemberChild(t *testing.T) {
+	if os.Getenv(cgroupMemberEnvironment) != "1" {
+		return
+	}
+	io.Copy(io.Discard, os.Stdin)
+}
+
+// startCgroupMember starts a child that exits cleanly when its input closes.
+func startCgroupMember(t *testing.T) (*exec.Cmd, io.Closer) {
+	t.Helper()
+	command := exec.Command(os.Args[0], "-test.run=^TestCgroupMemberChild$")
+	command.Env = append(os.Environ(), cgroupMemberEnvironment+"=1")
+	input, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { command.Process.Kill() })
+	return command, input
+}
+
+func waitCgroupMember(t *testing.T, member *exec.Cmd) error {
+	t.Helper()
+	exited := make(chan error, 1)
+	go func() { exited <- member.Wait() }()
+	select {
+	case err := <-exited:
+		return err
+	case <-time.After(cgroupMemberExitTimeout):
+		t.Fatalf("process %d did not exit", member.Process.Pid)
+		return nil
 	}
 }
 

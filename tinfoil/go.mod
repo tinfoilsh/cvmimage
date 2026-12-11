@@ -24,7 +24,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/tinfoilsh/encrypted-http-body-protocol v0.7.2
 	github.com/tinfoilsh/modelwrap v0.3.0
-	github.com/tinfoilsh/tinfoil-config v0.3.1
+	github.com/tinfoilsh/tinfoil-config v0.3.2
 	github.com/tinfoilsh/tinfoil-go v0.17.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/mod v0.43.0

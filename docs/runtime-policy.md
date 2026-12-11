@@ -44,8 +44,10 @@ alternate OCI runtimes are not configured.
 
 Container configuration is fail closed by default. Non-admin workloads cannot request
 host IPC, host PID namespaces, raw host devices, arbitrary containerd runtime
-aliases, or capability additions outside `IPC_LOCK`, `NET_BIND_SERVICE`, and
-`SYS_NICE`. The NVIDIA runtime requires an explicit GPU selection bounded by
+aliases, or capability additions outside `IPC_LOCK`, `NET_BIND_SERVICE`,
+`SYS_NICE`, `SETUID`, `SETGID`, and `KILL`. With the last three, a container's
+root process can run each of its workers under a user id of its own and end
+them. The NVIDIA runtime requires an explicit GPU selection bounded by
 the attested top-level GPU count; boolean, zero, negative, duplicate, and
 out-of-range selections are rejected.
 

@@ -67,6 +67,11 @@ const (
 	VolumeWorkerBinary = "/usr/bin/tinfoil-volume-worker"
 	ShimBinary         = "/usr/bin/tinfoil-shim"
 
+	// NestedRuntimeBinary is the runtime of containers that get a user
+	// namespace of their own, and NestedDir where it mounts for them.
+	NestedRuntimeBinary = "/usr/bin/tinfoil-nested-runtime"
+	NestedDir           = "/run/tinfoil/nested"
+
 	// ExternalNICPCIAddress is the measured virtio-net topology ABI. It MUST
 	// match tinfoild/admin/guest_topology.go.
 	ExternalNICPCIAddress = "0000:00:02.0"

@@ -90,8 +90,9 @@ let
       (line: !(pkgs.lib.hasPrefix "nvidia-persistenced:" line))
       (pkgs.lib.splitString "\n" (builtins.readFile path))));
   dockerConfig = if gpuSupport then ../image/rootfs/etc/docker/daemon.json else
-    pkgs.writeText "docker-daemon.json" (builtins.toJSON (builtins.removeAttrs
-      (builtins.fromJSON (builtins.readFile ../image/rootfs/etc/docker/daemon.json)) [ "runtimes" ]));
+    pkgs.writeText "docker-daemon.json" (builtins.toJSON (
+      let config = builtins.fromJSON (builtins.readFile ../image/rootfs/etc/docker/daemon.json);
+      in config // { runtimes = builtins.removeAttrs config.runtimes [ "nvidia" ]; }));
 
   repositoryFiles = [
     { source = ../image/rootfs/etc/.pwd.lock; target = "etc/.pwd.lock"; mode = "0600"; }
@@ -201,7 +202,7 @@ let
       install_new 0755 "$docker/$command" "$root/usr/bin/$command"
     done
 
-    for command in boot containers egress pid1 shim time volume-worker; do
+    for command in boot containers egress nested-runtime pid1 shim time volume-worker; do
       install_new 0755 ${runtimeGo}/bin/tinfoil-$command \
         "$root/usr/bin/tinfoil-$command"
     done

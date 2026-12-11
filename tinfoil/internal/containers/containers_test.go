@@ -17,6 +17,7 @@ import (
 	shimconfig "tinfoil/internal/config"
 	"tinfoil/internal/configtest"
 	"tinfoil/internal/containernet"
+	"tinfoil/internal/nested"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/secretstore"
 )
@@ -445,6 +446,43 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 				t.Fatalf("admin without networks must remain disconnected: host=%+v network=%+v rest=%v err=%v", hc, network, rest, err)
 			}
 		}
+	}
+}
+
+func TestBuildContainerCreateSpec_Nested(t *testing.T) {
+	plain := Container{Name: "app", Image: "example.invalid/app"}
+	first := Container{Name: "sandbox", Image: "example.invalid/sandbox", Nested: true, Networks: []string{"dev"}}
+	second := Container{Name: "second", Image: "example.invalid/sandbox", Nested: true}
+	cfg := &Config{
+		Containers: []Container{plain, first, second},
+		Networks:   map[string]*NetworkSpec{"dev": {Egress: "closed"}},
+	}
+	build := func(c Container) (*container.Config, *container.HostConfig) {
+		t.Helper()
+		cc, hc, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cc, hc
+	}
+	cc, hc := build(first)
+	if cc.User != "0:0" || hc.Runtime != nested.Runtime || hc.Privileged || hc.PidMode != "" || hc.NetworkMode != "dev" || !hc.ReadonlyRootfs {
+		t.Fatalf("nested profile: user=%q host=%+v", cc.User, hc)
+	}
+	if !slices.Equal(hc.CapAdd, []string{"ALL"}) || len(hc.CapDrop) != 0 || !slices.Equal(hc.SecurityOpt, []string{"no-new-privileges:true"}) {
+		t.Fatalf("nested privileges: add=%v drop=%v security=%v", hc.CapAdd, hc.CapDrop, hc.SecurityOpt)
+	}
+	if want := []string{boot.PublicDir + ":/tinfoil:ro"}; !slices.Equal(hc.Binds, want) {
+		t.Fatalf("nested container must have only ordinary declared mounts: got %v, want %v", hc.Binds, want)
+	}
+	_, other := build(second)
+	firstRange, secondRange := hc.Annotations[nested.FirstIDAnnotation], other.Annotations[nested.FirstIDAnnotation]
+	if firstRange == "" || secondRange == "" || firstRange == secondRange {
+		t.Fatalf("two nested containers need id ranges of their own: %q and %q", firstRange, secondRange)
+	}
+	cc, hc = build(plain)
+	if hc.Runtime != "" || len(hc.Annotations) != 0 || cc.User != "" || len(hc.CapAdd) != 0 || !slices.Contains(hc.CapDrop, "ALL") {
+		t.Fatalf("ordinary container changed beside a nested one: user=%q host=%+v", cc.User, hc)
 	}
 }
 

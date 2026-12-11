@@ -36,7 +36,7 @@ let
   common = {
     version = "0";
     src = pkgs.lib.cleanSource ../tinfoil;
-    vendorHash = "sha256-vSDjnAXU8wMzr0+QQZyYqXqVxwxYw/aZASLoGT45dY4=";
+    vendorHash = "sha256-tPDapgnKy+a2/ikYYIYycGVejCXO+Xao41XSBOrUeMc=";
     ldflags = [
       "-s"
       "-w"
@@ -66,6 +66,7 @@ let
       "cmd/boot"
       "cmd/containers"
       "cmd/egress"
+      "cmd/nestedruntime"
       "cmd/pid1"
       "cmd/shim"
       "cmd/time"
@@ -75,6 +76,7 @@ let
       for command in boot containers egress pid1 shim time; do
         mv "$out/bin/$command" "$out/bin/tinfoil-$command"
       done
+      mv "$out/bin/nestedruntime" "$out/bin/tinfoil-nested-runtime"
       mv "$out/bin/volumeworker" "$out/bin/tinfoil-volume-worker"
     '';
   };

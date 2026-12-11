@@ -10,6 +10,9 @@
         "containerd-snapshotter": true
     },
     "runtimes": {
+        "nested": {
+            "path": "/usr/bin/tinfoil-nested-runtime"
+        },
         "nvidia": {
             "args": [],
             "path": "/usr/bin/nvidia-container-runtime"

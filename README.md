@@ -9,7 +9,7 @@ Every byte of the final image is explicitly declared and derived from pinned inp
 Pin the CVM release in `tinfoil-config.yml`:
 
 ```yaml
-cvm-version: "0.15.7@sha256:36bad4ab5304a749e92a69dcc97725d1b67105261f48d574e099ff7decdb9063"
+cvm-version: "0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4"
 ```
 
 The digest is the SHA-256 of the release's `tinfoil-inference-v<version>-manifest.json`.

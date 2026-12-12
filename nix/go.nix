@@ -36,7 +36,7 @@ let
   common = {
     version = "0";
     src = pkgs.lib.cleanSource ../tinfoil;
-    vendorHash = "sha256-6oPDWbKccyXX0TcXRuAIdOesq0e4jlhWAmkj8E+nmyQ=";
+    vendorHash = "sha256-UQkXZA0Wbap6pm2DCnwIHo4WekZTsk6DyU9MTgGarAU=";
     ldflags = [
       "-s"
       "-w"

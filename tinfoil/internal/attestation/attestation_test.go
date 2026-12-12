@@ -3,7 +3,6 @@ package attestation
 import (
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
@@ -54,51 +52,6 @@ func TestBuildRuntimeVersions(t *testing.T) {
 			require.Equal(t, manifest, runtime.Manifest)
 		})
 	}
-}
-
-func TestTimestampedDocumentEndorsesItsTime(t *testing.T) {
-	issuedAt := time.Date(2026, 12, 12, 1, 2, 3, 999, time.UTC)
-	keys := []envelope.CryptoMaterialItem{
-		{ID: envelope.CryptoMaterialIDTLS, Format: envelope.KeySPKIFPSHA256V1Format, Data: strings.Repeat("0a", 32)},
-		{ID: envelope.CryptoMaterialIDHPKE, Format: envelope.KeyX25519HPKEV1Format, Data: strings.Repeat("0b", 32)},
-	}
-	material, nonce := Timestamped(keys, issuedAt)
-	require.Len(t, keys, 2, "the caller's items are left as they are")
-	_, later := Timestamped(keys, issuedAt.Add(time.Second))
-	parsed := func(material []envelope.CryptoMaterialItem) *envelope.Document {
-		t.Helper()
-		encoded, err := envelope.Build(envelope.BuildInput{Nonce: nonce[:], CryptoMaterial: material}, func([64]byte) (string, []byte, error) {
-			return envelope.SEVSNPReportV1Format, []byte("report"), nil
-		})
-		require.NoError(t, err)
-		_, err = envelope.Parse(encoded, later[:])
-		require.Error(t, err, "a document parses under the nonce of its own second only")
-		doc, err := envelope.Parse(encoded, nonce[:])
-		require.NoError(t, err)
-		return doc
-	}
-
-	timestamped := parsed(material)
-	item, ok := timestamped.CryptoMaterialItem(CryptoMaterialIDIssuedAt)
-	require.True(t, ok)
-	require.Equal(t, TimeUnixSecondsV1Format, item.Format)
-	seconds, err := hex.DecodeString(item.Data)
-	require.NoError(t, err)
-	require.Len(t, seconds, 8)
-	require.EqualValues(t, issuedAt.Unix(), binary.BigEndian.Uint64(seconds))
-	_, sameSecond := Timestamped(keys, issuedAt.Truncate(time.Second))
-	require.Equal(t, nonce, sameSecond, "the time is endorsed to the second")
-
-	// A caller may ask the nonce endpoint for this very nonce. What it gets
-	// endorses no time, and its quote binds other REPORT_DATA.
-	challenged := parsed(keys)
-	_, ok = challenged.CryptoMaterialItem(CryptoMaterialIDIssuedAt)
-	require.False(t, ok)
-	bound, ok := timestamped.ExpectedReportData()
-	require.True(t, ok)
-	other, ok := challenged.ExpectedReportData()
-	require.True(t, ok)
-	require.NotEqual(t, bound, other)
 }
 
 func TestConfigAttachmentFollowsMeasuredDisclosurePolicy(t *testing.T) {

@@ -34,8 +34,8 @@ const (
 	attestationFormatHeader = "Tinfoil-Pt"
 	attestationPath         = "/.well-known/tinfoil-attestation"
 	attestationV3Path       = attestationPath + "/v3"
-	// attestationTimestampedPath serves a v3 document that endorses the
-	// enclave's clock in place of answering a nonce.
+	// attestationTimestampedPath serves a v3 document that binds the
+	// enclave's time in place of a verifier's nonce.
 	attestationTimestampedPath = attestationV3Path + "/timestamped"
 )
 
@@ -329,8 +329,9 @@ func registerObservabilityHandlers(
 	collateralSource collateralSource,
 	externalConfig *config.ExternalConfig,
 ) {
-	// build assembles a document that endorses material under nonce.
-	build := func(ctx context.Context, material []envelope.CryptoMaterialItem, nonce [envelope.NonceSize]byte) (json.RawMessage, *apiError) {
+	// build assembles a document under nonce: one that answers it, or the
+	// document issued at issuedAt when that is set, whose nonce it is.
+	build := func(ctx context.Context, nonce [envelope.NonceSize]byte, issuedAt time.Time) (json.RawMessage, *apiError) {
 		var collateral wire.Response
 		if collateralSource != nil {
 			var err error
@@ -345,7 +346,12 @@ func registerObservabilityHandlers(
 			log.Printf("Device evidence collection failed for %d expected GPU(s): %v", expectedGPUs, err)
 			return nil, &errGPUEvidenceUnavailable
 		}
-		fresh, err := tinfoilattestation.BuildAttestation(material, nonce[:], deviceEvidence, collateral)
+		var fresh json.RawMessage
+		if issuedAt.IsZero() {
+			fresh, err = tinfoilattestation.BuildAttestation(identityBody.CryptoMaterial(), nonce[:], deviceEvidence, collateral)
+		} else {
+			fresh, err = tinfoilattestation.BuildTimestampedAttestation(identityBody.CryptoMaterial(), issuedAt, deviceEvidence, collateral)
+		}
 		if err != nil {
 			log.Printf("Fresh attestation failed: %v", err)
 			return nil, &errAttestationBuildFailed
@@ -369,7 +375,7 @@ func registerObservabilityHandlers(
 		}
 		var nonce32 [envelope.NonceSize]byte
 		copy(nonce32[:], nonce)
-		fresh, failure := build(r.Context(), identityBody.CryptoMaterial(), nonce32)
+		fresh, failure := build(r.Context(), nonce32, time.Time{})
 		if failure != nil {
 			writeAPIError(w, *failure)
 			return
@@ -379,8 +385,7 @@ func registerObservabilityHandlers(
 		json.NewEncoder(w).Encode(fresh)
 	}))
 	timestamped := &timestampedAttestation{now: time.Now, build: func(ctx context.Context, issuedAt time.Time) (json.RawMessage, *apiError) {
-		material, nonce := tinfoilattestation.Timestamped(identityBody.CryptoMaterial(), issuedAt)
-		return build(ctx, material, nonce)
+		return build(ctx, [envelope.NonceSize]byte(envelope.TimestampNonce(issuedAt)), issuedAt)
 	}}
 	timestampedHandler := ehbpMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

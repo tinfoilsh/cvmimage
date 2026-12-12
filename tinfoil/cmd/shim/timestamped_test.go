@@ -19,7 +19,12 @@ func TestTimestampedAttestationIsBuiltOncePerRefresh(t *testing.T) {
 	clock := time.Date(2026, 12, 12, 1, 2, 3, 500, time.UTC)
 	var built []time.Time
 	var failure *apiError
-	attestation := &timestampedAttestation{now: func() time.Time { return clock }, build: func(_ context.Context, issuedAt time.Time) (json.RawMessage, *apiError) {
+	attempts := 0
+	attestation := &timestampedAttestation{now: func() time.Time { return clock }, build: func(ctx context.Context, issuedAt time.Time) (json.RawMessage, *apiError) {
+		attempts++
+		if ctx.Err() != nil {
+			t.Error("a build runs under no caller's context")
+		}
 		if failure != nil {
 			return nil, failure
 		}
@@ -53,13 +58,23 @@ func TestTimestampedAttestationIsBuiltOncePerRefresh(t *testing.T) {
 	}
 
 	clock = clock.Add(timestampedRefresh)
+	gone, leave := context.WithCancel(context.Background())
+	leave()
+	if _, failed := attestation.current(gone); failed == nil || attempts != 2 {
+		t.Fatalf("a caller that has gone must start no build: %d attempts, %+v", attempts, failed)
+	}
 	failure = &errGPUEvidenceUnavailable
-	if _, failed := attestation.current(context.Background()); failed != failure {
-		t.Fatalf("a failed build must be reported, got %+v", failed)
+	if _, failed := attestation.current(context.Background()); failed != failure || attempts != 3 {
+		t.Fatalf("a failed build must be reported, got %+v after %d attempts", failed, attempts)
 	}
 	failure = nil
-	if current(); len(built) != 3 {
-		t.Fatalf("a failed build must not be kept: %v", built)
+	clock = clock.Add(timestampedRetry - time.Second)
+	if _, failed := attestation.current(context.Background()); failed != &errGPUEvidenceUnavailable || attempts != 3 {
+		t.Fatalf("within the retry interval the failure must be reported without another build, got %+v after %d attempts", failed, attempts)
+	}
+	clock = clock.Add(time.Second)
+	if current(); len(built) != 3 || attempts != 4 {
+		t.Fatalf("a failed build must not be kept past the retry interval: %v", built)
 	}
 
 	clock = clock.Add(-time.Hour)

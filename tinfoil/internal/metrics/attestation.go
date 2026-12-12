@@ -14,6 +14,7 @@ import (
 const (
 	AttestationEndpointUnversioned = "unversioned"
 	AttestationEndpointV3          = "v3"
+	AttestationEndpointTimestamped = "timestamped"
 
 	attestationRequestsName = "tfshim_attestation_requests_total"
 	attestationFormatHeader = "Tinfoil-Pt"

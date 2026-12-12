@@ -11,8 +11,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	wire "github.com/tinfoilsh/tinfoil-go/collaterals"
 	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
 	"github.com/tinfoilsh/tinfoil-go/verify/document/collateral"
 
@@ -52,6 +54,34 @@ func TestBuildRuntimeVersions(t *testing.T) {
 			require.Equal(t, manifest, runtime.Manifest)
 		})
 	}
+}
+
+func TestBuildBindsANonceOrTheTime(t *testing.T) {
+	quote := func([64]byte) (string, []byte, error) {
+		return envelope.SEVSNPReportV1Format, []byte("report"), nil
+	}
+	keys := []envelope.CryptoMaterialItem{
+		{ID: envelope.CryptoMaterialIDTLS, Format: envelope.KeySPKIFPSHA256V1Format, Data: strings.Repeat("0a", 32)},
+		{ID: envelope.CryptoMaterialIDHPKE, Format: envelope.KeyX25519HPKEV1Format, Data: strings.Repeat("0b", 32)},
+	}
+	issuedAt := time.Date(2026, 12, 12, 1, 2, 3, 999, time.UTC)
+
+	encoded, err := build(envelope.BuildInput{IssuedAt: issuedAt, CryptoMaterial: keys}, wire.Response{}, quote)
+	require.NoError(t, err)
+	doc, err := envelope.ParseTimestamped(encoded)
+	require.NoError(t, err)
+	bound, ok := doc.IssuedAt()
+	require.True(t, ok)
+	require.Equal(t, issuedAt.Truncate(time.Second), bound)
+	require.Equal(t, keys, doc.CryptoMaterialItems(), "a timestamped document endorses the keys and nothing else")
+
+	nonce := make([]byte, envelope.NonceSize)
+	encoded, err = build(envelope.BuildInput{Nonce: nonce, CryptoMaterial: keys}, wire.Response{}, quote)
+	require.NoError(t, err)
+	_, err = envelope.Parse(encoded, nonce)
+	require.NoError(t, err)
+	_, err = envelope.ParseTimestamped(encoded)
+	require.Error(t, err, "a document that answers a nonce binds no time")
 }
 
 func TestConfigAttachmentFollowsMeasuredDisclosurePolicy(t *testing.T) {

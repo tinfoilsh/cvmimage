@@ -193,7 +193,7 @@ func BuildAttestation(
 	deviceEvidence []envelope.DeviceEvidenceItem,
 	collateral wire.Response,
 ) (json.RawMessage, error) {
-	return build(envelope.BuildInput{Nonce: nonce, CryptoMaterial: material, DeviceEvidence: deviceEvidence}, collateral)
+	return build(envelope.BuildInput{Nonce: nonce, CryptoMaterial: material, DeviceEvidence: deviceEvidence}, collateral, hardwareQuote)
 }
 
 // BuildTimestampedAttestation assembles a v3 attestation document that binds
@@ -206,23 +206,26 @@ func BuildTimestampedAttestation(
 	deviceEvidence []envelope.DeviceEvidenceItem,
 	collateral wire.Response,
 ) (json.RawMessage, error) {
-	return build(envelope.BuildInput{IssuedAt: issuedAt, CryptoMaterial: material, DeviceEvidence: deviceEvidence}, collateral)
+	return build(envelope.BuildInput{IssuedAt: issuedAt, CryptoMaterial: material, DeviceEvidence: deviceEvidence}, collateral, hardwareQuote)
 }
 
-func build(in envelope.BuildInput, collateral wire.Response) (json.RawMessage, error) {
+func build(in envelope.BuildInput, collateral wire.Response, quote envelope.QuoteGenerator) (json.RawMessage, error) {
 	entries, err := withConfigAttachment(collateral.Collateral, boot.ConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("preparing config attachment: %w", err)
 	}
 	in.Collateral, in.CollateralFormat = entries, collateral.Format
-	return envelope.Build(in, func(reportData [64]byte) (string, []byte, error) {
-		rawQuote, platform, err := reportWithRetry(reportData)
-		if err != nil {
-			return "", nil, fmt.Errorf("obtaining hardware quote: %w", err)
-		}
-		format, err := evidenceFormat(platform)
-		return format, rawQuote, err
-	})
+	return envelope.Build(in, quote)
+}
+
+// hardwareQuote obtains the quote of the platform the enclave runs on.
+func hardwareQuote(reportData [64]byte) (string, []byte, error) {
+	rawQuote, platform, err := reportWithRetry(reportData)
+	if err != nil {
+		return "", nil, fmt.Errorf("obtaining hardware quote: %w", err)
+	}
+	format, err := evidenceFormat(platform)
+	return format, rawQuote, err
 }
 
 func withConfigAttachment(entries []collateral.Entry, path string) ([]collateral.Entry, error) {

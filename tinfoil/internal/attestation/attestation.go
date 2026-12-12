@@ -6,6 +6,8 @@
 package attestation
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -40,6 +42,36 @@ const CryptoMaterialIDHPKEPQ = "hpke-pq"
 // public key for HPKE KEM 0x647a: the 1184-byte ML-KEM-768 encapsulation key
 // followed by the 32-byte X25519 key. tinfoil-go does not define it yet.
 const KeyMLKEM768X25519HPKEV1Format = "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1"
+
+// CryptoMaterialIDIssuedAt is the id of the item that endorses the enclave's
+// clock in a timestamped document. Only such a document carries it: one that
+// answers a verifier's nonce never does. A verifier that doesn't know the
+// item ignores it. tinfoil-go does not define it yet.
+const CryptoMaterialIDIssuedAt = "issued-at"
+
+// TimeUnixSecondsV1Format is a UTC time as the 8-byte big-endian count of
+// seconds since the Unix epoch. tinfoil-go does not define it yet.
+const TimeUnixSecondsV1Format = "https://tinfoil.sh/time/unix-seconds/v1"
+
+// TimestampNonceV1Algorithm labels the nonce of a timestamped document:
+// SHA-256 of the label followed by the time as in TimeUnixSecondsV1Format.
+const TimestampNonceV1Algorithm = "https://tinfoil.sh/timestamp-nonce/v1"
+
+// Timestamped returns what a document issued at issuedAt endorses and the
+// nonce to build it under: material with the enclave's time, to the second,
+// as the issued-at item. No verifier chooses the nonce: it stands where a
+// challenge would, so the device evidence is collected for that document
+// alone.
+func Timestamped(material []envelope.CryptoMaterialItem, issuedAt time.Time) ([]envelope.CryptoMaterialItem, [envelope.NonceSize]byte) {
+	seconds := binary.BigEndian.AppendUint64(nil, uint64(issuedAt.Unix()))
+	h := sha256.New()
+	h.Write([]byte(TimestampNonceV1Algorithm))
+	h.Write(seconds)
+	var nonce [envelope.NonceSize]byte
+	h.Sum(nonce[:0])
+	item := envelope.CryptoMaterialItem{ID: CryptoMaterialIDIssuedAt, Format: TimeUnixSecondsV1Format, Data: hex.EncodeToString(seconds)}
+	return append(slices.Clone(material), item), nonce
+}
 
 // Public key sizes of the two HPKE keys that an enclave serves.
 const (

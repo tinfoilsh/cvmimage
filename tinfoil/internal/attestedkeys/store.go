@@ -37,10 +37,10 @@ func Generate(dir string, cfg *config.Config) ([]envelope.CryptoMaterialItem, er
 		return nil, err
 	}
 	for _, key := range cfg.AttestedKeys {
-		// tinfoil-config reserves tls and hpke but not yet hpke-pq, which
-		// the image also endorses. A duplicate id would make every
-		// attestation document fail to build.
-		if key.ID == attestation.CryptoMaterialIDHPKEPQ {
+		// tinfoil-config reserves tls and hpke but not yet hpke-pq and
+		// issued-at, which the image also endorses. A duplicate id would
+		// make every attestation document fail to build.
+		if key.ID == attestation.CryptoMaterialIDHPKEPQ || key.ID == attestation.CryptoMaterialIDIssuedAt {
 			return nil, fmt.Errorf("attested key id %q is reserved", key.ID)
 		}
 		private, public, err := generate(key.Key)

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	tinfoilattestation "tinfoil/internal/attestation"
 	"tinfoil/internal/boot"
@@ -33,6 +34,9 @@ const (
 	attestationFormatHeader = "Tinfoil-Pt"
 	attestationPath         = "/.well-known/tinfoil-attestation"
 	attestationV3Path       = attestationPath + "/v3"
+	// attestationTimestampedPath serves a v3 document that binds the
+	// enclave's time in place of a verifier's nonce.
+	attestationTimestampedPath = attestationV3Path + "/timestamped"
 )
 
 // corsPreflightMaxAgeSeconds is how long a browser may reuse a preflight's
@@ -325,6 +329,35 @@ func registerObservabilityHandlers(
 	collateralSource collateralSource,
 	externalConfig *config.ExternalConfig,
 ) {
+	// build assembles a document under nonce: one that answers it, or the
+	// document issued at issuedAt when that is set, whose nonce it is.
+	build := func(ctx context.Context, nonce [envelope.NonceSize]byte, issuedAt time.Time) (json.RawMessage, *apiError) {
+		var collateral wire.Response
+		if collateralSource != nil {
+			var err error
+			collateral, err = collateralSource.Current(ctx)
+			if err != nil {
+				log.Printf("Attestation collateral unavailable: %v", err)
+				return nil, &errCollateralUnavailable
+			}
+		}
+		deviceEvidence, err := tinfoilattestation.CollectDeviceEvidence(nonce, expectedGPUs)
+		if err != nil {
+			log.Printf("Device evidence collection failed for %d expected GPU(s): %v", expectedGPUs, err)
+			return nil, &errGPUEvidenceUnavailable
+		}
+		var fresh json.RawMessage
+		if issuedAt.IsZero() {
+			fresh, err = tinfoilattestation.BuildAttestation(identityBody.CryptoMaterial(), nonce[:], deviceEvidence, collateral)
+		} else {
+			fresh, err = tinfoilattestation.BuildTimestampedAttestation(identityBody.CryptoMaterial(), issuedAt, deviceEvidence, collateral)
+		}
+		if err != nil {
+			log.Printf("Fresh attestation failed: %v", err)
+			return nil, &errAttestationBuildFailed
+		}
+		return fresh, nil
+	}
 	attestationHandler := ehbpMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		query, err := url.ParseQuery(r.URL.RawQuery)
@@ -342,37 +375,29 @@ func registerObservabilityHandlers(
 		}
 		var nonce32 [envelope.NonceSize]byte
 		copy(nonce32[:], nonce)
-		var collateral wire.Response
-		if collateralSource != nil {
-			collateral, err = collateralSource.Current(r.Context())
-			if err != nil {
-				log.Printf("Attestation collateral unavailable: %v", err)
-				writeAPIError(w, errCollateralUnavailable)
-				return
-			}
-		}
-		deviceEvidence, err := tinfoilattestation.CollectDeviceEvidence(nonce32, expectedGPUs)
-		if err != nil {
-			log.Printf("Device evidence collection failed for %d expected GPU(s): %v", expectedGPUs, err)
-			writeAPIError(w, errGPUEvidenceUnavailable)
-			return
-		}
-
-		fresh, err := tinfoilattestation.BuildAttestation(
-			identityBody.CryptoMaterial(),
-			nonce,
-			deviceEvidence,
-			collateral,
-		)
-		if err != nil {
-			log.Printf("Fresh attestation failed: %v", err)
-			writeAPIError(w, errAttestationBuildFailed)
+		fresh, failure := build(r.Context(), nonce32, time.Time{})
+		if failure != nil {
+			writeAPIError(w, *failure)
 			return
 		}
 
 		w.Header().Set(attestationFormatHeader, envelope.AttestationV3Format)
 		json.NewEncoder(w).Encode(fresh)
 	}))
+	timestamped := &timestampedAttestation{now: time.Now, build: func(ctx context.Context, issuedAt time.Time) (json.RawMessage, *apiError) {
+		return build(ctx, [envelope.NonceSize]byte(envelope.TimestampNonce(issuedAt)), issuedAt)
+	}}
+	timestampedHandler := ehbpMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(attestationFormatHeader, envelope.AttestationV3Format)
+		document, failure := timestamped.current(r.Context())
+		if failure != nil {
+			writeAPIError(w, *failure)
+			return
+		}
+		json.NewEncoder(w).Encode(document)
+	}))
+	mux.Handle("GET "+attestationTimestampedPath, metrics.ObserveAttestation(metrics.AttestationEndpointTimestamped, timestampedHandler))
 	mux.Handle(attestationPath, metrics.ObserveAttestation(metrics.AttestationEndpointUnversioned, attestationHandler))
 	versionedAttestationHandler := metrics.ObserveAttestation(metrics.AttestationEndpointV3, attestationHandler)
 	mux.Handle("GET "+attestationV3Path, versionedAttestationHandler)

@@ -38,6 +38,14 @@ const (
 	openEgressGwPriority       = 100
 )
 
+// A container's network namespace starts with the kernel's defaults, not the
+// CVM's settings. At its default of 1, this setting makes a connection that
+// was idle send again from its initial congestion window.
+const (
+	slowStartAfterIdleSysctl = "net.ipv4.tcp_slow_start_after_idle"
+	slowStartAfterIdleOff    = "0"
+)
+
 // containerLogsOff keeps no container output. Nothing in the CVM reads it
 // outside debug mode, and it can hold whatever a workload prints about the
 // requests it serves. Debug mode leaves Docker's default, which keeps all of
@@ -522,6 +530,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		ReadonlyRootfs: c.ReadOnly == nil && !c.CVMAdmin || c.ReadOnly != nil && *c.ReadOnly,
 		Tmpfs:          c.Tmpfs,
 		Binds:          []string{boot.PublicDir + ":/tinfoil:ro"},
+		Sysctls:        map[string]string{slowStartAfterIdleSysctl: slowStartAfterIdleOff},
 	}
 	if !debug {
 		hostConfig.LogConfig = containerLogsOff

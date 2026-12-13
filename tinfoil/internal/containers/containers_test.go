@@ -3,6 +3,7 @@ package containers
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -303,6 +304,39 @@ func TestBuildContainerCreateSpec_ResolverFollowsEgress(t *testing.T) {
 			}
 			if !test.isolated && len(host.DNS) != 0 {
 				t.Fatalf("DNS = %v, want the engine default", host.DNS)
+			}
+		})
+	}
+}
+
+func TestBuildContainerCreateSpec_KeepsCongestionWindowAfterIdle(t *testing.T) {
+	cfg := &Config{
+		ShimCfg:  &shimconfig.Config{UpstreamContainer: "model"},
+		Networks: map[string]*NetworkSpec{"web": {Egress: "open"}},
+	}
+	tests := []struct {
+		name      string
+		container Container
+		debug     bool
+	}{
+		{"shim upstream only", Container{Name: "model", Image: "example.invalid/app"}, false},
+		{"open network", Container{Name: "worker", Image: "example.invalid/app", Networks: []string{"web"}}, false},
+		{"no network", Container{Name: "worker", Image: "example.invalid/app"}, false},
+		{"administrator", Container{Name: "admin", Image: "example.invalid/admin", CVMAdmin: true, Networks: []string{"web"}}, false},
+		{"debug toolbox", Container{Name: reservedDebugContainerName, Image: "example.invalid/installer"}, true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, host, _, _, err := buildContainerCreateSpec(test.container, cfg, &shimconfig.ExternalConfig{}, nil, test.debug)
+			if err != nil {
+				t.Fatalf("buildContainerCreateSpec: %v", err)
+			}
+			// A container that shares a network namespace does not start with a network sysctl.
+			if !host.NetworkMode.IsPrivate() {
+				t.Fatalf("NetworkMode = %q, want a network namespace of the container's own", host.NetworkMode)
+			}
+			if want := map[string]string{"net.ipv4.tcp_slow_start_after_idle": "0"}; !maps.Equal(host.Sysctls, want) {
+				t.Fatalf("Sysctls = %v, want %v", host.Sysctls, want)
 			}
 		})
 	}

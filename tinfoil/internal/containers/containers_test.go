@@ -1,6 +1,7 @@
 package containers
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -276,6 +277,46 @@ func TestNetworkCreateOptionsStaticShimNet(t *testing.T) {
 	}
 	if got := opts.IPAM.Config[0].Gateway.String(); got != containernet.ShimNetGatewayIP {
 		t.Errorf("gateway: got %q, want %q", got, containernet.ShimNetGatewayIP)
+	}
+}
+
+func TestBuildContainerCreateSpec_KeepsCongestionWindowAfterIdle(t *testing.T) {
+	cfg := &Config{
+		ShimCfg:  &shimconfig.Config{UpstreamContainer: "model"},
+		Networks: map[string]*NetworkSpec{"web": {Egress: "open"}},
+	}
+	tests := []struct {
+		name      string
+		container Container
+		debug     bool
+	}{
+		{"shim upstream only", Container{Name: "model", Image: "example.invalid/app"}, false},
+		{"open network", Container{Name: "worker", Image: "example.invalid/app", Networks: []string{"web"}}, false},
+		{"no network", Container{Name: "worker", Image: "example.invalid/app"}, false},
+		{"administrator", Container{Name: "admin", Image: "example.invalid/admin", CVMAdmin: true, Networks: []string{"web"}}, false},
+		{"debug toolbox", Container{Name: reservedDebugContainerName, Image: "example.invalid/installer"}, true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, host, _, _, err := buildContainerCreateSpec(test.container, cfg, &shimconfig.ExternalConfig{}, nil, test.debug)
+			if err != nil {
+				t.Fatalf("buildContainerCreateSpec: %v", err)
+			}
+			if want := map[string]string{"net.ipv4.tcp_slow_start_after_idle": "0"}; !maps.Equal(host.Sysctls, want) {
+				t.Fatalf("Sysctls = %v, want %v", host.Sysctls, want)
+			}
+		})
+	}
+}
+
+func TestNetworkSysctlsNeedOwnNamespace(t *testing.T) {
+	for mode, own := range map[container.NetworkMode]bool{
+		"none": true, "bridge": true, "web": true,
+		"host": false, "container:other": false,
+	} {
+		if got := networkSysctls(mode) != nil; got != own {
+			t.Errorf("mode %q: sysctls set = %t, want %t", mode, got, own)
+		}
 	}
 }
 

@@ -38,6 +38,14 @@ const (
 	openEgressGwPriority       = 100
 )
 
+// A container's network namespace starts with the kernel's defaults, not the
+// CVM's settings. At its default of 1, this setting makes a connection that
+// was idle send again from its initial congestion window.
+const (
+	slowStartAfterIdleSysctl = "net.ipv4.tcp_slow_start_after_idle"
+	slowStartAfterIdleOff    = "0"
+)
+
 func setupContainerNetwork(ctx context.Context, cli *client.Client, cfg *Config, debug bool) error {
 	for name := range cfg.Networks {
 		if err := ensureNetwork(ctx, cli, name); err != nil {
@@ -560,6 +568,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostIP = netip.Addr{}
 		c.Ports = []string{fmt.Sprintf("%d:%d", reservedDebugHostPort, reservedDebugHostPort)}
 	}
+	hostConfig.Sysctls = networkSysctls(hostConfig.NetworkMode)
 
 	ports, err := runtimeconfig.ParsePorts(c.Ports)
 	if err != nil {
@@ -597,6 +606,15 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 	}
 
 	return containerConfig, hostConfig, networkingConfig, rest, nil
+}
+
+// networkSysctls returns the sysctls of a container's network namespace.
+// Docker accepts them only for a namespace of the container's own.
+func networkSysctls(mode container.NetworkMode) map[string]string {
+	if !mode.IsPrivate() {
+		return nil
+	}
+	return map[string]string{slowStartAfterIdleSysctl: slowStartAfterIdleOff}
 }
 
 func volumeBinds(vol string) []string {

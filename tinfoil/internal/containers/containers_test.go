@@ -331,14 +331,21 @@ func TestBuildContainerCreateSpec_KeepsCongestionWindowAfterIdle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("buildContainerCreateSpec: %v", err)
 			}
-			// A container that shares a network namespace does not start with a network sysctl.
-			if !host.NetworkMode.IsPrivate() {
-				t.Fatalf("NetworkMode = %q, want a network namespace of the container's own", host.NetworkMode)
-			}
 			if want := map[string]string{"net.ipv4.tcp_slow_start_after_idle": "0"}; !maps.Equal(host.Sysctls, want) {
 				t.Fatalf("Sysctls = %v, want %v", host.Sysctls, want)
 			}
 		})
+	}
+}
+
+func TestNetworkSysctlsNeedOwnNamespace(t *testing.T) {
+	for mode, own := range map[container.NetworkMode]bool{
+		"none": true, "bridge": true, "web": true,
+		"host": false, "container:other": false,
+	} {
+		if got := networkSysctls(mode) != nil; got != own {
+			t.Errorf("mode %q: sysctls set = %t, want %t", mode, got, own)
+		}
 	}
 }
 

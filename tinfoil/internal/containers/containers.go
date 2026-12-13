@@ -530,7 +530,6 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		ReadonlyRootfs: c.ReadOnly == nil && !c.CVMAdmin || c.ReadOnly != nil && *c.ReadOnly,
 		Tmpfs:          c.Tmpfs,
 		Binds:          []string{boot.PublicDir + ":/tinfoil:ro"},
-		Sysctls:        map[string]string{slowStartAfterIdleSysctl: slowStartAfterIdleOff},
 	}
 	if !debug {
 		hostConfig.LogConfig = containerLogsOff
@@ -612,6 +611,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostIP = netip.Addr{}
 		c.Ports = []string{fmt.Sprintf("%d:%d", reservedDebugHostPort, reservedDebugHostPort)}
 	}
+	hostConfig.Sysctls = networkSysctls(hostConfig.NetworkMode)
 
 	ports, err := runtimeconfig.ParsePorts(c.Ports)
 	if err != nil {
@@ -649,6 +649,15 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 	}
 
 	return containerConfig, hostConfig, networkingConfig, rest, nil
+}
+
+// networkSysctls returns the sysctls of a container's network namespace.
+// Docker accepts them only for a namespace of the container's own.
+func networkSysctls(mode container.NetworkMode) map[string]string {
+	if !mode.IsPrivate() {
+		return nil
+	}
+	return map[string]string{slowStartAfterIdleSysctl: slowStartAfterIdleOff}
 }
 
 func volumeBinds(vol string) []string {

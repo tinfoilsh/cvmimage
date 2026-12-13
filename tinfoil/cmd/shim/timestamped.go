@@ -17,6 +17,9 @@ const (
 	// timestampedBuildLimit bounds one build, which runs for every caller
 	// and so under no single caller's context.
 	timestampedBuildLimit = 30 * time.Second
+	// clockMaxAge is how long ago an authenticated timestamp may have last
+	// confirmed the clock. tinfoil-time asks for one every 3 to 9 hours.
+	clockMaxAge = 24 * time.Hour
 )
 
 // timestampedAttestation holds the timestamped attestation document. The
@@ -62,4 +65,11 @@ func (t *timestampedAttestation) current(ctx context.Context) (json.RawMessage, 
 	}
 	t.document, t.issuedAt, t.failure = document, issuedAt, nil
 	return document, nil
+}
+
+// clockConfirmed reports whether an authenticated timestamp confirmed the
+// clock within clockMaxAge of now.
+func clockConfirmed(confirmedAt func() (time.Time, error), now time.Time) bool {
+	at, err := confirmedAt()
+	return err == nil && now.Sub(at) <= clockMaxAge
 }

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
 
 	tinfoilattestation "tinfoil/internal/attestation"
+	"tinfoil/internal/boot"
 	"tinfoil/internal/config"
 )
 
@@ -104,5 +107,27 @@ func TestTimestampedAttestationRoute(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, attestationTimestampedPath, nil))
 	if got := rec.Header().Get(attestationFormatHeader); got != envelope.AttestationV3Format {
 		t.Errorf("attestation format = %q, want %q", got, envelope.AttestationV3Format)
+	}
+	if _, err := boot.ClockConfirmedAt(); err != nil && !strings.Contains(rec.Body.String(), errMsgClockUnconfirmed) {
+		t.Errorf("an unconfirmed clock is not refused: %s", rec.Body.String())
+	}
+}
+
+func TestClockConfirmedWithinMaxAge(t *testing.T) {
+	now := time.Date(2026, 12, 13, 1, 2, 3, 0, time.UTC)
+	for name, test := range map[string]struct {
+		at   time.Time
+		err  error
+		want bool
+	}{
+		"just confirmed":           {at: now, want: true},
+		"confirmed at the maximum": {at: now.Add(-clockMaxAge), want: true},
+		"confirmed too long ago":   {at: now.Add(-clockMaxAge - time.Nanosecond)},
+		"never confirmed":          {at: now, err: os.ErrNotExist},
+	} {
+		got := clockConfirmed(func() (time.Time, error) { return test.at, test.err }, now)
+		if got != test.want {
+			t.Errorf("%s: confirmed = %t, want %t", name, got, test.want)
+		}
 	}
 }

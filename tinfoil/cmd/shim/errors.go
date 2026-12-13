@@ -47,6 +47,7 @@ const (
 	errMsgCollateralUnavailable  = "Attestation collateral is temporarily unavailable."
 	errMsgGPUEvidenceUnavailable = "GPU attestation evidence is unavailable."
 	errMsgAttestationBuildFailed = "Failed to build attestation."
+	errMsgClockUnconfirmed       = "Timestamped attestation is unavailable while the enclave's clock is unconfirmed."
 )
 
 // serviceStartingRetryAfterSeconds is the Retry-After hint sent while boot
@@ -150,6 +151,12 @@ var (
 		errType: errTypeServer,
 		code:    errCodeAttestationUnavailable,
 		message: errMsgAttestationBuildFailed,
+	}
+	errClockUnconfirmed = apiError{
+		status:  http.StatusServiceUnavailable,
+		errType: errTypeServiceUnavailable,
+		code:    errCodeAttestationUnavailable,
+		message: errMsgClockUnconfirmed,
 	}
 )
 

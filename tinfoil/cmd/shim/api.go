@@ -390,6 +390,10 @@ func registerObservabilityHandlers(
 	timestampedHandler := ehbpMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set(attestationFormatHeader, envelope.AttestationV3Format)
+		if !clockConfirmed(boot.ClockConfirmedAt, time.Now()) {
+			writeAPIError(w, errClockUnconfirmed)
+			return
+		}
 		document, failure := timestamped.current(r.Context())
 		if failure != nil {
 			writeAPIError(w, *failure)

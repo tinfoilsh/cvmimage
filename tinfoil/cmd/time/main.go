@@ -41,7 +41,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	keepClock(ctx, source, slewSystemClock, resyncInterval)
+	keepClock(ctx, source, func(offset time.Duration) error {
+		if err := slewSystemClock(offset); err != nil {
+			return err
+		}
+		if err := boot.ConfirmClock(); err != nil {
+			log.Printf("recording the clock's confirmation failed: %v", err)
+		}
+		return nil
+	}, resyncInterval)
 	return nil
 }
 

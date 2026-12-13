@@ -32,7 +32,12 @@ func anchorGuestClock(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return anchorClock(ctx, source, setSystemClock, clockRetryInterval)
+	return anchorClock(ctx, source, func(now time.Time) error {
+		if err := setSystemClock(now); err != nil {
+			return err
+		}
+		return boot.ConfirmClock()
+	}, clockRetryInterval)
 }
 
 // anchorClock sets UTC once from authenticated timestamps. Afterward only

@@ -62,3 +62,12 @@ func TestGeneratedKeysMatchPublishedInventory(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateRejectsReservedHPKEPQID(t *testing.T) {
+	cfg := &config.Config{AttestedKeys: []config.AttestedKey{
+		{ID: "hpke-pq", Key: config.KeyX25519, UID: os.Geteuid(), GID: os.Getegid()},
+	}}
+	if _, err := Generate(filepath.Join(t.TempDir(), "keys"), cfg); err == nil {
+		t.Fatal("attested key with id hpke-pq accepted")
+	}
+}

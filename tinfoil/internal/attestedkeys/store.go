@@ -18,6 +18,8 @@ import (
 
 	config "github.com/tinfoilsh/tinfoil-config"
 	envelope "github.com/tinfoilsh/tinfoil-go/document"
+
+	"tinfoil/internal/attestation"
 )
 
 // SPKIFormat carries full DER, unlike the built-in TLS fingerprint format.
@@ -35,6 +37,12 @@ func Generate(dir string, cfg *config.Config) ([]envelope.CryptoMaterialItem, er
 		return nil, err
 	}
 	for _, key := range cfg.AttestedKeys {
+		// tinfoil-config reserves tls and hpke but not yet hpke-pq, which
+		// the image also endorses. A duplicate id would make every
+		// attestation document fail to build.
+		if key.ID == attestation.CryptoMaterialIDHPKEPQ {
+			return nil, fmt.Errorf("attested key id %q is reserved", key.ID)
+		}
 		private, public, err := generate(key.Key)
 		if err != nil {
 			return nil, fmt.Errorf("generating attested key %q: %w", key.ID, err)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
 
 	tinfoilattestation "tinfoil/internal/attestation"
+	"tinfoil/internal/boot"
 	"tinfoil/internal/config"
 )
 
@@ -98,6 +100,9 @@ func TestLocalAttestationRejectsOtherRequests(t *testing.T) {
 	var forwarded atomic.Int32
 	handler := newLocalAttestationHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		forwarded.Add(1)
+		if !fromAttestationSocket(r) {
+			t.Errorf("forwarded request to %s is not marked as from the socket", r.URL.Path)
+		}
 		io.WriteString(w, r.URL.Query().Get("nonce"))
 	}))
 	client, _, _, _, _ := startLocalAttestationTestServer(t, handler)
@@ -114,6 +119,12 @@ func TestLocalAttestationRejectsOtherRequests(t *testing.T) {
 		{name: "extra query", method: http.MethodGet, target: localAttestationTestQuery + "&key=ab", status: http.StatusBadRequest},
 		{name: "v3 extra query", method: http.MethodGet, target: attestationV3Path + "?nonce=" + strings.Repeat("ab", envelope.NonceSize) + "&cache=1", status: http.StatusBadRequest},
 		{name: "v3 trailing slash extra query", method: http.MethodGet, target: attestationV3Path + "/?nonce=" + strings.Repeat("ab", envelope.NonceSize) + "&cache=1", status: http.StatusBadRequest},
+		{name: "local missing nonce", method: http.MethodGet, target: attestationLocalPath, status: http.StatusBadRequest},
+		{name: "local short nonce", method: http.MethodGet, target: attestationLocalPath + "?nonce=ab", status: http.StatusBadRequest},
+		{name: "local extra query", method: http.MethodGet, target: attestationLocalPath + "?nonce=" + strings.Repeat("ab", envelope.NonceSize) + "&issued_at=0", status: http.StatusBadRequest},
+		{name: "local post", method: http.MethodPost, target: attestationLocalPath + "?nonce=" + strings.Repeat("ab", envelope.NonceSize), status: http.StatusMethodNotAllowed},
+		{name: "local trailing slash", method: http.MethodGet, target: attestationLocalPath + "/?nonce=" + strings.Repeat("ab", envelope.NonceSize), status: http.StatusNotFound},
+		{name: "timestamped", method: http.MethodGet, target: attestationTimestampedPath, status: http.StatusNotFound},
 		{name: "malformed query", method: http.MethodGet, target: localAttestationTestQuery + "&%zz=ab", status: http.StatusBadRequest},
 		{name: "body", method: http.MethodGet, target: localAttestationTestQuery, body: "payload", status: http.StatusBadRequest},
 		{name: "post", method: http.MethodPost, target: localAttestationTestQuery, status: http.StatusMethodNotAllowed},
@@ -133,7 +144,7 @@ func TestLocalAttestationRejectsOtherRequests(t *testing.T) {
 	if got := forwarded.Load(); got != 0 {
 		t.Fatalf("forwarded %d rejected requests", got)
 	}
-	for _, path := range []string{localAttestationPath, attestationV3Path, attestationV3Path + "/"} {
+	for _, path := range []string{localAttestationPath, attestationV3Path, attestationV3Path + "/", attestationLocalPath} {
 		response, body := localAttestationTestRequest(t, client, http.MethodGet, path+"?nonce="+strings.Repeat("ab", envelope.NonceSize), "")
 		if response.StatusCode != http.StatusOK || body != strings.Repeat("ab", envelope.NonceSize) {
 			t.Fatalf("valid request to %s = %d %q", path, response.StatusCode, body)
@@ -206,6 +217,34 @@ func TestLocalAttestationFollowsReadinessAndPreservesSocket(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("inherited socket was removed on shutdown: %v", err)
+	}
+}
+
+func TestLocalDocumentIsServedOnlyOnSocket(t *testing.T) {
+	id, err := identity.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := NewObservabilityServer(tinfoilattestation.Identity{}, 0,
+		id, nil, errorCollateralSource{}, &config.Config{}, &config.ExternalConfig{})
+	nonce := "?nonce=" + strings.Repeat("ab", envelope.NonceSize)
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		unknown := httptest.NewRecorder()
+		public.ServeHTTP(unknown, httptest.NewRequest(method, attestationV3Path+"/unknown"+nonce, nil))
+		local := httptest.NewRecorder()
+		public.ServeHTTP(local, httptest.NewRequest(method, attestationLocalPath+nonce, nil))
+		if unknown.Code != http.StatusNotFound || local.Code != unknown.Code || local.Body.String() != unknown.Body.String() {
+			t.Fatalf("public %s local = %d %q, want the unknown-path answer %d %q", method, local.Code, local.Body.String(), unknown.Code, unknown.Body.String())
+		}
+	}
+	client, _, _, _, _ := startLocalAttestationTestServer(t, newLocalAttestationHandler(public))
+	response, body := localAttestationTestRequest(t, client, http.MethodGet, attestationLocalPath+nonce, "")
+	want := errMsgCollateralUnavailable
+	if _, err := boot.ClockConfirmedAt(); err != nil {
+		want = errMsgClockUnconfirmed
+	}
+	if response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, want) {
+		t.Fatalf("socket local = %d %s, want %q", response.StatusCode, body, want)
 	}
 }
 

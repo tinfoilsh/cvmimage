@@ -43,10 +43,18 @@ func inheritedAttestationListener(fd int) (net.Listener, error) {
 	return unixListener, nil
 }
 
+// attestationSocketKey marks the context of a request that arrived over the
+// attestation socket. No public request can set it.
+type attestationSocketKey struct{}
+
+func fromAttestationSocket(r *http.Request) bool {
+	return r.Context().Value(attestationSocketKey{}) != nil
+}
+
 func newLocalAttestationHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.EscapedPath() {
-		case localAttestationPath, attestationV3Path, attestationV3Path + "/":
+		case localAttestationPath, attestationV3Path, attestationV3Path + "/", attestationLocalPath:
 		default:
 			writeAPIError(w, errNotFound)
 			return
@@ -66,7 +74,7 @@ func newLocalAttestationHandler(next http.Handler) http.Handler {
 			writeAPIError(w, errInvalidNonce)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), attestationSocketKey{}, true)))
 	})
 }
 

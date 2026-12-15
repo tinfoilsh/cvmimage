@@ -322,20 +322,17 @@ func wrapShimMux(config *config.Config, mux http.Handler) http.Handler {
 	return corsMiddleware(config, globalMiddleware(mux))
 }
 
-func registerObservabilityHandlers(
-	mux *http.ServeMux,
-	ehbpMiddleware func(http.Handler) http.Handler,
+// documentBuilder assembles a document under nonce: one that answers it, or the
+// document issued at issuedAt when that is set, whose nonce it is. With local
+// set it assembles the document that binds both nonce and issuedAt.
+type documentBuilder func(ctx context.Context, nonce [envelope.NonceSize]byte, issuedAt time.Time, local bool) (json.RawMessage, *apiError)
+
+func newDocumentBuilder(
 	identityBody tinfoilattestation.Identity,
 	expectedGPUs int,
-	ehbpIdentity *identity.Identity,
-	tlsCert *tls.Certificate,
 	collateralSource collateralSource,
-	externalConfig *config.ExternalConfig,
-) {
-	// build assembles a document under nonce: one that answers it, or the
-	// document issued at issuedAt when that is set, whose nonce it is. With
-	// local set it assembles the document that binds both nonce and issuedAt.
-	build := func(ctx context.Context, nonce [envelope.NonceSize]byte, issuedAt time.Time, local bool) (json.RawMessage, *apiError) {
+) documentBuilder {
+	return func(ctx context.Context, nonce [envelope.NonceSize]byte, issuedAt time.Time, local bool) (json.RawMessage, *apiError) {
 		var collateral wire.Response
 		if collateralSource != nil {
 			var err error
@@ -368,6 +365,50 @@ func registerObservabilityHandlers(
 		}
 		return fresh, nil
 	}
+}
+
+// newLocalDocumentHandler serves the document that binds a workload's nonce
+// and the enclave's time. Only the attestation socket routes to it.
+func newLocalDocumentHandler(
+	identityBody tinfoilattestation.Identity,
+	expectedGPUs int,
+	ehbpIdentity *identity.Identity,
+	collateralSource collateralSource,
+) http.Handler {
+	build := newDocumentBuilder(identityBody, expectedGPUs, collateralSource)
+	return metrics.ObserveAttestation(metrics.AttestationEndpointLocal, ehbpIdentity.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(attestationFormatHeader, envelope.AttestationV3Format)
+		now := time.Now()
+		if !clockConfirmed(boot.ClockConfirmedAt, now) {
+			writeAPIError(w, errClockUnconfirmed)
+			return
+		}
+		nonce, err := hex.DecodeString(r.URL.Query().Get("nonce"))
+		if err != nil || len(nonce) != envelope.NonceSize {
+			writeAPIError(w, errInvalidNonce)
+			return
+		}
+		fresh, failure := build(r.Context(), [envelope.NonceSize]byte(nonce), now.Truncate(time.Second), true)
+		if failure != nil {
+			writeAPIError(w, *failure)
+			return
+		}
+		json.NewEncoder(w).Encode(fresh)
+	})))
+}
+
+func registerObservabilityHandlers(
+	mux *http.ServeMux,
+	ehbpMiddleware func(http.Handler) http.Handler,
+	identityBody tinfoilattestation.Identity,
+	expectedGPUs int,
+	ehbpIdentity *identity.Identity,
+	tlsCert *tls.Certificate,
+	collateralSource collateralSource,
+	externalConfig *config.ExternalConfig,
+) {
+	build := newDocumentBuilder(identityBody, expectedGPUs, collateralSource)
 	attestationHandler := ehbpMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		query, err := url.ParseQuery(r.URL.RawQuery)
@@ -411,34 +452,7 @@ func registerObservabilityHandlers(
 		}
 		json.NewEncoder(w).Encode(document)
 	}))
-	localHandler := metrics.ObserveAttestation(metrics.AttestationEndpointLocal, ehbpMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set(attestationFormatHeader, envelope.AttestationV3Format)
-		now := time.Now()
-		if !clockConfirmed(boot.ClockConfirmedAt, now) {
-			writeAPIError(w, errClockUnconfirmed)
-			return
-		}
-		nonce, err := hex.DecodeString(r.URL.Query().Get("nonce"))
-		if err != nil || len(nonce) != envelope.NonceSize {
-			writeAPIError(w, errInvalidNonce)
-			return
-		}
-		fresh, failure := build(r.Context(), [envelope.NonceSize]byte(nonce), now.Truncate(time.Second), true)
-		if failure != nil {
-			writeAPIError(w, *failure)
-			return
-		}
-		json.NewEncoder(w).Encode(fresh)
-	})))
 	mux.Handle("GET "+attestationTimestampedPath, metrics.ObserveAttestation(metrics.AttestationEndpointTimestamped, timestampedHandler))
-	mux.HandleFunc(attestationLocalPath, func(w http.ResponseWriter, r *http.Request) {
-		if !fromAttestationSocket(r) {
-			writeAPIError(w, errNotFound)
-			return
-		}
-		localHandler.ServeHTTP(w, r)
-	})
 	mux.Handle(attestationPath, metrics.ObserveAttestation(metrics.AttestationEndpointUnversioned, attestationHandler))
 	versionedAttestationHandler := metrics.ObserveAttestation(metrics.AttestationEndpointV3, attestationHandler)
 	mux.Handle("GET "+attestationV3Path, versionedAttestationHandler)

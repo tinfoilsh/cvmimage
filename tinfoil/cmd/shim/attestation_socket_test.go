@@ -98,13 +98,13 @@ func localAttestationTestRequest(t *testing.T, client *http.Client, method, targ
 
 func TestLocalAttestationRejectsOtherRequests(t *testing.T) {
 	var forwarded atomic.Int32
-	handler := newLocalAttestationHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		forwarded.Add(1)
-		if !fromAttestationSocket(r) {
-			t.Errorf("forwarded request to %s is not marked as from the socket", r.URL.Path)
-		}
-		io.WriteString(w, r.URL.Query().Get("nonce"))
-	}))
+	forward := func(prefix string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			forwarded.Add(1)
+			io.WriteString(w, prefix+r.URL.Query().Get("nonce"))
+		})
+	}
+	handler := newLocalAttestationHandler(forward("public:"), forward("local:"))
 	client, _, _, _, _ := startLocalAttestationTestServer(t, handler)
 	for _, test := range []struct {
 		name, method, target, body string
@@ -144,9 +144,14 @@ func TestLocalAttestationRejectsOtherRequests(t *testing.T) {
 	if got := forwarded.Load(); got != 0 {
 		t.Fatalf("forwarded %d rejected requests", got)
 	}
-	for _, path := range []string{localAttestationPath, attestationV3Path, attestationV3Path + "/", attestationLocalPath} {
+	for path, prefix := range map[string]string{
+		localAttestationPath:    "public:",
+		attestationV3Path:       "public:",
+		attestationV3Path + "/": "public:",
+		attestationLocalPath:    "local:",
+	} {
 		response, body := localAttestationTestRequest(t, client, http.MethodGet, path+"?nonce="+strings.Repeat("ab", envelope.NonceSize), "")
-		if response.StatusCode != http.StatusOK || body != strings.Repeat("ab", envelope.NonceSize) {
+		if response.StatusCode != http.StatusOK || body != prefix+strings.Repeat("ab", envelope.NonceSize) {
 			t.Fatalf("valid request to %s = %d %q", path, response.StatusCode, body)
 		}
 	}
@@ -164,7 +169,7 @@ func TestLocalAttestationAllowsConcurrentRequests(t *testing.T) {
 			<-release
 		}
 		io.WriteString(w, r.URL.Query().Get("nonce"))
-	}))
+	}), http.NotFoundHandler())
 	client, _, _, _, _ := startLocalAttestationTestServer(t, handler)
 	first, err := client.Get("http://shim" + localAttestationTestQuery)
 	if err != nil {
@@ -185,15 +190,20 @@ func TestLocalAttestationAllowsConcurrentRequests(t *testing.T) {
 }
 
 func TestLocalAttestationFollowsReadinessAndPreservesSocket(t *testing.T) {
-	var current atomic.Value
+	var current, localDocument atomic.Value
 	current.Store(http.HandlerFunc(bootStagesHandler().ServeHTTP))
 	handler := newLocalAttestationHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		current.Load().(http.Handler).ServeHTTP(w, r)
-	}))
+	}), localDocumentSlot(&localDocument))
 	client, _, cancel, done, path := startLocalAttestationTestServer(t, handler)
-	response, _ := localAttestationTestRequest(t, client, http.MethodGet, localAttestationTestQuery, "")
+	localQuery := attestationLocalPath + "?nonce=" + strings.Repeat("ab", envelope.NonceSize)
+	response, booting := localAttestationTestRequest(t, client, http.MethodGet, localAttestationTestQuery, "")
 	if response.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("boot request status = %d", response.StatusCode)
+	}
+	response, body := localAttestationTestRequest(t, client, http.MethodGet, localQuery, "")
+	if response.StatusCode != http.StatusServiceUnavailable || body != booting {
+		t.Fatalf("boot local request = %d %q, want %q", response.StatusCode, body, booting)
 	}
 	id, err := identity.NewIdentity()
 	if err != nil {
@@ -202,9 +212,14 @@ func TestLocalAttestationFollowsReadinessAndPreservesSocket(t *testing.T) {
 	ready := NewObservabilityServer(tinfoilattestation.Identity{}, 0,
 		id, nil, errorCollateralSource{}, &config.Config{}, &config.ExternalConfig{})
 	current.Store(http.HandlerFunc(ready.ServeHTTP))
-	response, body := localAttestationTestRequest(t, client, http.MethodGet, localAttestationTestQuery, "")
+	localDocument.Store(http.HandlerFunc(newLocalDocumentHandler(tinfoilattestation.Identity{}, 0, id, errorCollateralSource{}).ServeHTTP))
+	response, body = localAttestationTestRequest(t, client, http.MethodGet, localAttestationTestQuery, "")
 	if response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, errMsgCollateralUnavailable) {
 		t.Fatalf("ready request did not reach fresh attestation: %d %s", response.StatusCode, body)
+	}
+	response, body = localAttestationTestRequest(t, client, http.MethodGet, localQuery, "")
+	if response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, localDocumentTestFailure()) {
+		t.Fatalf("ready local request did not reach the local document: %d %s", response.StatusCode, body)
 	}
 	cancel()
 	select {
@@ -225,27 +240,35 @@ func TestLocalDocumentIsServedOnlyOnSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	public := NewObservabilityServer(tinfoilattestation.Identity{}, 0,
+	observability := NewObservabilityServer(tinfoilattestation.Identity{}, 0,
 		id, nil, errorCollateralSource{}, &config.Config{}, &config.ExternalConfig{})
 	nonce := "?nonce=" + strings.Repeat("ab", envelope.NonceSize)
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
-		unknown := httptest.NewRecorder()
-		public.ServeHTTP(unknown, httptest.NewRequest(method, attestationV3Path+"/unknown"+nonce, nil))
-		local := httptest.NewRecorder()
-		public.ServeHTTP(local, httptest.NewRequest(method, attestationLocalPath+nonce, nil))
-		if unknown.Code != http.StatusNotFound || local.Code != unknown.Code || local.Body.String() != unknown.Body.String() {
-			t.Fatalf("public %s local = %d %q, want the unknown-path answer %d %q", method, local.Code, local.Body.String(), unknown.Code, unknown.Body.String())
+	for name, public := range map[string]http.Handler{"observability": observability, "shim": testFullServer(t, nil, 9999)} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			unknown := httptest.NewRecorder()
+			public.ServeHTTP(unknown, httptest.NewRequest(method, attestationV3Path+"/unknown"+nonce, nil))
+			local := httptest.NewRecorder()
+			public.ServeHTTP(local, httptest.NewRequest(method, attestationLocalPath+nonce, nil))
+			if unknown.Code != http.StatusNotFound || local.Code != unknown.Code || local.Body.String() != unknown.Body.String() {
+				t.Fatalf("%s %s local = %d %q, want the unknown-path answer %d %q", name, method, local.Code, local.Body.String(), unknown.Code, unknown.Body.String())
+			}
 		}
 	}
-	client, _, _, _, _ := startLocalAttestationTestServer(t, newLocalAttestationHandler(public))
+	localDocument := newLocalDocumentHandler(tinfoilattestation.Identity{}, 0, id, errorCollateralSource{})
+	client, _, _, _, _ := startLocalAttestationTestServer(t, newLocalAttestationHandler(observability, localDocument))
 	response, body := localAttestationTestRequest(t, client, http.MethodGet, attestationLocalPath+nonce, "")
-	want := errMsgCollateralUnavailable
-	if _, err := boot.ClockConfirmedAt(); err != nil {
-		want = errMsgClockUnconfirmed
-	}
-	if response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, want) {
+	if want := localDocumentTestFailure(); response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, want) {
 		t.Fatalf("socket local = %d %s, want %q", response.StatusCode, body, want)
 	}
+}
+
+// localDocumentTestFailure is how the local document fails in a test
+// environment, which has no attestation collateral and may lack a confirmed clock.
+func localDocumentTestFailure() string {
+	if _, err := boot.ClockConfirmedAt(); err != nil {
+		return errMsgClockUnconfirmed
+	}
+	return errMsgCollateralUnavailable
 }
 
 func TestLocalAttestationShutdownWaitsForQuote(t *testing.T) {
@@ -259,7 +282,7 @@ func TestLocalAttestationShutdownWaitsForQuote(t *testing.T) {
 		w.(http.Flusher).Flush()
 		<-release
 		io.WriteString(w, "complete\n")
-	}))
+	}), http.NotFoundHandler())
 	client, server, cancel, done, _ := startLocalAttestationTestServer(t, handler)
 	stopping := make(chan struct{})
 	server.RegisterOnShutdown(func() { close(stopping) })
@@ -308,7 +331,7 @@ func TestLocalAttestationFailureStopsPublicServer(t *testing.T) {
 	}
 	t.Cleanup(func() { server.Close() })
 	done := make(chan error, 1)
-	go func() { done <- serveWithAttestation(context.Background(), server, listener) }()
+	go func() { done <- serveWithAttestation(context.Background(), server, http.NotFoundHandler(), listener) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, net.ErrClosed) {

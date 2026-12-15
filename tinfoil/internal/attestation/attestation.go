@@ -209,6 +209,20 @@ func BuildTimestampedAttestation(
 	return build(envelope.BuildInput{IssuedAt: issuedAt, CryptoMaterial: material, DeviceEvidence: deviceEvidence}, collateral, hardwareQuote)
 }
 
+// BuildLocalAttestation assembles a v3 attestation document that binds both
+// nonce, chosen by a workload inside the enclave, and issuedAt, the enclave's
+// time. deviceEvidence is the evidence collected under
+// envelope.LocalNonce(issuedAt, nonce).
+func BuildLocalAttestation(
+	material []envelope.CryptoMaterialItem,
+	nonce []byte,
+	issuedAt time.Time,
+	deviceEvidence []envelope.DeviceEvidenceItem,
+	collateral wire.Response,
+) (json.RawMessage, error) {
+	return build(envelope.BuildInput{Local: true, Nonce: nonce, IssuedAt: issuedAt, CryptoMaterial: material, DeviceEvidence: deviceEvidence}, collateral, hardwareQuote)
+}
+
 func build(in envelope.BuildInput, collateral wire.Response, quote envelope.QuoteGenerator) (json.RawMessage, error) {
 	entries, err := withConfigAttachment(collateral.Collateral, boot.ConfigPath)
 	if err != nil {

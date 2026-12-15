@@ -1,6 +1,7 @@
 package attestation
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -82,6 +83,34 @@ func TestBuildBindsANonceOrTheTime(t *testing.T) {
 	require.NoError(t, err)
 	_, err = envelope.ParseTimestamped(encoded)
 	require.Error(t, err, "a document that answers a nonce binds no time")
+}
+
+func TestBuildLocalBindsTheNonceAndTheTime(t *testing.T) {
+	quote := func([64]byte) (string, []byte, error) {
+		return envelope.SEVSNPReportV1Format, []byte("report"), nil
+	}
+	keys := []envelope.CryptoMaterialItem{
+		{ID: envelope.CryptoMaterialIDTLS, Format: envelope.KeySPKIFPSHA256V1Format, Data: strings.Repeat("0a", 32)},
+		{ID: envelope.CryptoMaterialIDHPKE, Format: envelope.KeyX25519HPKEV1Format, Data: strings.Repeat("0b", 32)},
+	}
+	issuedAt := time.Date(2026, 12, 12, 1, 2, 3, 999, time.UTC)
+	nonce := bytes.Repeat([]byte{0x5a}, envelope.NonceSize)
+
+	encoded, err := build(envelope.BuildInput{Local: true, Nonce: nonce, IssuedAt: issuedAt, CryptoMaterial: keys}, wire.Response{}, quote)
+	require.NoError(t, err)
+	doc, err := envelope.ParseLocal(encoded, nonce)
+	require.NoError(t, err)
+	bound, ok := doc.IssuedAt()
+	require.True(t, ok)
+	require.Equal(t, issuedAt.Truncate(time.Second), bound)
+	require.Equal(t, keys, doc.CryptoMaterialItems())
+
+	_, err = envelope.ParseLocal(encoded, bytes.Repeat([]byte{0xa5}, envelope.NonceSize))
+	require.Error(t, err, "a local document answers only its own nonce")
+	_, err = envelope.Parse(encoded, nonce)
+	require.Error(t, err, "a local document is not a nonce-bound document")
+	_, err = envelope.ParseTimestamped(encoded)
+	require.Error(t, err, "a local document is not a timestamped document")
 }
 
 func TestConfigAttachmentFollowsMeasuredDisclosurePolicy(t *testing.T) {

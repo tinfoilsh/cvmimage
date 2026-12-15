@@ -78,6 +78,12 @@ characters. The socket serves only attestation GET requests and returns HTTP
 the approved measurements and bind authentication to an endorsed key; fetching
 a quote does not identify the requesting container.
 
+Only the socket serves `/.well-known/tinfoil-attestation/v3/local?nonce=${NONCE}`,
+a document that binds both the workload's nonce and the shim's clock under
+`https://tinfoil.sh/report-data/v3`. A valid one shows that a container with
+`attestation: true` requested it and what the clock read. The shim refuses it
+while the clock is unconfirmed, as it does the timestamped document.
+
 ## CVM administrator containers
 
 `cvm_admin: true` in the measured container config selects a fixed administrative

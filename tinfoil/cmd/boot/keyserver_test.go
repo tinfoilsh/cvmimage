@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 
 	"tinfoil/internal/attestationmaterial"
 	shimconfig "tinfoil/internal/config"
+	"tinfoil/internal/retry"
 )
 
 func TestMergeKeyserverSecretsRequiresExactResponse(t *testing.T) {
@@ -182,6 +185,114 @@ func TestPrefetchKeyserverCollateral(t *testing.T) {
 	if len(collateral.Collateral) != 0 || collateral.Format != wire.FormatV3 {
 		t.Fatalf("collateral = %#v", collateral)
 	}
+}
+
+func TestKeyserverResponsesClassifyTransientFailures(t *testing.T) {
+	for status, transient := range map[int]bool{
+		http.StatusServiceUnavailable: true,
+		http.StatusTooManyRequests:    true,
+		http.StatusForbidden:          false,
+		http.StatusBadRequest:         false,
+	} {
+		client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return jsonResponse(status, `denied`), nil
+		})}
+		_, err := keyserverChallenge(context.Background(), client, "https://keyserver.example")
+		if err == nil || retry.IsTransient(err) != transient {
+			t.Errorf("status %d: transient=%t err=%v", status, retry.IsTransient(err), err)
+		}
+	}
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("connection reset by peer")
+	})}
+	if _, err := keyserverFetch(context.Background(), client, "https://keyserver.example", keyserverFetchRequest{}); !retry.IsTransient(err) {
+		t.Errorf("network failure is not transient: %v", err)
+	}
+}
+
+func TestPrefetchKeyserverCollateralRetries(t *testing.T) {
+	saved, savedDelay := collateralRetry, assemblyFailedRetryDelay
+	collateralRetry.InitialInterval = time.Millisecond
+	collateralRetry.MaxInterval = time.Millisecond
+	assemblyFailedRetryDelay = time.Millisecond
+	t.Cleanup(func() { collateralRetry, assemblyFailedRetryDelay = saved, savedDelay })
+
+	for _, test := range []struct {
+		name     string
+		failures []func(http.ResponseWriter)
+		attempts int32
+		ok       bool
+	}{
+		{
+			name: "outage then success",
+			failures: []func(http.ResponseWriter){
+				func(w http.ResponseWriter) {
+					w.Header().Set("Retry-After", "0")
+					http.Error(w, "upstream rate limited", http.StatusServiceUnavailable)
+				},
+				func(w http.ResponseWriter) { http.Error(w, "bad gateway", http.StatusBadGateway) },
+			},
+			attempts: 3,
+			ok:       true,
+		},
+		{
+			name: "assembly failure then success",
+			failures: []func(http.ResponseWriter){
+				func(w http.ResponseWriter) {
+					http.Error(w, "Failed to assemble attestation collaterals", http.StatusBadRequest)
+				},
+			},
+			attempts: 2,
+			ok:       true,
+		},
+		{
+			name: "repeated assembly failure",
+			failures: repeat(maxAssemblyFailedAttempts+2, func(w http.ResponseWriter) {
+				http.Error(w, "Failed to assemble attestation collaterals", http.StatusBadRequest)
+			}),
+			attempts: maxAssemblyFailedAttempts,
+		},
+		{
+			name:     "bad request",
+			failures: repeat(2, func(w http.ResponseWriter) { http.Error(w, "Invalid repo format", http.StatusBadRequest) }),
+			attempts: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempt := int(attempts.Add(1))
+				if attempt <= len(test.failures) {
+					test.failures[attempt-1](w)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(wire.Response{Format: wire.FormatV3, ExpiresAt: time.Now().Add(time.Hour)})
+			}))
+			defer server.Close()
+
+			config := &Config{ShimCfg: &shimconfig.Config{ATC: server.URL}}
+			request := attestationmaterial.Request{
+				Version:  attestationmaterial.RequestVersionDocument,
+				Profile:  wire.FormatV3,
+				Document: json.RawMessage(`{}`),
+				Repo:     "tinfoilsh/workload",
+				Tag:      "v1.2.3",
+				Digest:   strings.Repeat("a", 64),
+			}
+			_, err := prefetchKeyserverCollateral(context.Background(), config, request, "")
+			if (err == nil) != test.ok || attempts.Load() != test.attempts {
+				t.Fatalf("attempts=%d err=%v", attempts.Load(), err)
+			}
+		})
+	}
+}
+
+func repeat(count int, respond func(http.ResponseWriter)) []func(http.ResponseWriter) {
+	responses := make([]func(http.ResponseWriter), count)
+	for index := range responses {
+		responses[index] = respond
+	}
+	return responses
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

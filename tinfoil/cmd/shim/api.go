@@ -322,17 +322,18 @@ func wrapShimMux(config *config.Config, mux http.Handler) http.Handler {
 	return corsMiddleware(config, globalMiddleware(mux))
 }
 
-// documentBuilder assembles a document under nonce: one that answers it, or the
-// document issued at issuedAt when that is set, whose nonce it is. With local
-// set it assembles the document that binds both nonce and issuedAt.
-type documentBuilder func(ctx context.Context, nonce [envelope.NonceSize]byte, issuedAt time.Time, local bool) (json.RawMessage, *apiError)
+// assembleDocument makes the final document from device evidence and collateral.
+type assembleDocument func(deviceEvidence []envelope.DeviceEvidenceItem, collateral wire.Response) (json.RawMessage, error)
+
+// documentBuilder fetches the current collateral, collects device evidence
+// under evidenceNonce, and passes both to assemble to make the document.
+type documentBuilder func(ctx context.Context, evidenceNonce [envelope.NonceSize]byte, assemble assembleDocument) (json.RawMessage, *apiError)
 
 func newDocumentBuilder(
-	identityBody tinfoilattestation.Identity,
 	expectedGPUs int,
 	collateralSource collateralSource,
 ) documentBuilder {
-	return func(ctx context.Context, nonce [envelope.NonceSize]byte, issuedAt time.Time, local bool) (json.RawMessage, *apiError) {
+	return func(ctx context.Context, evidenceNonce [envelope.NonceSize]byte, assemble assembleDocument) (json.RawMessage, *apiError) {
 		var collateral wire.Response
 		if collateralSource != nil {
 			var err error
@@ -342,23 +343,12 @@ func newDocumentBuilder(
 				return nil, &errCollateralUnavailable
 			}
 		}
-		evidenceNonce := nonce
-		if local {
-			evidenceNonce = [envelope.NonceSize]byte(envelope.InternalNonce(issuedAt, nonce[:]))
-		}
 		deviceEvidence, err := tinfoilattestation.CollectDeviceEvidence(evidenceNonce, expectedGPUs)
 		if err != nil {
 			log.Printf("Device evidence collection failed for %d expected GPU(s): %v", expectedGPUs, err)
 			return nil, &errGPUEvidenceUnavailable
 		}
-		var fresh json.RawMessage
-		if local {
-			fresh, err = tinfoilattestation.BuildInternalAttestation(identityBody.CryptoMaterial(), nonce[:], issuedAt, deviceEvidence, collateral)
-		} else if issuedAt.IsZero() {
-			fresh, err = tinfoilattestation.BuildAttestation(identityBody.CryptoMaterial(), nonce[:], deviceEvidence, collateral)
-		} else {
-			fresh, err = tinfoilattestation.BuildTimestampedAttestation(identityBody.CryptoMaterial(), issuedAt, deviceEvidence, collateral)
-		}
+		fresh, err := assemble(deviceEvidence, collateral)
 		if err != nil {
 			log.Printf("Fresh attestation failed: %v", err)
 			return nil, &errAttestationBuildFailed
@@ -375,7 +365,7 @@ func newInternalDocumentHandler(
 	ehbpIdentity *identity.Identity,
 	collateralSource collateralSource,
 ) http.Handler {
-	build := newDocumentBuilder(identityBody, expectedGPUs, collateralSource)
+	build := newDocumentBuilder(expectedGPUs, collateralSource)
 	return metrics.ObserveAttestation(metrics.AttestationEndpointInternal, ehbpIdentity.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set(attestationFormatHeader, envelope.AttestationV3Format)
@@ -389,7 +379,10 @@ func newInternalDocumentHandler(
 			writeAPIError(w, errInvalidNonce)
 			return
 		}
-		fresh, failure := build(r.Context(), [envelope.NonceSize]byte(nonce), now.Truncate(time.Second), true)
+		issuedAt := now.Truncate(time.Second)
+		fresh, failure := build(r.Context(), [envelope.NonceSize]byte(envelope.InternalNonce(issuedAt, nonce)), func(deviceEvidence []envelope.DeviceEvidenceItem, collateral wire.Response) (json.RawMessage, error) {
+			return tinfoilattestation.BuildInternalAttestation(identityBody.CryptoMaterial(), nonce, issuedAt, deviceEvidence, collateral)
+		})
 		if failure != nil {
 			writeAPIError(w, *failure)
 			return
@@ -408,7 +401,7 @@ func registerObservabilityHandlers(
 	collateralSource collateralSource,
 	externalConfig *config.ExternalConfig,
 ) {
-	build := newDocumentBuilder(identityBody, expectedGPUs, collateralSource)
+	build := newDocumentBuilder(expectedGPUs, collateralSource)
 	attestationHandler := ehbpMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		query, err := url.ParseQuery(r.URL.RawQuery)
@@ -426,7 +419,9 @@ func registerObservabilityHandlers(
 		}
 		var nonce32 [envelope.NonceSize]byte
 		copy(nonce32[:], nonce)
-		fresh, failure := build(r.Context(), nonce32, time.Time{}, false)
+		fresh, failure := build(r.Context(), nonce32, func(deviceEvidence []envelope.DeviceEvidenceItem, collateral wire.Response) (json.RawMessage, error) {
+			return tinfoilattestation.BuildAttestation(identityBody.CryptoMaterial(), nonce, deviceEvidence, collateral)
+		})
 		if failure != nil {
 			writeAPIError(w, *failure)
 			return
@@ -436,7 +431,9 @@ func registerObservabilityHandlers(
 		json.NewEncoder(w).Encode(fresh)
 	}))
 	timestamped := &timestampedAttestation{now: time.Now, build: func(ctx context.Context, issuedAt time.Time) (json.RawMessage, *apiError) {
-		return build(ctx, [envelope.NonceSize]byte(envelope.TimestampNonce(issuedAt)), issuedAt, false)
+		return build(ctx, [envelope.NonceSize]byte(envelope.TimestampNonce(issuedAt)), func(deviceEvidence []envelope.DeviceEvidenceItem, collateral wire.Response) (json.RawMessage, error) {
+			return tinfoilattestation.BuildTimestampedAttestation(identityBody.CryptoMaterial(), issuedAt, deviceEvidence, collateral)
+		})
 	}}
 	timestampedHandler := ehbpMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

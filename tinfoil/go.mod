@@ -25,7 +25,7 @@ require (
 	github.com/tinfoilsh/encrypted-http-body-protocol v0.8.0
 	github.com/tinfoilsh/modelwrap v0.3.0
 	github.com/tinfoilsh/tinfoil-config v0.3.2
-	github.com/tinfoilsh/tinfoil-go v0.18.4-0.20261215232250-957fc8eb6b1a
+	github.com/tinfoilsh/tinfoil-go v0.18.4-0.20261216001510-09c472d014b4
 	golang.org/x/crypto v0.60.0
 	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.64.0

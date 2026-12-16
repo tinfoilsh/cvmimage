@@ -104,7 +104,7 @@ func TestLocalAttestationRejectsOtherRequests(t *testing.T) {
 			io.WriteString(w, prefix+r.URL.Query().Get("nonce"))
 		})
 	}
-	handler := newLocalAttestationHandler(forward("public:"), forward("local:"))
+	handler := newLocalAttestationHandler(forward("public:"), forward("internal:"))
 	client, _, _, _, _ := startLocalAttestationTestServer(t, handler)
 	for _, test := range []struct {
 		name, method, target, body string
@@ -119,11 +119,11 @@ func TestLocalAttestationRejectsOtherRequests(t *testing.T) {
 		{name: "extra query", method: http.MethodGet, target: localAttestationTestQuery + "&key=ab", status: http.StatusBadRequest},
 		{name: "v3 extra query", method: http.MethodGet, target: attestationV3Path + "?nonce=" + strings.Repeat("ab", envelope.NonceSize) + "&cache=1", status: http.StatusBadRequest},
 		{name: "v3 trailing slash extra query", method: http.MethodGet, target: attestationV3Path + "/?nonce=" + strings.Repeat("ab", envelope.NonceSize) + "&cache=1", status: http.StatusBadRequest},
-		{name: "local missing nonce", method: http.MethodGet, target: attestationLocalPath, status: http.StatusBadRequest},
-		{name: "local short nonce", method: http.MethodGet, target: attestationLocalPath + "?nonce=ab", status: http.StatusBadRequest},
-		{name: "local extra query", method: http.MethodGet, target: attestationLocalPath + "?nonce=" + strings.Repeat("ab", envelope.NonceSize) + "&issued_at=0", status: http.StatusBadRequest},
-		{name: "local post", method: http.MethodPost, target: attestationLocalPath + "?nonce=" + strings.Repeat("ab", envelope.NonceSize), status: http.StatusMethodNotAllowed},
-		{name: "local trailing slash", method: http.MethodGet, target: attestationLocalPath + "/?nonce=" + strings.Repeat("ab", envelope.NonceSize), status: http.StatusNotFound},
+		{name: "internal missing nonce", method: http.MethodGet, target: attestationInternalPath, status: http.StatusBadRequest},
+		{name: "internal short nonce", method: http.MethodGet, target: attestationInternalPath + "?nonce=ab", status: http.StatusBadRequest},
+		{name: "internal extra query", method: http.MethodGet, target: attestationInternalPath + "?nonce=" + strings.Repeat("ab", envelope.NonceSize) + "&issued_at=0", status: http.StatusBadRequest},
+		{name: "internal post", method: http.MethodPost, target: attestationInternalPath + "?nonce=" + strings.Repeat("ab", envelope.NonceSize), status: http.StatusMethodNotAllowed},
+		{name: "internal trailing slash", method: http.MethodGet, target: attestationInternalPath + "/?nonce=" + strings.Repeat("ab", envelope.NonceSize), status: http.StatusNotFound},
 		{name: "timestamped", method: http.MethodGet, target: attestationTimestampedPath, status: http.StatusNotFound},
 		{name: "malformed query", method: http.MethodGet, target: localAttestationTestQuery + "&%zz=ab", status: http.StatusBadRequest},
 		{name: "body", method: http.MethodGet, target: localAttestationTestQuery, body: "payload", status: http.StatusBadRequest},
@@ -148,7 +148,7 @@ func TestLocalAttestationRejectsOtherRequests(t *testing.T) {
 		localAttestationPath:    "public:",
 		attestationV3Path:       "public:",
 		attestationV3Path + "/": "public:",
-		attestationLocalPath:    "local:",
+		attestationInternalPath: "internal:",
 	} {
 		response, body := localAttestationTestRequest(t, client, http.MethodGet, path+"?nonce="+strings.Repeat("ab", envelope.NonceSize), "")
 		if response.StatusCode != http.StatusOK || body != prefix+strings.Repeat("ab", envelope.NonceSize) {
@@ -190,20 +190,20 @@ func TestLocalAttestationAllowsConcurrentRequests(t *testing.T) {
 }
 
 func TestLocalAttestationFollowsReadinessAndPreservesSocket(t *testing.T) {
-	var current, localDocument atomic.Value
+	var current, internalDocument atomic.Value
 	current.Store(http.HandlerFunc(bootStagesHandler().ServeHTTP))
 	handler := newLocalAttestationHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		current.Load().(http.Handler).ServeHTTP(w, r)
-	}), localDocumentSlot(&localDocument))
+	}), internalDocumentSlot(&internalDocument))
 	client, _, cancel, done, path := startLocalAttestationTestServer(t, handler)
-	localQuery := attestationLocalPath + "?nonce=" + strings.Repeat("ab", envelope.NonceSize)
+	internalQuery := attestationInternalPath + "?nonce=" + strings.Repeat("ab", envelope.NonceSize)
 	response, booting := localAttestationTestRequest(t, client, http.MethodGet, localAttestationTestQuery, "")
 	if response.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("boot request status = %d", response.StatusCode)
 	}
-	response, body := localAttestationTestRequest(t, client, http.MethodGet, localQuery, "")
+	response, body := localAttestationTestRequest(t, client, http.MethodGet, internalQuery, "")
 	if response.StatusCode != http.StatusServiceUnavailable || body != booting {
-		t.Fatalf("boot local request = %d %q, want %q", response.StatusCode, body, booting)
+		t.Fatalf("boot internal request = %d %q, want %q", response.StatusCode, body, booting)
 	}
 	id, err := identity.NewIdentity()
 	if err != nil {
@@ -212,14 +212,14 @@ func TestLocalAttestationFollowsReadinessAndPreservesSocket(t *testing.T) {
 	ready := NewObservabilityServer(tinfoilattestation.Identity{}, 0,
 		id, nil, errorCollateralSource{}, &config.Config{}, &config.ExternalConfig{})
 	current.Store(http.HandlerFunc(ready.ServeHTTP))
-	localDocument.Store(http.HandlerFunc(newLocalDocumentHandler(tinfoilattestation.Identity{}, 0, id, errorCollateralSource{}).ServeHTTP))
+	internalDocument.Store(http.HandlerFunc(newInternalDocumentHandler(tinfoilattestation.Identity{}, 0, id, errorCollateralSource{}).ServeHTTP))
 	response, body = localAttestationTestRequest(t, client, http.MethodGet, localAttestationTestQuery, "")
 	if response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, errMsgCollateralUnavailable) {
 		t.Fatalf("ready request did not reach fresh attestation: %d %s", response.StatusCode, body)
 	}
-	response, body = localAttestationTestRequest(t, client, http.MethodGet, localQuery, "")
-	if response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, localDocumentTestFailure()) {
-		t.Fatalf("ready local request did not reach the local document: %d %s", response.StatusCode, body)
+	response, body = localAttestationTestRequest(t, client, http.MethodGet, internalQuery, "")
+	if response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, internalDocumentTestFailure()) {
+		t.Fatalf("ready internal request did not reach the internal document: %d %s", response.StatusCode, body)
 	}
 	cancel()
 	select {
@@ -235,7 +235,7 @@ func TestLocalAttestationFollowsReadinessAndPreservesSocket(t *testing.T) {
 	}
 }
 
-func TestLocalDocumentIsServedOnlyOnSocket(t *testing.T) {
+func TestInternalDocumentIsServedOnlyOnSocket(t *testing.T) {
 	id, err := identity.NewIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -247,24 +247,24 @@ func TestLocalDocumentIsServedOnlyOnSocket(t *testing.T) {
 		for _, method := range []string{http.MethodGet, http.MethodPost} {
 			unknown := httptest.NewRecorder()
 			public.ServeHTTP(unknown, httptest.NewRequest(method, attestationV3Path+"/unknown"+nonce, nil))
-			local := httptest.NewRecorder()
-			public.ServeHTTP(local, httptest.NewRequest(method, attestationLocalPath+nonce, nil))
-			if unknown.Code != http.StatusNotFound || local.Code != unknown.Code || local.Body.String() != unknown.Body.String() {
-				t.Fatalf("%s %s local = %d %q, want the unknown-path answer %d %q", name, method, local.Code, local.Body.String(), unknown.Code, unknown.Body.String())
+			internal := httptest.NewRecorder()
+			public.ServeHTTP(internal, httptest.NewRequest(method, attestationInternalPath+nonce, nil))
+			if unknown.Code != http.StatusNotFound || internal.Code != unknown.Code || internal.Body.String() != unknown.Body.String() {
+				t.Fatalf("%s %s internal = %d %q, want the unknown-path answer %d %q", name, method, internal.Code, internal.Body.String(), unknown.Code, unknown.Body.String())
 			}
 		}
 	}
-	localDocument := newLocalDocumentHandler(tinfoilattestation.Identity{}, 0, id, errorCollateralSource{})
-	client, _, _, _, _ := startLocalAttestationTestServer(t, newLocalAttestationHandler(observability, localDocument))
-	response, body := localAttestationTestRequest(t, client, http.MethodGet, attestationLocalPath+nonce, "")
-	if want := localDocumentTestFailure(); response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, want) {
-		t.Fatalf("socket local = %d %s, want %q", response.StatusCode, body, want)
+	internalDocument := newInternalDocumentHandler(tinfoilattestation.Identity{}, 0, id, errorCollateralSource{})
+	client, _, _, _, _ := startLocalAttestationTestServer(t, newLocalAttestationHandler(observability, internalDocument))
+	response, body := localAttestationTestRequest(t, client, http.MethodGet, attestationInternalPath+nonce, "")
+	if want := internalDocumentTestFailure(); response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, want) {
+		t.Fatalf("socket internal = %d %s, want %q", response.StatusCode, body, want)
 	}
 }
 
-// localDocumentTestFailure is how the local document fails in a test
+// internalDocumentTestFailure is how the internal document fails in a test
 // environment, which has no attestation collateral and may lack a confirmed clock.
-func localDocumentTestFailure() string {
+func internalDocumentTestFailure() string {
 	if _, err := boot.ClockConfirmedAt(); err != nil {
 		return errMsgClockUnconfirmed
 	}

@@ -37,9 +37,9 @@ const (
 	// attestationTimestampedPath serves a v3 document that binds the
 	// enclave's time in place of a verifier's nonce.
 	attestationTimestampedPath = attestationV3Path + "/timestamped"
-	// attestationLocalPath serves, only over the local attestation socket, a v3
+	// attestationInternalPath serves, only over the local attestation socket, a v3
 	// document that binds both a workload's nonce and the enclave's time.
-	attestationLocalPath = attestationV3Path + "/local"
+	attestationInternalPath = attestationV3Path + "/internal"
 )
 
 // corsPreflightMaxAgeSeconds is how long a browser may reuse a preflight's
@@ -344,7 +344,7 @@ func newDocumentBuilder(
 		}
 		evidenceNonce := nonce
 		if local {
-			evidenceNonce = [envelope.NonceSize]byte(envelope.LocalNonce(issuedAt, nonce[:]))
+			evidenceNonce = [envelope.NonceSize]byte(envelope.InternalNonce(issuedAt, nonce[:]))
 		}
 		deviceEvidence, err := tinfoilattestation.CollectDeviceEvidence(evidenceNonce, expectedGPUs)
 		if err != nil {
@@ -353,7 +353,7 @@ func newDocumentBuilder(
 		}
 		var fresh json.RawMessage
 		if local {
-			fresh, err = tinfoilattestation.BuildLocalAttestation(identityBody.CryptoMaterial(), nonce[:], issuedAt, deviceEvidence, collateral)
+			fresh, err = tinfoilattestation.BuildInternalAttestation(identityBody.CryptoMaterial(), nonce[:], issuedAt, deviceEvidence, collateral)
 		} else if issuedAt.IsZero() {
 			fresh, err = tinfoilattestation.BuildAttestation(identityBody.CryptoMaterial(), nonce[:], deviceEvidence, collateral)
 		} else {
@@ -367,16 +367,16 @@ func newDocumentBuilder(
 	}
 }
 
-// newLocalDocumentHandler serves the document that binds a workload's nonce
+// newInternalDocumentHandler serves the document that binds a workload's nonce
 // and the enclave's time. Only the attestation socket routes to it.
-func newLocalDocumentHandler(
+func newInternalDocumentHandler(
 	identityBody tinfoilattestation.Identity,
 	expectedGPUs int,
 	ehbpIdentity *identity.Identity,
 	collateralSource collateralSource,
 ) http.Handler {
 	build := newDocumentBuilder(identityBody, expectedGPUs, collateralSource)
-	return metrics.ObserveAttestation(metrics.AttestationEndpointLocal, ehbpIdentity.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return metrics.ObserveAttestation(metrics.AttestationEndpointInternal, ehbpIdentity.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set(attestationFormatHeader, envelope.AttestationV3Format)
 		now := time.Now()

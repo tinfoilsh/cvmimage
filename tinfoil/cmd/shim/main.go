@@ -66,9 +66,9 @@ func main() {
 	var handler atomic.Value
 	handler.Store(http.HandlerFunc(bootStagesHandler().ServeHTTP))
 
-	// localDocument stays empty until boot provisions what the local
+	// internalDocument stays empty until boot provisions what the internal
 	// document binds; the attestation socket alone serves it.
-	var localDocument atomic.Value
+	var internalDocument atomic.Value
 
 	tlsConfig := &tls.Config{
 		GetCertificate: func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -101,10 +101,10 @@ func main() {
 		log.Printf("Starting tinfoil shim (status-only)")
 	} else {
 		// Wait for boot to provision artifacts, then upgrade to the full handler.
-		go upgradeWhenReady(ctx, &handler, &localDocument, &cert)
+		go upgradeWhenReady(ctx, &handler, &internalDocument, &cert)
 		log.Printf("Starting tinfoil shim (waiting for boot)")
 	}
-	if err := serveWithAttestation(ctx, srv, localDocumentSlot(&localDocument), localListener); err != nil {
+	if err := serveWithAttestation(ctx, srv, internalDocumentSlot(&internalDocument), localListener); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -132,7 +132,7 @@ const artifactPollInterval = 1 * time.Second
 
 // upgradeWhenReady advances the public handler through three explicit phases:
 // boot stages only, observability only, and finally workload proxying.
-func upgradeWhenReady(ctx context.Context, handler, localDocument *atomic.Value, cert *atomic.Pointer[tls.Certificate]) {
+func upgradeWhenReady(ctx context.Context, handler, internalDocument *atomic.Value, cert *atomic.Pointer[tls.Certificate]) {
 	start := time.Now()
 	var privateMaintenance *attestationmaterial.Cache
 
@@ -218,7 +218,7 @@ func upgradeWhenReady(ctx context.Context, handler, localDocument *atomic.Value,
 
 		observabilityHandler := NewObservabilityServer(identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig)
 		handler.Store(http.HandlerFunc(observabilityHandler.ServeHTTP))
-		localDocument.Store(http.HandlerFunc(newLocalDocumentHandler(identityBody, expectedGPUs, serverIdentity, collateralCache).ServeHTTP))
+		internalDocument.Store(http.HandlerFunc(newInternalDocumentHandler(identityBody, expectedGPUs, serverIdentity, collateralCache).ServeHTTP))
 
 		log.Println("Shim observability ready")
 

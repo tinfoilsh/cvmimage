@@ -78,7 +78,7 @@ characters. The socket serves only attestation GET requests and returns HTTP
 the approved measurements and bind authentication to an endorsed key; fetching
 a quote does not identify the requesting container.
 
-Containers with `attestation:true` have a special internal-only socket they can reach: `/.well-known/tinfoil-attestation/v3/local?nonce=${NONCE}`. This produces an attestation document that binds both the workload's nonce and the shim's clock under the format
+Containers with `attestation:true` have a special internal-only socket they can reach: `/.well-known/tinfoil-attestation/v3/internal?nonce=${NONCE}`. This produces an attestation document that binds both the workload's nonce and the shim's clock under the format
 `https://tinfoil.sh/report-data/v3`. The shim refuses it
 while the clock is unconfirmed, as it does the timestamped document.
 

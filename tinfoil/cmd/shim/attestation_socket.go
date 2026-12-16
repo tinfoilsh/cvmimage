@@ -44,12 +44,12 @@ func inheritedAttestationListener(fd int) (net.Listener, error) {
 	return unixListener, nil
 }
 
-// newLocalAttestationHandler sends the local document path to localDocument
+// newLocalAttestationHandler sends the internal document path to internalDocument
 // and every other allowed path to public.
-func newLocalAttestationHandler(public, localDocument http.Handler) http.Handler {
+func newLocalAttestationHandler(public, internalDocument http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.EscapedPath() {
-		case localAttestationPath, attestationV3Path, attestationV3Path + "/", attestationLocalPath:
+		case localAttestationPath, attestationV3Path, attestationV3Path + "/", attestationInternalPath:
 		default:
 			writeAPIError(w, errNotFound)
 			return
@@ -69,17 +69,17 @@ func newLocalAttestationHandler(public, localDocument http.Handler) http.Handler
 			writeAPIError(w, errInvalidNonce)
 			return
 		}
-		if r.URL.EscapedPath() == attestationLocalPath {
-			localDocument.ServeHTTP(w, r)
+		if r.URL.EscapedPath() == attestationInternalPath {
+			internalDocument.ServeHTTP(w, r)
 			return
 		}
 		public.ServeHTTP(w, r)
 	})
 }
 
-// localDocumentSlot serves the handler stored in slot, and answers as the boot
+// internalDocumentSlot serves the handler stored in slot, and answers as the boot
 // stages handler does until one is stored.
-func localDocumentSlot(slot *atomic.Value) http.Handler {
+func internalDocumentSlot(slot *atomic.Value) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h, ok := slot.Load().(http.Handler); ok {
 			h.ServeHTTP(w, r)
@@ -89,7 +89,7 @@ func localDocumentSlot(slot *atomic.Value) http.Handler {
 	})
 }
 
-func serveWithAttestation(ctx context.Context, public *http.Server, localDocument http.Handler, listener net.Listener) error {
+func serveWithAttestation(ctx context.Context, public *http.Server, internalDocument http.Handler, listener net.Listener) error {
 	if listener == nil {
 		return serveUntilShutdown(ctx, public)
 	}
@@ -100,7 +100,7 @@ func serveWithAttestation(ctx context.Context, public *http.Server, localDocumen
 		ReadHeaderTimeout: shimReadHeaderTimeout,
 		ReadTimeout:       shimReadHeaderTimeout,
 		IdleTimeout:       shimIdleTimeout,
-		Handler:           newLocalAttestationHandler(public.Handler, localDocument),
+		Handler:           newLocalAttestationHandler(public.Handler, internalDocument),
 	}
 	done := make(chan error, 1)
 	go func() {

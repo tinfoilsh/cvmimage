@@ -37,7 +37,7 @@ const (
 	// attestationTimestampedPath serves a v3 document that binds the
 	// enclave's time in place of a verifier's nonce.
 	attestationTimestampedPath = attestationV3Path + "/timestamped"
-	// attestationLocalPath serves, only over the attestation socket, a v3
+	// attestationLocalPath serves, only over the local attestation socket, a v3
 	// document that binds both a workload's nonce and the enclave's time.
 	attestationLocalPath = attestationV3Path + "/local"
 )

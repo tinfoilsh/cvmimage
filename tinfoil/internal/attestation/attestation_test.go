@@ -57,27 +57,33 @@ func TestBuildRuntimeVersions(t *testing.T) {
 	}
 }
 
-func TestBuildBindsANonceOrTheTime(t *testing.T) {
-	quote := func([64]byte) (string, []byte, error) {
-		return envelope.SEVSNPReportV1Format, []byte("report"), nil
-	}
-	keys := []envelope.CryptoMaterialItem{
+var testIssuedAt = time.Date(2026, 12, 12, 1, 2, 3, 999, time.UTC)
+
+func testQuote([64]byte) (string, []byte, error) {
+	return envelope.SEVSNPReportV1Format, []byte("report"), nil
+}
+
+func testKeys() []envelope.CryptoMaterialItem {
+	return []envelope.CryptoMaterialItem{
 		{ID: envelope.CryptoMaterialIDTLS, Format: envelope.KeySPKIFPSHA256V1Format, Data: strings.Repeat("0a", 32)},
 		{ID: envelope.CryptoMaterialIDHPKE, Format: envelope.KeyX25519HPKEV1Format, Data: strings.Repeat("0b", 32)},
 	}
-	issuedAt := time.Date(2026, 12, 12, 1, 2, 3, 999, time.UTC)
+}
 
-	encoded, err := build(envelope.BuildInput{IssuedAt: issuedAt, CryptoMaterial: keys}, wire.Response{}, quote)
+func TestBuildBindsANonceOrTheTime(t *testing.T) {
+	keys := testKeys()
+
+	encoded, err := build(envelope.BuildInput{IssuedAt: testIssuedAt, CryptoMaterial: keys}, wire.Response{}, testQuote)
 	require.NoError(t, err)
 	doc, err := envelope.ParseTimestamped(encoded)
 	require.NoError(t, err)
 	bound, ok := doc.IssuedAt()
 	require.True(t, ok)
-	require.Equal(t, issuedAt.Truncate(time.Second), bound)
+	require.Equal(t, testIssuedAt.Truncate(time.Second), bound)
 	require.Equal(t, keys, doc.CryptoMaterialItems(), "a timestamped document endorses the keys and nothing else")
 
 	nonce := make([]byte, envelope.NonceSize)
-	encoded, err = build(envelope.BuildInput{Nonce: nonce, CryptoMaterial: keys}, wire.Response{}, quote)
+	encoded, err = build(envelope.BuildInput{Nonce: nonce, CryptoMaterial: keys}, wire.Response{}, testQuote)
 	require.NoError(t, err)
 	_, err = envelope.Parse(encoded, nonce)
 	require.NoError(t, err)
@@ -86,23 +92,16 @@ func TestBuildBindsANonceOrTheTime(t *testing.T) {
 }
 
 func TestBuildDatedBindsTheNonceAndTheTime(t *testing.T) {
-	quote := func([64]byte) (string, []byte, error) {
-		return envelope.SEVSNPReportV1Format, []byte("report"), nil
-	}
-	keys := []envelope.CryptoMaterialItem{
-		{ID: envelope.CryptoMaterialIDTLS, Format: envelope.KeySPKIFPSHA256V1Format, Data: strings.Repeat("0a", 32)},
-		{ID: envelope.CryptoMaterialIDHPKE, Format: envelope.KeyX25519HPKEV1Format, Data: strings.Repeat("0b", 32)},
-	}
-	issuedAt := time.Date(2026, 12, 12, 1, 2, 3, 999, time.UTC)
+	keys := testKeys()
 	nonce := bytes.Repeat([]byte{0x5a}, envelope.NonceSize)
 
-	encoded, err := build(envelope.BuildInput{Dated: true, Nonce: nonce, IssuedAt: issuedAt, CryptoMaterial: keys}, wire.Response{}, quote)
+	encoded, err := build(envelope.BuildInput{Dated: true, Nonce: nonce, IssuedAt: testIssuedAt, CryptoMaterial: keys}, wire.Response{}, testQuote)
 	require.NoError(t, err)
 	doc, err := envelope.ParseDated(encoded, nonce)
 	require.NoError(t, err)
 	bound, ok := doc.IssuedAt()
 	require.True(t, ok)
-	require.Equal(t, issuedAt.Truncate(time.Second), bound)
+	require.Equal(t, testIssuedAt.Truncate(time.Second), bound)
 	require.Equal(t, keys, doc.CryptoMaterialItems())
 
 	_, err = envelope.ParseDated(encoded, bytes.Repeat([]byte{0xa5}, envelope.NonceSize))

@@ -232,7 +232,10 @@ func TestDatedDocumentIsServedOnThePublicPortAndTheSocket(t *testing.T) {
 		want = errMsgClockUnconfirmed
 	}
 	nonce := "?nonce=" + strings.Repeat("ab", envelope.NonceSize)
-	for name, public := range map[string]http.Handler{"observability": observability, "shim": testFullServer(t, nil, 9999)} {
+	for name, public := range map[string]http.Handler{
+		"observability": observability,
+		"shim":          NewShimServer(nil, nil, tinfoilattestation.Identity{}, 0, id, nil, errorCollateralSource{}, &config.Config{}, &config.ExternalConfig{}, "127.0.0.1:9999", nil),
+	} {
 		response := httptest.NewRecorder()
 		public.ServeHTTP(response, httptest.NewRequest(http.MethodGet, attestationDatedPath+nonce, nil))
 		if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), want) {

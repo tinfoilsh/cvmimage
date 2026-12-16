@@ -285,11 +285,12 @@ func decodeKeyserverResponse(response *http.Response, limit int64, target any) e
 	if err != nil {
 		return retry.Transient(fmt.Errorf("reading keyserver response: %w", err), 0)
 	}
+	if response.StatusCode != http.StatusOK {
+		body = body[:min(int64(len(body)), limit)]
+		return retry.Status(response.StatusCode, response.Header, fmt.Errorf("%s: %s", response.Status, strings.TrimSpace(string(body))))
+	}
 	if int64(len(body)) > limit {
 		return fmt.Errorf("keyserver response exceeds %d bytes", limit)
-	}
-	if response.StatusCode != http.StatusOK {
-		return retry.Status(response.StatusCode, response.Header, fmt.Errorf("%s: %s", response.Status, strings.TrimSpace(string(body))))
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()

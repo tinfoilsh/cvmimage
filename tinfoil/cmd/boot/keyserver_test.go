@@ -202,6 +202,12 @@ func TestKeyserverResponsesClassifyTransientFailures(t *testing.T) {
 			t.Errorf("status %d: transient=%t err=%v", status, retry.IsTransient(err), err)
 		}
 	}
+	oversized := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusBadGateway, strings.Repeat("<html>", maxKeyserverChallengeBody)), nil
+	})}
+	if _, err := keyserverChallenge(context.Background(), oversized, "https://keyserver.example"); !retry.IsTransient(err) {
+		t.Errorf("oversized proxy error page is not transient: %.100v", err)
+	}
 	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("connection reset by peer")
 	})}

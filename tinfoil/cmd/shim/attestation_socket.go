@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"sync/atomic"
 
 	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
 )
@@ -44,12 +43,10 @@ func inheritedAttestationListener(fd int) (net.Listener, error) {
 	return unixListener, nil
 }
 
-// newLocalAttestationHandler sends the internal document path to internalDocument
-// and every other allowed path to public.
-func newLocalAttestationHandler(public, internalDocument http.Handler) http.Handler {
+func newLocalAttestationHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.EscapedPath() {
-		case localAttestationPath, attestationV3Path, attestationV3Path + "/", attestationInternalPath:
+		case localAttestationPath, attestationV3Path, attestationV3Path + "/", attestationDatedPath:
 		default:
 			writeAPIError(w, errNotFound)
 			return
@@ -69,28 +66,11 @@ func newLocalAttestationHandler(public, internalDocument http.Handler) http.Hand
 			writeAPIError(w, errInvalidNonce)
 			return
 		}
-		if r.URL.EscapedPath() == attestationInternalPath {
-			internalDocument.ServeHTTP(w, r)
-			return
-		}
-		public.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 	})
 }
 
-// internalDocumentSlot passes requests to the handler stored in slot. Until a
-// handler is stored, it answers with the same 503 the shim gives before boot
-// completes.
-func internalDocumentSlot(slot *atomic.Value) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h, ok := slot.Load().(http.Handler); ok {
-			h.ServeHTTP(w, r)
-		} else {
-			writeWorkloadUnavailable(w)
-		}
-	})
-}
-
-func serveWithAttestation(ctx context.Context, public *http.Server, internalDocument http.Handler, listener net.Listener) error {
+func serveWithAttestation(ctx context.Context, public *http.Server, listener net.Listener) error {
 	if listener == nil {
 		return serveUntilShutdown(ctx, public)
 	}
@@ -101,7 +81,7 @@ func serveWithAttestation(ctx context.Context, public *http.Server, internalDocu
 		ReadHeaderTimeout: shimReadHeaderTimeout,
 		ReadTimeout:       shimReadHeaderTimeout,
 		IdleTimeout:       shimIdleTimeout,
-		Handler:           newLocalAttestationHandler(public.Handler, internalDocument),
+		Handler:           newLocalAttestationHandler(public.Handler),
 	}
 	done := make(chan error, 1)
 	go func() {

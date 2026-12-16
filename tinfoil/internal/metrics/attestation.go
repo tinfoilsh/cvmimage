@@ -15,7 +15,7 @@ const (
 	AttestationEndpointUnversioned = "unversioned"
 	AttestationEndpointV3          = "v3"
 	AttestationEndpointTimestamped = "timestamped"
-	AttestationEndpointInternal    = "internal"
+	AttestationEndpointDated       = "dated"
 
 	attestationRequestsName = "tfshim_attestation_requests_total"
 	attestationFormatHeader = "Tinfoil-Pt"

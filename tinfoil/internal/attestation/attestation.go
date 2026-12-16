@@ -209,17 +209,17 @@ func BuildTimestampedAttestation(
 	return build(envelope.BuildInput{IssuedAt: issuedAt, CryptoMaterial: material, DeviceEvidence: deviceEvidence}, collateral, hardwareQuote)
 }
 
-// BuildInternalAttestation builds a v3 attestation document that binds both a
-// workload's nonce and issuedAt, the enclave's time. deviceEvidence must be
-// collected under envelope.InternalNonce(issuedAt, nonce).
-func BuildInternalAttestation(
+// BuildDatedAttestation builds a v3 attestation document that binds both a
+// verifier's nonce and issuedAt, the enclave's time. deviceEvidence must be
+// collected under envelope.DatedNonce(issuedAt, nonce).
+func BuildDatedAttestation(
 	material []envelope.CryptoMaterialItem,
 	nonce []byte,
 	issuedAt time.Time,
 	deviceEvidence []envelope.DeviceEvidenceItem,
 	collateral wire.Response,
 ) (json.RawMessage, error) {
-	return build(envelope.BuildInput{Internal: true, Nonce: nonce, IssuedAt: issuedAt, CryptoMaterial: material, DeviceEvidence: deviceEvidence}, collateral, hardwareQuote)
+	return build(envelope.BuildInput{Dated: true, Nonce: nonce, IssuedAt: issuedAt, CryptoMaterial: material, DeviceEvidence: deviceEvidence}, collateral, hardwareQuote)
 }
 
 func build(in envelope.BuildInput, collateral wire.Response, quote envelope.QuoteGenerator) (json.RawMessage, error) {

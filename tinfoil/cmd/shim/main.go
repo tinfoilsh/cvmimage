@@ -66,10 +66,6 @@ func main() {
 	var handler atomic.Value
 	handler.Store(http.HandlerFunc(bootStagesHandler().ServeHTTP))
 
-	// internalDocument is filled once boot has provisioned what its handler
-	// needs. Only the socket server gets it, never the public one.
-	var internalDocument atomic.Value
-
 	tlsConfig := &tls.Config{
 		GetCertificate: func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			return cert.Load(), nil
@@ -101,10 +97,10 @@ func main() {
 		log.Printf("Starting tinfoil shim (status-only)")
 	} else {
 		// Wait for boot to provision artifacts, then upgrade to the full handler.
-		go upgradeWhenReady(ctx, &handler, &internalDocument, &cert)
+		go upgradeWhenReady(ctx, &handler, &cert)
 		log.Printf("Starting tinfoil shim (waiting for boot)")
 	}
-	if err := serveWithAttestation(ctx, srv, internalDocumentSlot(&internalDocument), localListener); err != nil {
+	if err := serveWithAttestation(ctx, srv, localListener); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -132,7 +128,7 @@ const artifactPollInterval = 1 * time.Second
 
 // upgradeWhenReady advances the public handler through three explicit phases:
 // boot stages only, observability only, and finally workload proxying.
-func upgradeWhenReady(ctx context.Context, handler, internalDocument *atomic.Value, cert *atomic.Pointer[tls.Certificate]) {
+func upgradeWhenReady(ctx context.Context, handler *atomic.Value, cert *atomic.Pointer[tls.Certificate]) {
 	start := time.Now()
 	var privateMaintenance *attestationmaterial.Cache
 
@@ -218,7 +214,6 @@ func upgradeWhenReady(ctx context.Context, handler, internalDocument *atomic.Val
 
 		observabilityHandler := NewObservabilityServer(identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig)
 		handler.Store(http.HandlerFunc(observabilityHandler.ServeHTTP))
-		internalDocument.Store(http.HandlerFunc(newInternalDocumentHandler(identityBody, expectedGPUs, serverIdentity, collateralCache).ServeHTTP))
 
 		log.Println("Shim observability ready")
 

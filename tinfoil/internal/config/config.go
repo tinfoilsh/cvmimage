@@ -134,13 +134,18 @@ func Load(configFile, externalConfigFile string) (*Config, *ExternalConfig, erro
 		return nil, nil, err
 	}
 
-	externalConfigBytes, err := readConfigFile(externalConfigFile)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read external config file: %v", err)
-	}
-	externalConfig, err := DecodeExternal(externalConfigBytes)
+	externalConfig, err := LoadExternal(externalConfigFile)
 	if err != nil {
 		return nil, nil, err
 	}
 	return config, externalConfig, nil
+}
+
+// LoadExternal reads and parses the external config file.
+func LoadExternal(path string) (*ExternalConfig, error) {
+	data, err := readConfigFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read external config file: %v", err)
+	}
+	return DecodeExternal(data)
 }

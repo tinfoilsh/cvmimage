@@ -3,9 +3,11 @@ package main
 import (
 	"log"
 	"net/http"
+	"sync"
 	"syscall"
 
 	"tinfoil/internal/auth"
+	shimconfig "tinfoil/internal/config"
 )
 
 const shutdownPath = "/.well-known/tinfoil-shutdown"
@@ -37,6 +39,38 @@ func shutdownHandler(token string, signalInit func() error) http.HandlerFunc {
 		log.Print("Host requested shutdown")
 		w.WriteHeader(http.StatusAccepted)
 	}
+}
+
+// pendingShutdownHandler serves shutdown requests while boot runs and after
+// it fails, so they start the same shutdown. Boot writes the external config
+// that holds the token early on and never changes it; until then a request is
+// refused.
+func pendingShutdownHandler(loadToken func() (string, error), signalInit func() error) http.HandlerFunc {
+	var mu sync.Mutex
+	var handler http.HandlerFunc
+	return func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if handler == nil {
+			if token, err := loadToken(); err == nil {
+				handler = shutdownHandler(token, signalInit)
+			}
+		}
+		current := handler
+		mu.Unlock()
+		if current == nil {
+			http.Error(w, "shutdown is not available yet", http.StatusServiceUnavailable)
+			return
+		}
+		current(w, r)
+	}
+}
+
+func loadShutdownToken() (string, error) {
+	external, err := shimconfig.LoadExternal(*externalConfigFile)
+	if err != nil {
+		return "", err
+	}
+	return external.ShutdownToken, nil
 }
 
 func signalInit() error {

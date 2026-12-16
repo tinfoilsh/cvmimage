@@ -357,8 +357,8 @@ func newDocumentBuilder(
 	}
 }
 
-// newInternalDocumentHandler serves the document that binds a workload's nonce
-// and the enclave's time. Only the attestation socket routes to it.
+// newInternalDocumentHandler returns a document that binds the nonce a workload
+// sends and the current time. Only the attestation socket uses it.
 func newInternalDocumentHandler(
 	identityBody tinfoilattestation.Identity,
 	expectedGPUs int,

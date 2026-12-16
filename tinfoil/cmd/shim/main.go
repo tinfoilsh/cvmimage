@@ -66,8 +66,8 @@ func main() {
 	var handler atomic.Value
 	handler.Store(http.HandlerFunc(bootStagesHandler().ServeHTTP))
 
-	// internalDocument stays empty until boot provisions what the internal
-	// document binds; the attestation socket alone serves it.
+	// internalDocument is filled once boot has provisioned what its handler
+	// needs. Only the socket server gets it, never the public one.
 	var internalDocument atomic.Value
 
 	tlsConfig := &tls.Config{

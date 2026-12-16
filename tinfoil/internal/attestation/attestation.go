@@ -209,10 +209,9 @@ func BuildTimestampedAttestation(
 	return build(envelope.BuildInput{IssuedAt: issuedAt, CryptoMaterial: material, DeviceEvidence: deviceEvidence}, collateral, hardwareQuote)
 }
 
-// BuildInternalAttestation assembles a v3 attestation document that binds both
-// nonce, chosen by a workload inside the enclave, and issuedAt, the enclave's
-// time. deviceEvidence is the evidence collected under
-// envelope.InternalNonce(issuedAt, nonce).
+// BuildInternalAttestation builds a v3 attestation document that binds both a
+// workload's nonce and issuedAt, the enclave's time. deviceEvidence must be
+// collected under envelope.InternalNonce(issuedAt, nonce).
 func BuildInternalAttestation(
 	material []envelope.CryptoMaterialItem,
 	nonce []byte,

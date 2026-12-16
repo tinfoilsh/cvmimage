@@ -77,8 +77,9 @@ func newLocalAttestationHandler(public, internalDocument http.Handler) http.Hand
 	})
 }
 
-// internalDocumentSlot serves the handler stored in slot, and answers as the boot
-// stages handler does until one is stored.
+// internalDocumentSlot passes requests to the handler stored in slot. Until a
+// handler is stored, it answers with the same 503 the shim gives before boot
+// completes.
 func internalDocumentSlot(slot *atomic.Value) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h, ok := slot.Load().(http.Handler); ok {

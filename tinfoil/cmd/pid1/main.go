@@ -16,8 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"tinfoil/internal/boot"
 	"tinfoil/internal/pid1/hardening"
 	pidruntime "tinfoil/internal/pid1/runtime"
@@ -75,21 +73,32 @@ func runPID1() {
 	// readiness checks apply their own operation-specific timeouts.
 	parent, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	err := run(parent)
-	if err == nil {
-		// Images without ACPI S5 cannot power off; a reset reaches the host
-		// on every image, and tinfoild runs QEMU with -no-reboot so it exits.
-		initLogf("shutdown complete; resetting")
-		unix.Sync()
-		if resetErr := unix.Reboot(unix.LINUX_REBOOT_CMD_RESTART); resetErr != nil {
-			initLogf("reset failed: %v; parking", resetErr)
-		}
-	} else {
-		initLogf("fatal after cleanup: %v; parking", err)
+	if resetErr := shutdownGuest(parent, run(parent), func() error { return powerOff(defaultPowerOffOps()) }); resetErr != nil {
+		initLogf("reset failed: %v; parking", resetErr)
 	}
 	for {
 		time.Sleep(time.Hour)
 	}
+}
+
+// shutdownGuest resets the guest once shutdown is requested, whether the
+// lifecycle ended cleanly or failed. A failure normally returns only after
+// the status shim served it until a shutdown request. If no status shim could
+// run, the guest still waits for SIGTERM; the host kills it at its own
+// deadline.
+func shutdownGuest(shutdown context.Context, failure error, reset func() error) error {
+	if failure != nil {
+		if shutdown.Err() == nil {
+			initLogf("fatal after cleanup: %v; waiting for a shutdown request", failure)
+			<-shutdown.Done()
+		} else {
+			initLogf("lifecycle failed: %v", failure)
+		}
+	}
+	// Images without ACPI S5 cannot power off; a reset reaches the host
+	// on every image, and the host runs QEMU with -no-reboot so it exits.
+	initLogf("shutdown complete; resetting")
+	return reset()
 }
 
 type serviceControl interface {

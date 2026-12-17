@@ -26,13 +26,13 @@ import (
 
 const bootPath = "/v1/boot"
 
-// The admin socket takes one datagram holding an operation byte and answers with a status, like a volume's control socket.
+// The lifecycle socket takes one datagram holding an operation byte and answers with a status, like a volume's control socket.
 const (
-	adminRequestTimeout = 5 * time.Second
-	opShutdown          = 's'
-	statusOK            = "ok"
-	statusRejected      = "rejected"
-	statusFailed        = "failed"
+	lifecycleRequestTimeout = 5 * time.Second
+	opShutdown              = 's'
+	statusOK                = "ok"
+	statusRejected          = "rejected"
+	statusFailed            = "failed"
 )
 
 type manager struct {
@@ -105,15 +105,15 @@ func run(ctx context.Context, invocation invocation) error {
 	if err := secretHandoff.Close(); err != nil {
 		return fmt.Errorf("closing container-secret handoff: %w", err)
 	}
-	if err := os.MkdirAll(boot.AdminSocketDir, 0o700); err != nil {
+	if err := os.MkdirAll(boot.LifecycleSocketDir, 0o700); err != nil {
 		return err
 	}
-	admin, err := listenSocket("unixpacket", boot.AdminSocket)
+	lifecycle, err := listenSocket("unixpacket", boot.LifecycleSocket)
 	if err != nil {
 		return err
 	}
-	defer admin.Close()
-	go serveAdmin(admin)
+	defer lifecycle.Close()
+	go serveLifecycle(lifecycle)
 	runtimeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	manager := &manager{
@@ -204,19 +204,19 @@ func (m *manager) handleBoot(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func serveAdmin(listener net.Listener) {
+func serveLifecycle(listener net.Listener) {
 	for {
 		connection, err := listener.Accept()
 		if err != nil {
 			return
 		}
-		_ = connection.SetDeadline(time.Now().Add(adminRequestTimeout))
-		_, _ = connection.Write([]byte(handleAdmin(connection)))
+		_ = connection.SetDeadline(time.Now().Add(lifecycleRequestTimeout))
+		_, _ = connection.Write([]byte(handleLifecycle(connection)))
 		connection.Close()
 	}
 }
 
-func handleAdmin(connection net.Conn) string {
+func handleLifecycle(connection net.Conn) string {
 	var request [2]byte
 	if n, err := connection.Read(request[:]); err != nil || n != 1 || request[0] != opShutdown {
 		return statusRejected

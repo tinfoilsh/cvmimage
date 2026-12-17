@@ -540,7 +540,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.CapDrop = nil
 		// Explicitly override the daemon-wide NNP default for this profile only.
 		hostConfig.SecurityOpt = []string{"no-new-privileges:false"}
-		hostConfig.Binds = append(hostConfig.Binds, boot.AdminSocketDir+":"+boot.AdminSocketDir+":ro")
+		hostConfig.Binds = append(hostConfig.Binds, boot.LifecycleSocketDir+":"+boot.LifecycleSocketDir+":ro")
 	}
 	if c.Attestation {
 		hostConfig.Binds = append(hostConfig.Binds, boot.AttestationSocket+":"+boot.ContainerAttestationSocket+":ro")

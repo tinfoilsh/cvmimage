@@ -89,9 +89,9 @@ administration of the **whole CVM**, including its workloads, secrets, and guest
 firewall, not a stronger form of isolated container root. Kernel module loading
 remains locked, and the verified CVM root disk is not made writable.
 
-An administrator container also gets the CVM's admin socket at
-`/run/tinfoil/admin/admin.sock`. One `SOCK_SEQPACKET` datagram holding the
-ASCII byte `s` shuts the CVM down the way the host's shutdown request does.
+An administrator container also gets the CVM's lifecycle socket at
+`/run/tinfoil/lifecycle/lifecycle.sock`. One `SOCK_SEQPACKET` datagram holding
+the ASCII byte `s` shuts the CVM down the way the host's shutdown request does.
 The response is plain `ok`, `rejected`, or `failed`.
 
 Admin containers use declared bridge `networks` and `ports` like ordinary

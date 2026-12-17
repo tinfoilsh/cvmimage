@@ -471,8 +471,8 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 			if !exposed || len(cc.ExposedPorts) != 1 || len(hc.PortBindings) != 1 || len(bindings) != 1 || bindings[0].HostPort != "2022" || bindings[0].HostIP.String() != containernet.PublishedHostIP {
 				t.Fatalf("admin SSH must retain loopback-only publishing: exposed=%v bindings=%v", cc.ExposedPorts, hc.PortBindings)
 			}
-			if want := []string{boot.PublicDir + ":/tinfoil:ro", boot.AdminSocketDir + ":" + boot.AdminSocketDir + ":ro", boot.VolumeDataDir + "/workspace:/workspace:rslave", boot.VolumeControlDir + "/workspace:" + boot.VolumeControlDir + "/workspace:ro"}; !slices.Equal(hc.Binds, want) {
-				t.Fatalf("admin must have only the admin socket and declared mounts: got %v, want %v", hc.Binds, want)
+			if want := []string{boot.PublicDir + ":/tinfoil:ro", boot.LifecycleSocketDir + ":" + boot.LifecycleSocketDir + ":ro", boot.VolumeDataDir + "/workspace:/workspace:rslave", boot.VolumeControlDir + "/workspace:" + boot.VolumeControlDir + "/workspace:ro"}; !slices.Equal(hc.Binds, want) {
+				t.Fatalf("admin must have only the lifecycle socket and declared mounts: got %v, want %v", hc.Binds, want)
 			}
 			readOnly := true
 			c.ReadOnly = &readOnly

@@ -24,7 +24,10 @@ import (
 	"tinfoil/internal/secretstore"
 )
 
-const bootPath = "/v1/boot"
+const (
+	bootPath     = "/v1/boot"
+	shutdownPath = "/v1/shutdown"
+)
 
 type manager struct {
 	bootMu         sync.Mutex
@@ -96,9 +99,17 @@ func run(ctx context.Context, invocation invocation) error {
 	if err := secretHandoff.Close(); err != nil {
 		return fmt.Errorf("closing container-secret handoff: %w", err)
 	}
-	if err := os.MkdirAll("/run/tinfoil", 0o700); err != nil {
+	if err := os.MkdirAll(boot.AdminSocketDir, 0o700); err != nil {
 		return err
 	}
+	admin, err := listenSocket(boot.AdminSocket)
+	if err != nil {
+		return err
+	}
+	defer admin.Close()
+	adminMux := http.NewServeMux()
+	adminMux.HandleFunc("POST "+shutdownPath, handleShutdown)
+	go func() { _ = (&http.Server{Handler: adminMux}).Serve(admin) }()
 	runtimeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	manager := &manager{
@@ -111,7 +122,7 @@ func run(ctx context.Context, invocation invocation) error {
 	var listener net.Listener
 	if debug {
 		var err error
-		listener, err = listenDebugSocket()
+		listener, err = listenSocket(boot.ContainersSocket)
 		if err != nil {
 			return err
 		}
@@ -156,13 +167,13 @@ func run(ctx context.Context, invocation invocation) error {
 	return errors.Join(serveErr, <-statusDone)
 }
 
-func listenDebugSocket() (net.Listener, error) {
-	_ = os.Remove(boot.ContainersSocket)
-	listener, err := net.Listen("unix", boot.ContainersSocket)
+func listenSocket(path string) (net.Listener, error) {
+	_ = os.Remove(path)
+	listener, err := net.Listen("unix", path)
 	if err != nil {
-		return nil, fmt.Errorf("listening on %s: %w", boot.ContainersSocket, err)
+		return nil, fmt.Errorf("listening on %s: %w", path, err)
 	}
-	if err := os.Chmod(boot.ContainersSocket, 0o660); err != nil {
+	if err := os.Chmod(path, 0o660); err != nil {
 		listener.Close()
 		return nil, err
 	}
@@ -187,6 +198,15 @@ func (m *manager) handleBoot(w http.ResponseWriter, r *http.Request) {
 		log.Printf("container status publish failed after debug boot: %v", err)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if err := syscall.Kill(1, syscall.SIGTERM); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	log.Print("tinfoil-containers: a CVM administrator requested shutdown")
+	w.WriteHeader(http.StatusAccepted)
 }
 
 func (m *manager) boot(override []byte) (result error) {

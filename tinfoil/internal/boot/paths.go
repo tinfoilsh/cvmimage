@@ -63,6 +63,8 @@ const (
 	BootBinary         = "/usr/bin/tinfoil-boot"
 	ContainersBinary   = "/usr/bin/tinfoil-containers"
 	ContainersSocket   = "/run/tinfoil/containers.sock"
+	AdminSocketDir     = "/run/tinfoil/admin"
+	AdminSocket        = AdminSocketDir + "/admin.sock"
 	EgressBinary       = "/usr/bin/tinfoil-egress"
 	TimeBinary         = "/usr/bin/tinfoil-time"
 	VolumeWorkerBinary = "/usr/bin/tinfoil-volume-worker"

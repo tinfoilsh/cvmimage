@@ -26,6 +26,15 @@ import (
 
 const bootPath = "/v1/boot"
 
+// The lifecycle socket takes one datagram holding an operation byte and answers with a status, like a volume's control socket.
+const (
+	lifecycleRequestTimeout = 5 * time.Second
+	opShutdown              = 's'
+	statusOK                = "ok"
+	statusRejected          = "rejected"
+	statusFailed            = "failed"
+)
+
 type manager struct {
 	bootMu         sync.Mutex
 	ctx            context.Context
@@ -96,9 +105,15 @@ func run(ctx context.Context, invocation invocation) error {
 	if err := secretHandoff.Close(); err != nil {
 		return fmt.Errorf("closing container-secret handoff: %w", err)
 	}
-	if err := os.MkdirAll("/run/tinfoil", 0o700); err != nil {
+	if err := os.MkdirAll(boot.LifecycleSocketDir, 0o700); err != nil {
 		return err
 	}
+	lifecycle, err := listenSocket("unixpacket", boot.LifecycleSocket)
+	if err != nil {
+		return err
+	}
+	defer lifecycle.Close()
+	go serveLifecycle(lifecycle)
 	runtimeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	manager := &manager{
@@ -111,7 +126,7 @@ func run(ctx context.Context, invocation invocation) error {
 	var listener net.Listener
 	if debug {
 		var err error
-		listener, err = listenDebugSocket()
+		listener, err = listenSocket("unix", boot.ContainersSocket)
 		if err != nil {
 			return err
 		}
@@ -156,13 +171,13 @@ func run(ctx context.Context, invocation invocation) error {
 	return errors.Join(serveErr, <-statusDone)
 }
 
-func listenDebugSocket() (net.Listener, error) {
-	_ = os.Remove(boot.ContainersSocket)
-	listener, err := net.Listen("unix", boot.ContainersSocket)
+func listenSocket(network, path string) (net.Listener, error) {
+	_ = os.Remove(path)
+	listener, err := net.Listen(network, path)
 	if err != nil {
-		return nil, fmt.Errorf("listening on %s: %w", boot.ContainersSocket, err)
+		return nil, fmt.Errorf("listening on %s: %w", path, err)
 	}
-	if err := os.Chmod(boot.ContainersSocket, 0o660); err != nil {
+	if err := os.Chmod(path, 0o660); err != nil {
 		listener.Close()
 		return nil, err
 	}
@@ -187,6 +202,31 @@ func (m *manager) handleBoot(w http.ResponseWriter, r *http.Request) {
 		log.Printf("container status publish failed after debug boot: %v", err)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func serveLifecycle(listener net.Listener) {
+	for {
+		connection, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		_ = connection.SetDeadline(time.Now().Add(lifecycleRequestTimeout))
+		_, _ = connection.Write([]byte(handleLifecycle(connection)))
+		connection.Close()
+	}
+}
+
+func handleLifecycle(connection net.Conn) string {
+	var request [2]byte
+	if n, err := connection.Read(request[:]); err != nil || n != 1 || request[0] != opShutdown {
+		return statusRejected
+	}
+	if err := syscall.Kill(1, syscall.SIGTERM); err != nil {
+		log.Printf("tinfoil-containers: shutting down for a CVM administrator: %v", err)
+		return statusFailed
+	}
+	log.Print("tinfoil-containers: a CVM administrator requested shutdown")
+	return statusOK
 }
 
 func (m *manager) boot(override []byte) (result error) {

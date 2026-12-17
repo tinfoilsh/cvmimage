@@ -25,7 +25,15 @@ import (
 )
 
 const bootPath = "/v1/boot"
-const shutdownPath = "/v1/shutdown"
+
+// The admin socket takes one datagram holding an operation byte and answers with a status, like a volume's control socket.
+const (
+	adminRequestTimeout = 5 * time.Second
+	opShutdown          = 's'
+	statusOK            = "ok"
+	statusRejected      = "rejected"
+	statusFailed        = "failed"
+)
 
 type manager struct {
 	bootMu         sync.Mutex
@@ -100,14 +108,12 @@ func run(ctx context.Context, invocation invocation) error {
 	if err := os.MkdirAll(boot.AdminSocketDir, 0o700); err != nil {
 		return err
 	}
-	admin, err := listenSocket(boot.AdminSocket)
+	admin, err := listenSocket("unixpacket", boot.AdminSocket)
 	if err != nil {
 		return err
 	}
 	defer admin.Close()
-	adminMux := http.NewServeMux()
-	adminMux.HandleFunc("POST "+shutdownPath, handleShutdown)
-	go http.Serve(admin, adminMux)
+	go serveAdmin(admin)
 	runtimeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	manager := &manager{
@@ -120,7 +126,7 @@ func run(ctx context.Context, invocation invocation) error {
 	var listener net.Listener
 	if debug {
 		var err error
-		listener, err = listenSocket(boot.ContainersSocket)
+		listener, err = listenSocket("unix", boot.ContainersSocket)
 		if err != nil {
 			return err
 		}
@@ -165,9 +171,9 @@ func run(ctx context.Context, invocation invocation) error {
 	return errors.Join(serveErr, <-statusDone)
 }
 
-func listenSocket(path string) (net.Listener, error) {
+func listenSocket(network, path string) (net.Listener, error) {
 	_ = os.Remove(path)
-	listener, err := net.Listen("unix", path)
+	listener, err := net.Listen(network, path)
 	if err != nil {
 		return nil, fmt.Errorf("listening on %s: %w", path, err)
 	}
@@ -198,13 +204,29 @@ func (m *manager) handleBoot(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func handleShutdown(w http.ResponseWriter, r *http.Request) {
+func serveAdmin(listener net.Listener) {
+	for {
+		connection, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		_ = connection.SetDeadline(time.Now().Add(adminRequestTimeout))
+		_, _ = connection.Write([]byte(handleAdmin(connection)))
+		connection.Close()
+	}
+}
+
+func handleAdmin(connection net.Conn) string {
+	var request [2]byte
+	if n, err := connection.Read(request[:]); err != nil || n != 1 || request[0] != opShutdown {
+		return statusRejected
+	}
 	if err := syscall.Kill(1, syscall.SIGTERM); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+		log.Printf("tinfoil-containers: shutting down for a CVM administrator: %v", err)
+		return statusFailed
 	}
 	log.Print("tinfoil-containers: a CVM administrator requested shutdown")
-	w.WriteHeader(http.StatusAccepted)
+	return statusOK
 }
 
 func (m *manager) boot(override []byte) (result error) {

@@ -24,10 +24,8 @@ import (
 	"tinfoil/internal/secretstore"
 )
 
-const (
-	bootPath     = "/v1/boot"
-	shutdownPath = "/v1/shutdown"
-)
+const bootPath = "/v1/boot"
+const shutdownPath = "/v1/shutdown"
 
 type manager struct {
 	bootMu         sync.Mutex
@@ -109,7 +107,7 @@ func run(ctx context.Context, invocation invocation) error {
 	defer admin.Close()
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("POST "+shutdownPath, handleShutdown)
-	go func() { _ = (&http.Server{Handler: adminMux}).Serve(admin) }()
+	go http.Serve(admin, adminMux)
 	runtimeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	manager := &manager{

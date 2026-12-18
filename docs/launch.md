@@ -151,6 +151,11 @@ On SEV-SNP this needs a host kernel that accepts
 Without both, KVM measures a save area per processor and the launch fails
 against the published measurement rather than passing with a different count.
 
+An SNP image states its parameter areas after its page data, so a loader can
+import every measured page before it knows the machine or the config. QEMU
+10.1 hands a parameter area over ahead of the page batch still open; without
+that fixed the launch fails against the published measurement here too.
+
 SNP images require Secure TSC: the measured boot-processor VMSA selects
 SNPActive and SecureTscEn (`SEV_FEATURES=0x201`). The host needs hardware
 advertising Secure TSC, patched AMD firmware, and KVM with Secure TSC support

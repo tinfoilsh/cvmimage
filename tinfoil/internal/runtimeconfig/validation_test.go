@@ -78,6 +78,7 @@ func TestDecodeValidatesRuntimeConfig(t *testing.T) {
 		{name: "mutable image", yaml: strings.Replace(validConfig, "example.com/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "example.com/app:latest", 1), want: "immutable digest"},
 		{name: "debug mutable image", debug: true, yaml: strings.Replace(validConfig, "example.com/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "example.com/app:latest", 1), want: "immutable digest"},
 		{name: "undeclared network", yaml: strings.Replace(validConfig, "networks: [app]", "networks: [missing]", 1), want: "not declared"},
+		{name: "network named like one of Docker's own", yaml: strings.NewReplacer("  app:\n    egress: closed", "  host:\n    egress: closed", "networks: [app]", "networks: [host]").Replace(validConfig), want: `name "host" is reserved`},
 		{name: "production docker socket", yaml: strings.Replace(validConfig, "networks: [app]", "networks: [app]\n    volumes: [/run/docker.sock:/var/run/docker.sock]", 1), want: "must use a named volume source"},
 		{name: "declared volume attached", yaml: strings.Replace(validConfig, "networks: [app]", "networks: [app]\n    persistent_volumes: [workspace:/workspace]", 1) + "volumes:\n  - name: workspace\n    exec: true\n"},
 		{name: "undeclared volume attached", yaml: strings.Replace(validConfig, "networks: [app]", "networks: [app]\n    persistent_volumes: [workspace:/workspace]", 1), want: "must name a volume declared in volumes"},

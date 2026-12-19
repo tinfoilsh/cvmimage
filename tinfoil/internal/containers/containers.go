@@ -84,11 +84,12 @@ func PrepareNetworks(ctx context.Context, config *Config, debug bool) error {
 }
 
 func ensureNetwork(ctx context.Context, cli *client.Client, name string) error {
-	_, err := cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
-	if err == nil {
+	result, err := cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
+	// Docker also resolves a prefix of a network ID, so only the exact name counts.
+	if err == nil && result.Network.Name == name {
 		return nil
 	}
-	if !cerrdefs.IsNotFound(err) {
+	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("checking whether docker network %q exists: %w", name, err)
 	}
 	_, err = cli.NetworkCreate(ctx, name, networkCreateOptions(name))

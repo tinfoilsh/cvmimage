@@ -2,8 +2,8 @@
   "amd-genoa-prod": {
     "platform": "sev-snp",
     "sev_snp": {
-      "minimum_build": 21,
-      "minimum_api_version": "1.55",
+      "minimum_build": 0,
+      "minimum_api_version": "1.58",
       "minimum_abi_version": "0.0",
       "minimum_guest_svn": 0,
       "minimum_tcb": {

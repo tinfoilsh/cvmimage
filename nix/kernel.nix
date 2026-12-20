@@ -56,6 +56,7 @@ let
       ./patches/kernel-require-protected-time.patch
       ./patches/kernel-secure-tsc-frequency.patch
       ./patches/kernel-vsock-rx-batching.patch
+      ./patches/kernel-vsock-hash-peer-port.patch
     ];
   };
 

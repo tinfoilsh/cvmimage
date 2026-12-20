@@ -1,0 +1,24 @@
+Hash connected vsock sockets by the peer's port as well as its CID and the
+local port.
+
+Every connection the host opens to one guest port, such as the shim's 443, has
+the same peer CID and local port, so all of them shared one bucket of the
+connected table and each received packet walked that list under the global
+table lock. The peer port differs per connection and spreads them out.
+Insertion and lookup both hash the (remote, local) pair, so they agree. Tests
+with up to 16 connections showed no change; the effect needs many connections
+on one port.
+
+diff --git a/net/vmw_vsock/af_vsock.c b/net/vmw_vsock/af_vsock.c
+index 898a75058..d76475340 100644
+--- a/net/vmw_vsock/af_vsock.c
++++ b/net/vmw_vsock/af_vsock.c
+@@ -234,7 +234,7 @@ static DEFINE_MUTEX(vsock_register_mutex);
+ 
+ /* XXX This can probably be implemented in a better way. */
+ #define VSOCK_CONN_HASH(src, dst)				\
+-	(((src)->svm_cid ^ (dst)->svm_port) % VSOCK_HASH_SIZE)
++	(((src)->svm_cid ^ (src)->svm_port ^ (dst)->svm_port) % VSOCK_HASH_SIZE)
+ #define vsock_connected_sockets(src, dst)		\
+ 	(&vsock_connected_table[VSOCK_CONN_HASH(src, dst)])
+ #define vsock_connected_sockets_vsk(vsk)				\

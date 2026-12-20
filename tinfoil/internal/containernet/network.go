@@ -13,6 +13,9 @@ const (
 	// SyntheticCIDR holds the addresses an allowlist's hosts file gives its entries.
 	SyntheticCIDR = "198.18.0.0/15"
 
+	// PolicyAliasCIDR holds the TCP aliases the host binds to deployment peers; open networks reach it.
+	PolicyAliasCIDR = "10.254.0.0/24"
+
 	LoopbackCIDR = "127.0.0.0/8"
 
 	// PrimaryResolver and SecondaryResolver are the measured resolvers an open network reaches over UDP.

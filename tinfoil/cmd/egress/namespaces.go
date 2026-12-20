@@ -107,7 +107,7 @@ func (n *namespace) stream(r *relay, conn net.Conn) {
 	}
 	switch n.link.Egress {
 	case "open":
-		if !public(destination.Addr()) {
+		if !public(destination.Addr()) && !netip.MustParsePrefix(containernet.PolicyAliasCIDR).Contains(destination.Addr()) {
 			conn.Close()
 			return
 		}

@@ -57,6 +57,7 @@ let
       ./patches/kernel-secure-tsc-frequency.patch
       ./patches/kernel-vsock-rx-batching.patch
       ./patches/kernel-vsock-hash-peer-port.patch
+      ./patches/kernel-vsock-shared-rx-ring.patch
     ];
   };
 

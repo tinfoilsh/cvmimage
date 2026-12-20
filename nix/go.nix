@@ -36,7 +36,7 @@ let
   common = {
     version = "0";
     src = pkgs.lib.cleanSource ../tinfoil;
-    vendorHash = "sha256-y2xzjNU9PukvdByM2d2aJRvKcJ4/soEwWPe3U1B6HG4=";
+    vendorHash = "sha256-sbvF6Uto7tJ03dDzMMEP3o9UI/buFzycnUn9Feogkks=";
     ldflags = [
       "-s"
       "-w"
@@ -76,8 +76,22 @@ let
         mv "$out/bin/$command" "$out/bin/tinfoil-$command"
       done
       mv "$out/bin/volumeworker" "$out/bin/tinfoil-volume-worker"
+      install -m 0755 ${netns}/bin/netns "$out/bin/tinfoil-netns"
     '';
   };
+
+  # Static, since it runs inside each container's image.
+  netns = buildGoModule (
+    common
+    // {
+      pname = "tinfoil-netns";
+      subPackages = [ "cmd/netns" ];
+      tags = [ ];
+      env = commonEnv // {
+        CGO_ENABLED = "0";
+      };
+    }
+  );
 
   debugPID1 = buildCgoCommand {
     pname = "tinfoil-debug-pid1";

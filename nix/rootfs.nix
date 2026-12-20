@@ -47,7 +47,6 @@ let
     "usr/sbin/ldconfig"
     "usr/sbin/mke2fs"
     "usr/sbin/mkfs.ext4"
-    "usr/sbin/nft"
   ];
 
   # The measured host owns CUDA, CDI, attestation, and fabric operation only.
@@ -111,9 +110,7 @@ let
     { source = ../image/rootfs/etc/nvidia-container-runtime/config.toml; target = "etc/nvidia-container-runtime/config.toml"; mode = "0644"; }
   ];
 
-  repositoryReplacements = [
-    { source = ../image/rootfs/etc/nftables.conf; target = "etc/nftables.conf"; mode = "0644"; }
-  ] ++ pkgs.lib.optionals gpuSupport [
+  repositoryReplacements = pkgs.lib.optionals gpuSupport [
     { source = ../image/rootfs/usr/share/nvidia/nvswitch/fabricmanager.cfg; target = "usr/share/nvidia/nvswitch/fabricmanager.cfg"; mode = "0644"; }
   ];
 
@@ -201,7 +198,7 @@ let
       install_new 0755 "$docker/$command" "$root/usr/bin/$command"
     done
 
-    for command in boot containers egress pid1 shim time volume-worker; do
+    for command in boot containers egress netns pid1 shim time volume-worker; do
       install_new 0755 ${runtimeGo}/bin/tinfoil-$command \
         "$root/usr/bin/tinfoil-$command"
     done

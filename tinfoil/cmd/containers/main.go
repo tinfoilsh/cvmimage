@@ -18,8 +18,9 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
+	"tinfoil/internal/containernet"
 	"tinfoil/internal/containers"
-	"tinfoil/internal/firewall"
+	"tinfoil/internal/egress"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/secretstore"
 )
@@ -116,6 +117,12 @@ func run(ctx context.Context, invocation invocation) error {
 	go serveLifecycle(lifecycle)
 	runtimeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	egress.Install()
+	installed, err := loadRuntimeConfig(boot.RuntimeConfigPath, debug)
+	if err != nil {
+		return fmt.Errorf("reading installed config: %w", err)
+	}
+	go containers.KeepRelayRegistered(runtimeCtx, installed)
 	manager := &manager{
 		ctx:            runtimeCtx,
 		debug:          debug,
@@ -269,6 +276,16 @@ func (m *manager) boot(override []byte) (result error) {
 			return errors.New("debug config must retain tinfoil-debug-toolbox")
 		}
 		preserved[runtimeconfig.ReservedDebugContainerName] = true
+		// Every update rebuilds the links, and a kept container cannot be moved onto them.
+		for _, declared := range []*runtimeconfig.Config{previous, config} {
+			links, err := containernet.Links(declared)
+			if err != nil {
+				return err
+			}
+			if _, linked := links[runtimeconfig.ReservedDebugContainerName]; linked {
+				return fmt.Errorf("%s has a network link, so it cannot be kept across an update", runtimeconfig.ReservedDebugContainerName)
+			}
+		}
 	}
 	frozenEgress, err := freezeFromPIDFile(boot.EgressPIDPath)
 	if err != nil {
@@ -295,19 +312,12 @@ func (m *manager) boot(override []byte) (result error) {
 		return err
 	}
 	start := time.Now()
-	if err := firewall.ApplyInbound(config.CVMNetwork.InboundPorts); err != nil {
-		tracker.Record(boot.StageFirewall, boot.StatusFailed, time.Since(start), err.Error())
-		return err
-	}
-	if err := containers.PrepareNetworks(m.ctx, config, m.debug); err != nil {
-		tracker.Record(boot.StageFirewall, boot.StatusFailed, time.Since(start), err.Error())
-		return fmt.Errorf("preparing container networks: %w", err)
-	}
-	tracker.Record(boot.StageFirewall, boot.StatusOK, time.Since(start), "")
 	if err := restartFrozenFromPIDFile(m.ctx, boot.EgressPIDPath, frozenEgress); err != nil {
+		tracker.Record(boot.StageFirewall, boot.StatusFailed, time.Since(start), err.Error())
 		return fmt.Errorf("restarting egress policy: %w", err)
 	}
 	frozenEgress = nil
+	tracker.Record(boot.StageFirewall, boot.StatusOK, time.Since(start), "")
 	if err := containers.LaunchAndWaitHealthyExcept(m.ctx, tracker, config, external, secretValues, m.debug, preserved); err != nil {
 		return err
 	}

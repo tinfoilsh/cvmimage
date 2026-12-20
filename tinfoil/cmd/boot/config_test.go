@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	shimconfig "tinfoil/internal/config"
 	"tinfoil/internal/configtest"
 	"tinfoil/internal/runtimeconfig"
 )
@@ -46,76 +45,6 @@ func TestValidateModelCount(t *testing.T) {
 	}
 }
 
-func TestValidateExternalNetwork(t *testing.T) {
-	valid := shimconfig.ExternalNetworkConfig{
-		Address: "100.64.0.42/20",
-		Gateway: "100.64.0.1",
-	}
-	if err := validateExternalNetwork(&valid); err != nil {
-		t.Fatalf("valid network rejected: %v", err)
-	}
-
-	for name, mutate := range map[string]func(*shimconfig.ExternalNetworkConfig){
-		"IPv6": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Address, c.Gateway = "2001:db8::2/64", "2001:db8::1"
-		},
-		"mapped IPv6": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Address, c.Gateway = "::ffff:100.64.0.42/120", "::ffff:100.64.0.1"
-		},
-		"missing prefix": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Address = "100.64.0.42"
-		},
-		"point-to-point prefix": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Address, c.Gateway = "192.0.2.0/31", "192.0.2.1"
-		},
-		"host prefix": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Address, c.Gateway = "192.0.2.1/32", "192.0.2.1"
-		},
-		"alias gateway": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Address, c.Gateway = "10.254.0.2/24", "10.254.0.1"
-		},
-		"alias guest": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Address, c.Gateway = "10.254.0.254/30", "10.254.0.253"
-		},
-		"alias in subnet": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Address, c.Gateway = "10.254.1.2/23", "10.254.1.1"
-		},
-		"subnet within upper alias range": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Address, c.Gateway = "10.254.0.130/25", "10.254.0.129"
-		},
-		"alias in broad subnet": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Address, c.Gateway = "100.64.0.2/0", "100.64.0.1"
-		},
-		"subnet":    func(c *shimconfig.ExternalNetworkConfig) { c.Gateway = "192.0.2.1" },
-		"network":   func(c *shimconfig.ExternalNetworkConfig) { c.Address = "100.64.0.0/20" },
-		"broadcast": func(c *shimconfig.ExternalNetworkConfig) { c.Address = "100.64.15.255/20" },
-		"gateway":   func(c *shimconfig.ExternalNetworkConfig) { c.Address = "100.64.0.1/20" },
-		"gateway network": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Gateway = "100.64.0.0"
-		},
-		"gateway broadcast": func(c *shimconfig.ExternalNetworkConfig) {
-			c.Gateway = "100.64.15.255"
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			config := valid
-			mutate(&config)
-			if err := validateExternalNetwork(&config); err == nil {
-				t.Fatalf("invalid network accepted: %+v", config)
-			}
-		})
-	}
-	if err := validateExternalNetwork(nil); err == nil {
-		t.Fatal("missing external network accepted")
-	}
-	for _, address := range []string{"10.253.255.2/24", "10.254.1.2/24"} {
-		config := shimconfig.ExternalNetworkConfig{Address: address, Gateway: strings.Replace(address, ".2/24", ".1", 1)}
-		if err := validateExternalNetwork(&config); err != nil {
-			t.Fatalf("non-overlapping neighboring subnet rejected: %v", err)
-		}
-	}
-}
-
 func TestDecodeExternalConfigRequiresStrictNetwork(t *testing.T) {
 	const valid = `{"network":{"address":"100.64.0.42/20","gateway":"100.64.0.1"},"secrets":{"API_KEY":"secret"}}`
 	if _, err := decodeExternalConfig([]byte(valid)); err != nil {
@@ -129,17 +58,6 @@ func TestDecodeExternalConfigRequiresStrictNetwork(t *testing.T) {
 	obsolete := strings.Replace(valid, `"address":`, `"version":1,"address":`, 1)
 	if _, err := decodeExternalConfig([]byte(obsolete)); err == nil {
 		t.Fatal("decodeExternalConfig accepted the obsolete versioned schema")
-	}
-	for name, document := range map[string]string{
-		"missing": `{"secrets":{}}`,
-		"null":    `{"network":null}`,
-		"empty":   `{"network":{}}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := decodeExternalConfig([]byte(document)); err == nil {
-				t.Fatalf("decodeExternalConfig accepted %s network", name)
-			}
-		})
 	}
 }
 

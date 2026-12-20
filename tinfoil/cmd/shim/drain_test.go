@@ -46,7 +46,7 @@ func startShutdownServer(t *testing.T, handler http.Handler, policy *shimconfig.
 	srv := &http.Server{Addr: addr, Handler: handler,
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
 	done := make(chan error, 1)
-	go func() { done <- serveUntilShutdown(ctx, srv) }()
+	go func() { done <- serveUntilShutdown(ctx, srv, nil) }()
 	t.Cleanup(func() { cancel(); srv.Close() })
 
 	// Wait for both guests to accept TLS before testing cutover. Application

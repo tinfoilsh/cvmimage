@@ -1,13 +1,6 @@
 package main
 
-import (
-	"testing"
-
-	"tinfoil/internal/containernet"
-)
-
-func TestResolveUpstreamHostUsesPinnedShimAddress(t *testing.T) {
-	if got := resolveUpstreamHost("ignored"); got != containernet.ShimUpstreamIP {
-		t.Fatalf("resolveUpstreamHost() = %q, want %q", got, containernet.ShimUpstreamIP)
-	}
+// Tests reach their upstreams over TCP in place of a portal.
+func loopback(address string) portal {
+	return portal{network: "tcp", address: address}
 }

@@ -15,17 +15,9 @@ The measured daemon policy includes these mode `0644` files:
   runtime path, including CRI/sandbox, transfer/image-verifier, tracing,
   restart-monitor, and unused snapshotter plugins. It places mutable daemon
   state below the private ramdisk and is installed only by the additive rootfs.
-- `/etc/docker/daemon.json` disables inter-container communication and the
-  userland proxy, uses Docker's nftables backend, enables no-new-privileges and
-  the containerd snapshotter, and registers only the pinned NVIDIA runtime by
-  absolute path.
-- `/etc/nftables.conf` installs the fail-closed input and forward baseline and
-  declares the fixed `http01`, `inbound`, `container_input`, and
-  `container_forward` chains. The measured baseline only jumps to them;
-  `tinfoil-boot` populates the HTTP-01 chain and `tinfoil-containers`
-  populates the inbound and container chains after creating the fixed
-  container bridge. The fixed external address and gateway contract has no
-  DHCP allowance.
+- `/etc/docker/daemon.json` disables Docker's bridge, firewall rules and IP
+  forwarding, enables no-new-privileges and the containerd snapshotter, and
+  registers only the pinned NVIDIA runtime by absolute path.
 - `/etc/nvidia-container-runtime/config.toml` prevents runtime module loading,
   exposes only compute and utility capabilities, invokes only the pinned
   `runc` path, consumes only `/var/run/cdi` specifications, and rejects
@@ -94,17 +86,18 @@ An administrator container also gets the CVM's lifecycle socket at
 the ASCII byte `s` shuts the CVM down the way the host's shutdown request does.
 The response is plain `ok`, `rejected`, or `failed`.
 
-Admin containers use declared bridge `networks` and `ports` like ordinary
+Admin containers use declared `networks` and `ports` like ordinary
 workloads. An `egress: open` network provides Internet access; published ports
-remain loopback-only and reachable through the shim's authenticated, attested
-CONNECT tunnel. The one exception is direct SSH: publishing guest port 22 and
-setting `cvm-network.inbound-ports: [22]` binds that mapping on the guest
-interface and admits its DNAT traffic through the firewall. This works for
-ordinary containers too, without changing their user or privileges. For example,
+are reachable only through the shim's authenticated, attested CONNECT tunnel.
+The one exception is direct SSH: publishing guest port 22 and setting
+`cvm-network.inbound-ports: [22]` has `tinfoil-egress` take that port from the
+host and pass it to the container. This works for ordinary containers too,
+without changing their user or privileges or needing a network. For example,
 `ports: ["22:2223"]` exposes a non-root SSH server on container port 2223.
-The debug toolbox keeps port 2222 and suppresses this exception. Images may run
-an inner Docker daemon: nested containers use its own bridges/NAT and Unix
-socket, so `docker ps` does not show the SSH wrapper. Guest network rules are
+The debug toolbox shares the CVM's namespace, keeps port 2222 and suppresses
+this exception. Images may run an inner Docker daemon with its own Unix socket,
+so `docker ps` does not show the SSH wrapper; the kernel has no bridge or
+netfilter, so its containers use host or no networking. Guest network rules are
 not a security boundary against the CVM administrator.
 
 Persistence is unchanged: Docker's writable layers, downloaded images, and
@@ -152,25 +145,50 @@ keys to it, and bind SSH authorization to an owner-controlled source.
 
 ## Ordinary workloads
 
-Container egress permits TCP to the reserved virtual-peer range `10.254.0.0/24`
-on open networks; allowlisted networks require each destination to be listed.
-Closed networks and other private destinations stay blocked. Guest subnets may
-not overlap the range, and alias traffic cannot terminate at CVM services or use
-in-guest DNAT. The outer host must enforce bindings and block unbound aliases
-and host-local delivery. The CVM cannot verify external NAT destinations, so
-peer authentication remains required.
+The CVM has no network device. Its vsock transport is the only path to the
+host, and only `tinfoil-egress`, the relay, opens vsock sockets: PID 1 hands the
+shim its listener for port 443, Docker's own seccomp profile and the policy of
+`containerd` and `dockerd` refuse `AF_VSOCK`, and every network namespace
+created after boot has no vsock transport (`net/vsock/child_ns_mode=local`).
+The CVM's own services reach their fixed endpoints through the relay's Unix
+socket, and `dockerd` and `containerd` through its CONNECT listener on
+`127.0.0.1:3128`, which also admits any name on port 443 for image pulls.
 
-A container may publish TCP ports with `ports: ["<host>:<container>"]`, which
-requires an attached network for Docker to translate onto, a host port no other
-container claims, and one the CVM does not listen on itself (443, 80, and the
-debug toolbox's 2222). The measurement says nothing about the published service's
-own integrity or confidentiality; keeping it free of runtime vulnerabilities
-is the deployer's job.
+A container that joins a network, publishes a port, or is the shim's upstream
+gets a network namespace of its own, held by a placeholder container,
+`<name>.netns`, that holds no capabilities and runs `tinfoil-netns`. The
+namespace's loopback device carries the container's address and a portal
+address from a fixed `/30` in `172.16.0.0/16`, and one veth pair links it
+directly to each container it shares a declared network with; the hosts file
+names those peers. The shim and the relay reach a container's port through a
+Unix socket the placeholder serves, which connects from the portal address.
 
-A container resolves names outside the CVM only when one of its networks has
-`egress: allowlist` or `egress: open`. With only closed networks, including the
-implicit shim channel, it still resolves the containers that share its
-networks, and every other lookup fails immediately without leaving the CVM.
+A container whose networks are all closed reaches its peers and nothing else.
+On an `egress: allowlist` network the hosts file maps each listed host to an
+address in `198.18.0.0/15`, and no resolver answers. A socket-lookup program
+hands each flow that leaves the container's loopback device for an address
+outside `127.0.0.0/8` and `172.16.0.0/12` to the relay, which reads its
+destination from the accepted socket and refuses any destination not listed.
+For a bare host or `tls://host:port` entry, the relay makes the TLS 1.3
+connection itself, verifies the host's certificate against the image's roots,
+and answers the container with a certificate from a CA it creates when it
+starts; the CA's key never leaves the relay, and its certificate is
+constrained to the listed hosts. Those containers find the CA beside the
+image's roots at `/run/tinfoil/egress-ca/ca-bundle.pem`, also named by
+`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and
+`NODE_EXTRA_CA_CERTS`. `tcp://` and `udp://` entries pass through unchanged.
+On an `egress: open` network the relay carries TCP and UDP to any public IPv4
+address, and DNS is an ordinary UDP flow to `1.1.1.1` and `1.0.0.1`.
+
+A container may publish ports with `ports: ["<host>:<container>"]`, or
+`"<host>:<container>/udp"`, which requires a host port no other container
+claims and one the CVM does not listen on itself (443, 80, and the debug
+toolbox's 2222). `cvm-network.inbound-ports` lists the ports the host
+forwards, a number for TCP and `"<port>/udp"` for UDP; the relay passes a TCP
+stream to the publishing container's portal and gives each UDP client a socket
+bound to the client's address. The measurement says nothing about the published
+service's own integrity or confidentiality; keeping it free of runtime
+vulnerabilities is the deployer's job.
 
 Every container image must be an OCI reference containing an immutable digest,
 including in measured debug mode. The container manager pulls that exact

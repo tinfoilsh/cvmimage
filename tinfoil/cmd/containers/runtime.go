@@ -14,7 +14,6 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
-	"tinfoil/internal/egress"
 	"tinfoil/internal/runtimeconfig"
 )
 
@@ -55,20 +54,7 @@ func writeRuntimeArtifacts(config *runtimeconfig.Config, source []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(boot.ShimConfigPath, shimSettings, 0o644); err != nil {
-		return err
-	}
-	allowlists := map[string][]string{}
-	for name, network := range config.Networks {
-		if network != nil && network.Egress == "allowlist" {
-			allowlists[name] = network.Allow
-		}
-	}
-	data, err := egress.Encode(allowlists)
-	if err != nil {
-		return err
-	}
-	return atomicWrite(boot.EgressConfigPath, data, 0o600)
+	return atomicWrite(boot.ShimConfigPath, shimSettings, 0o644)
 }
 
 func restartRuntimeServices(ctx context.Context) error {

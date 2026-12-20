@@ -48,6 +48,8 @@ var (
 
 type ChallengeMode string
 
+const challengeSocketMode = 0o666
+
 type CertManager struct {
 	config         *lego.Config
 	client         *lego.Client
@@ -61,6 +63,7 @@ func NewCertManager(
 	email, cacheDir, caDir string,
 	challengeMode ChallengeMode,
 	port int,
+	httpChallengeSocket string,
 	privateKey *ecdsa.PrivateKey,
 	cloudflareAuthToken, cloudflareZoneToken string,
 ) (*CertManager, error) {
@@ -96,9 +99,9 @@ func NewCertManager(
 			return nil, fmt.Errorf("failed to set TLS-ALPN-01 provider: %w", err)
 		}
 	case ChallengeModeHTTP01:
-		// HTTP-01 challenge server listens on the same port as the main HTTPS server.
+		// The relay carries the host's port 80 to this socket.
 		if err := client.Challenge.SetHTTP01Provider(
-			http01.NewProviderServer("", fmt.Sprintf("%d", port)),
+			http01.NewUnixProviderServer(httpChallengeSocket, challengeSocketMode),
 		); err != nil {
 			return nil, fmt.Errorf("failed to set HTTP-01 provider: %w", err)
 		}

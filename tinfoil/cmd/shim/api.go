@@ -188,18 +188,19 @@ func NewShimServer(
 	collateralSource collateralSource,
 	config *config.Config,
 	externalConfig *config.ExternalConfig,
-	upstreamAddr string,
-	tunnelTargets map[string]bool,
+	upstream portal,
+	tunnelTargets map[string]portal,
 ) http.Handler {
 	ehbpMiddleware := ehbpIdentity.Middleware()
 	mux := http.NewServeMux()
 
 	proxy := httputil.ReverseProxy{
+		Transport: upstreamTransport(upstream),
 		Director: func(req *http.Request) {
 			originalHost := req.Host
 
 			req.URL.Scheme = "http"
-			req.URL.Host = upstreamAddr
+			req.URL.Host = "localhost"
 			req.Header.Set("Host", "localhost")
 			req.Host = "localhost"
 			req.Header.Del(ehbpProtocol.EncapsulatedKeyHeader)

@@ -1,18 +1,22 @@
+// Command tinfoil-egress is the relay, the only process that opens vsock sockets to the host.
 package main
 
 import (
 	"context"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
 
-	"tinfoil/internal/egress"
+	"tinfoil/internal/boot"
 )
 
-type egressRunner interface {
-	Configured() bool
-	Run(context.Context, func(error))
+const egressDirMode = 0o700
+
+type relay struct {
+	policy    *policy
+	authority *authority
 }
 
 func init() {
@@ -29,27 +33,59 @@ func main() {
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	return runWith(ctx, func() (egressRunner, error) {
-		return egress.Load()
-	})
-}
-
-func runWith(ctx context.Context, load func() (egressRunner, error)) error {
-	engine, err := load()
+	loaded, err := loadPolicy()
 	if err != nil {
 		return err
 	}
-	if !engine.Configured() {
-		log.Println("no allowlist networks configured, waiting for restart")
-		<-ctx.Done()
-		log.Println("shutting down")
-		return nil
+	r := &relay{policy: loaded}
+	if len(loaded.authenticated) > 0 {
+		if r.authority, err = newAuthority(loaded.authenticated); err != nil {
+			return err
+		}
+		if err := r.authority.writeBundle(); err != nil {
+			return err
+		}
 	}
-	// Boot owns the readiness-gating initial population. This service only
-	// refreshes the already-populated sets at the fixed engine interval.
-	engine.Run(ctx, func(err error) {
-		log.Printf("refresh failed: %v", err)
-	})
-	log.Println("shutting down")
+	if err := os.MkdirAll(boot.EgressDir, egressDirMode); err != nil {
+		return err
+	}
+	cvm, err := listenUnix("unix", boot.EgressSocket)
+	if err != nil {
+		return err
+	}
+	defer cvm.Close()
+	go serveConnect(cvm, fixedEndpoint)
+	pulls, err := net.Listen("tcp4", boot.EgressProxyAddress)
+	if err != nil {
+		return err
+	}
+	defer pulls.Close()
+	go serveConnect(pulls, pullEndpoint)
+	registrations, err := listenUnix("unixpacket", boot.EgressRegisterSocket)
+	if err != nil {
+		return err
+	}
+	defer registrations.Close()
+	go r.serveRegistrations(registrations.(*net.UnixListener))
+	if err := serveInboundStreams(boot.HTTPChallengePort, inboundTarget{network: "unix", address: boot.HTTPChallengeSocket}); err != nil {
+		return err
+	}
+	for port, target := range loaded.inboundTCP {
+		if err := serveInboundStreams(uint32(port), target); err != nil {
+			return err
+		}
+	}
+	for port, target := range loaded.inboundUDP {
+		if err := serveInboundDatagrams(uint32(port), target); err != nil {
+			return err
+		}
+	}
+	log.Printf("relaying %d container namespaces, %d inbound TCP and %d inbound UDP ports", len(loaded.namespaces), len(loaded.inboundTCP), len(loaded.inboundUDP))
+	<-ctx.Done()
 	return nil
+}
+
+func listenUnix(network, path string) (net.Listener, error) {
+	_ = os.Remove(path)
+	return net.Listen(network, path)
 }

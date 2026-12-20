@@ -29,7 +29,6 @@ import (
 const (
 	containerdReadyLimit = 30 * time.Second
 	dockerReadyLimit     = 60 * time.Second
-	shimReadyLimit       = 30 * time.Second
 	oneShotStopGrace     = 2 * time.Second
 	serviceTermGrace     = 10 * time.Second
 	serviceKillGrace     = 5 * time.Second
@@ -114,6 +113,7 @@ type lifecycleDeps struct {
 	sysctls          func(pidruntime.LogFunc) error
 	ramdisk          func(pidruntime.LogFunc) error
 	localAttestation func() (*os.File, error)
+	shimListener     *os.File
 	limits           func() error
 	syslog           func(context.Context)
 	exists           func(string) (bool, error)
@@ -123,6 +123,11 @@ type lifecycleDeps struct {
 }
 
 func run(parent context.Context) (result error) {
+	shimListener, err := newShimListener(boot.ShimListenPort)
+	if err != nil {
+		return fmt.Errorf("shim listener: %w", err)
+	}
+	defer shimListener.Close()
 	readiness := newReadiness(requiredServiceNames(), setReady)
 	manager := supervisor.NewManager(initLogf)
 	services := supervisor.New(parent, manager, supervisor.Config{Observe: readiness.Update})
@@ -143,6 +148,7 @@ func run(parent context.Context) (result error) {
 		sysctls:          pidruntime.ApplySysctls,
 		ramdisk:          pidruntime.SetupRamdisk,
 		localAttestation: func() (*os.File, error) { return newLocalAttestationSocket(boot.AttestationSocket) },
+		shimListener:     shimListener,
 		limits:           hardening.ApplyRuntimeLimits,
 		syslog:           startOptionalSyslogSink,
 		exists:           pathExists,
@@ -150,7 +156,7 @@ func run(parent context.Context) (result error) {
 		kill:             serviceKillGrace,
 	}
 	deps.reportFailure = func(ctx context.Context, failure error) error {
-		return reportFailure(ctx, manager, failure)
+		return reportFailure(ctx, manager, failure, shimListener)
 	}
 	return runLifecycle(parent, deps, readiness)
 }
@@ -158,12 +164,12 @@ func run(parent context.Context) (result error) {
 // reportFailure seals the boot failure once every state writer has stopped and
 // serves it read-only until shutdown. No attestation listener is passed: the
 // workloads are gone, so only the host polls this shim over TLS.
-func reportFailure(ctx context.Context, manager *supervisor.Manager, failure error) error {
+func reportFailure(ctx context.Context, manager *supervisor.Manager, failure error, shimListener *os.File) error {
 	initLogf("boot failed: %v; retaining boot status after cleanup", failure)
 	if err := boot.CompleteFailure(failure.Error()); err != nil {
 		return fmt.Errorf("sealing boot failure: %w", err)
 	}
-	return serveBootFailure(ctx, supervisor.New(ctx, manager, supervisor.Config{}), nil, serviceTermGrace, serviceKillGrace)
+	return serveBootFailure(ctx, supervisor.New(ctx, manager, supervisor.Config{}), nil, shimListener, serviceTermGrace, serviceKillGrace)
 }
 
 // serveBootFailure runs the status-only shim under its own supervisor so
@@ -173,6 +179,7 @@ func serveBootFailure(
 	parent context.Context,
 	services serviceControl,
 	attestationSocket *os.File,
+	shimListener *os.File,
 	term, kill time.Duration,
 ) (result error) {
 	defer func() {
@@ -183,7 +190,7 @@ func serveBootFailure(
 			result = errors.Join(result, drainErr)
 		}
 	}()
-	if err := services.Start(parent, shimService(attestationSocket, true)); err != nil {
+	if err := services.Start(parent, shimService(attestationSocket, shimListener, true)); err != nil {
 		return err
 	}
 	<-parent.Done()
@@ -267,22 +274,26 @@ func runLifecycle(parent context.Context, deps lifecycleDeps, readiness *readine
 	if err := deps.lockModules(); err != nil {
 		return fmt.Errorf("lock kernel modules: %w", err)
 	}
-	if err := deps.oneShot(bootCtx, command("nftables", "/usr/sbin/nft", "-f", "/etc/nftables.conf")); err != nil {
-		return err
-	}
 	deps.syslog(runtimeCtx)
 
 	if err := deps.services.Start(bootCtx, supervisor.Service{
+		Name: egressName, Restart: true,
+		Command: hardenedCommand(hardening.ServiceEgress, boot.EgressBinary),
+		PIDFile: boot.EgressPIDPath,
+	}); err != nil {
+		return err
+	}
+	if err := deps.services.Start(bootCtx, supervisor.Service{
 		Name: containerdName, Required: true, Restart: true,
-		Command: hardenedCommand(hardening.ServiceContainerd, "/usr/bin/containerd"),
+		Command: withEgressProxy(hardenedCommand(hardening.ServiceContainerd, "/usr/bin/containerd")),
 		Ready:   endpointReady("unix", containerdSocket, containerdReadyLimit),
 	}); err != nil {
 		return err
 	}
 	if err := deps.services.Start(bootCtx, supervisor.Service{
 		Name: dockerName, Required: true, Restart: true,
-		Command: hardenedCommand(hardening.ServiceDocker, "/usr/bin/dockerd",
-			"-H", "unix://"+dockerSocket, "--containerd="+containerdSocket),
+		Command: withEgressProxy(hardenedCommand(hardening.ServiceDocker, "/usr/bin/dockerd",
+			"-H", "unix://"+dockerSocket, "--containerd="+containerdSocket)),
 		Ready: endpointReady("unix", dockerSocket, dockerReadyLimit),
 	}); err != nil {
 		return err
@@ -293,7 +304,7 @@ func runLifecycle(parent context.Context, deps lifecycleDeps, readiness *readine
 	if err != nil {
 		return fmt.Errorf("local attestation socket: %w", err)
 	}
-	if err := deps.services.Start(bootCtx, shimService(localAttestationSocket, false)); err != nil {
+	if err := deps.services.Start(bootCtx, shimService(localAttestationSocket, deps.shimListener, false)); err != nil {
 		return err
 	}
 	bootCommand := hardenedCommand(hardening.ServiceBoot, boot.BootBinary)
@@ -321,13 +332,6 @@ func runLifecycle(parent context.Context, deps lifecycleDeps, readiness *readine
 		return err
 	}
 	if err := deps.services.Start(bootCtx, supervisor.Service{
-		Name: egressName, Restart: true,
-		Command: hardenedCommand(hardening.ServiceEgress, boot.EgressBinary),
-		PIDFile: boot.EgressPIDPath,
-	}); err != nil {
-		return err
-	}
-	if err := deps.services.Start(bootCtx, supervisor.Service{
 		Name: timeName, Restart: true,
 		Command: hardenedCommand(hardening.ServiceTime, boot.TimeBinary),
 	}); err != nil {
@@ -349,13 +353,25 @@ func withSecretHandoff(command supervisor.Command, handoff *os.File) supervisor.
 	return command
 }
 
+// withEgressProxy sends a daemon's HTTP connections, image pulls among them, through the relay.
+func withEgressProxy(command supervisor.Command) supervisor.Command {
+	proxy := "http://" + boot.EgressProxyAddress
+	command.Env = append(command.Env, "HTTPS_PROXY="+proxy, "HTTP_PROXY="+proxy)
+	return command
+}
+
 // shimService builds the shim service spec shared by normal boot and the
 // post-failure status reporter. statusOnly sets the shim's --status-only flag.
-func shimService(attestationSocket *os.File, statusOnly bool) supervisor.Service {
+// PID 1 holds the listener, so there is no readiness to probe.
+func shimService(attestationSocket, listener *os.File, statusOnly bool) supervisor.Service {
 	shimCommand := hardenedCommand(hardening.ServiceShim, boot.ShimBinary)
 	if attestationSocket != nil {
 		shimFD := shimCommand.AddExtraFile(attestationSocket)
 		shimCommand.Args = append(shimCommand.Args, fmt.Sprintf("--attestation-fd=%d", shimFD))
+	}
+	if listener != nil {
+		listenerFD := shimCommand.AddExtraFile(listener)
+		shimCommand.Args = append(shimCommand.Args, fmt.Sprintf("--listen-fd=%d", listenerFD))
 	}
 	if statusOnly {
 		shimCommand.Args = append(shimCommand.Args, "--status-only")
@@ -364,7 +380,6 @@ func shimService(attestationSocket *os.File, statusOnly bool) supervisor.Service
 		Name: shimName, Required: true, Restart: true,
 		DrainUntilExit: true,
 		Command:        shimCommand,
-		Ready:          endpointReady("tcp", "127.0.0.1:443", shimReadyLimit),
 		PIDFile:        boot.ShimPIDPath,
 	}
 }

@@ -102,7 +102,7 @@ func NewClient(relay string, authorities []Authority) (*Client, error) {
 		return nil, fmt.Errorf("fewer than %d timestamp authorities are pinned", RequiredAuthorities)
 	}
 	return &Client{relay: strings.TrimRight(relay, "/") + relayPath, authorities: authorities, http: &http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		Transport: &http.Transport{DialContext: http.DefaultTransport.(*http.Transport).DialContext, TLSClientConfig: &tls.Config{
 			// The initial date is untrusted, so the relay's certificate dates
 			// cannot be judged. Every timestamp is authenticated against the
 			// pinned authorities; the relay can only deny service.

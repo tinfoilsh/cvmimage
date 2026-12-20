@@ -212,13 +212,13 @@ func TestLifecycleOrdersLoopbackThenNVIDIABeforeContainerd(t *testing.T) {
 	loopback := slices.Index(events, "loopback")
 	bootstrap := slices.Index(events, "nvidia-bootstrap")
 	lock := slices.Index(events, "module-lock")
-	nftables := slices.Index(events, "nftables")
+	egress := slices.Index(events, egressName)
 	containerd := slices.Index(events, containerdName)
 	docker := slices.Index(events, dockerName)
 	containers := slices.Index(events, containersName)
 	shim := slices.Index(events, shimName)
 	boot := slices.Index(events, string(hardening.ServiceBoot))
-	if filesystems < 0 || console != filesystems+1 || loopback != console+1 || bootstrap != loopback+1 || lock != bootstrap+1 || nftables != lock+1 || containerd <= nftables || docker <= containerd || shim <= docker || boot <= shim || containers <= boot {
+	if filesystems < 0 || console != filesystems+1 || loopback != console+1 || bootstrap != loopback+1 || lock != bootstrap+1 || egress <= lock || containerd <= egress || docker <= containerd || shim <= docker || boot <= shim || containers <= boot {
 		t.Fatalf("startup events = %v", events)
 	}
 }
@@ -238,11 +238,6 @@ func TestModuleLockFailureStopsBootBeforeServices(t *testing.T) {
 	err := runLifecycle(context.Background(), harness.deps, harness.readiness)
 	if !errors.Is(err, lockErr) {
 		t.Fatalf("runLifecycle error = %v, want module lock failure", err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if slices.Contains(events, "nftables") {
-		t.Fatalf("nftables ran despite module lock failure: %v", events)
 	}
 	if len(harness.services.started) != 0 {
 		t.Fatalf("services started despite module lock failure: %v", harness.services.started)
@@ -351,11 +346,14 @@ func TestStartupFailureDrainsStartedServices(t *testing.T) {
 		result <- runLifecycle(context.Background(), harness.deps, harness.readiness)
 	}()
 
-	if got := receiveTest(t, harness.services.startedCh); got != containerdName {
+	if got := receiveTest(t, harness.services.startedCh); got != egressName {
 		t.Fatalf("first service = %s", got)
 	}
-	if got := receiveTest(t, harness.services.startedCh); got != dockerName {
+	if got := receiveTest(t, harness.services.startedCh); got != containerdName {
 		t.Fatalf("second service = %s", got)
+	}
+	if got := receiveTest(t, harness.services.startedCh); got != dockerName {
+		t.Fatalf("third service = %s", got)
 	}
 	groups := receiveTest(t, harness.services.drained)
 	if fmt.Sprint(groups) != fmt.Sprint(shutdownGroups()) {
@@ -380,7 +378,7 @@ func TestBootFailureReportsAfterCleanupUntilShutdown(t *testing.T) {
 	reporting := make(chan error, 1)
 	harness.deps.reportFailure = func(ctx context.Context, err error) error {
 		reporting <- err
-		return serveBootFailure(ctx, reporter, nil, 0, 0)
+		return serveBootFailure(ctx, reporter, nil, nil, 0, 0)
 	}
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -419,7 +417,7 @@ func TestBootFailureReportsAfterCleanupUntilShutdown(t *testing.T) {
 	default:
 	}
 	if slices.ContainsFunc(harness.services.started, func(service supervisor.Service) bool {
-		return service.Name == containersName || service.Name == egressName
+		return service.Name == containersName
 	}) {
 		t.Fatal("workloads started after model failure")
 	}

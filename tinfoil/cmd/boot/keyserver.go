@@ -161,6 +161,7 @@ func keyserverClient(cert tls.Certificate) *http.Client {
 			return http.ErrUseLastResponse
 		},
 		Transport: &http.Transport{
+			DialContext: http.DefaultTransport.(*http.Transport).DialContext,
 			TLSClientConfig: &tls.Config{
 				Certificates: []tls.Certificate{cert},
 				MinVersion:   tls.VersionTLS12,

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,34 +14,35 @@ import (
 func TestServicePoliciesAreExact(t *testing.T) {
 	want := map[Service]servicePolicy{
 		ServiceBoot: {
-			noNewPrivileges:   true,
-			boundCapabilities: []int{unix.CAP_SYS_ADMIN, unix.CAP_NET_ADMIN, unix.CAP_MKNOD, unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_FOWNER, unix.CAP_SYS_TIME},
-			deniedSyscalls:    kernelManagementSyscalls,
+			noNewPrivileges:      true,
+			boundCapabilities:    []int{unix.CAP_SYS_ADMIN, unix.CAP_MKNOD, unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_FOWNER, unix.CAP_SYS_TIME},
+			deniedSyscalls:       kernelManagementSyscalls,
+			allowedSocketDomains: []uint32{unix.AF_UNIX},
 		},
 		ServiceContainers: {
 			noNewPrivileges:      true,
-			boundCapabilities:    []int{unix.CAP_NET_ADMIN},
+			boundCapabilities:    []int{unix.CAP_NET_ADMIN, unix.CAP_BPF},
 			restrictFilesystems:  true,
-			deniedSyscalls:       restrictedServiceSyscalls,
+			deniedSyscalls:       slices.DeleteFunc(slices.Clone(restrictedServiceSyscalls), func(number uint32) bool { return number == unix.SYS_BPF }),
 			restrictNamespaceOps: true,
-			allowedSocketDomains: []uint32{unix.AF_UNIX, unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK},
+			allowedSocketDomains: []uint32{unix.AF_UNIX, unix.AF_NETLINK},
 		},
 		ServiceEgress: {
 			noNewPrivileges:      true,
-			boundCapabilities:    []int{unix.CAP_NET_ADMIN},
+			boundCapabilities:    []int{unix.CAP_NET_BIND_SERVICE},
 			restrictFilesystems:  true,
 			deniedSyscalls:       restrictedServiceSyscalls,
 			restrictNamespaceOps: true,
-			allowedSocketDomains: []uint32{unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK},
+			allowedSocketDomains: []uint32{unix.AF_UNIX, unix.AF_VSOCK, unix.AF_INET},
 		},
 		ServiceShim: {
 			noNewPrivileges:          true,
-			boundCapabilities:        []int{unix.CAP_NET_BIND_SERVICE},
+			boundCapabilities:        []int{},
 			restrictFilesystems:      true,
 			exposeAttestationDevices: true,
 			deniedSyscalls:           restrictedServiceSyscalls,
 			restrictNamespaceOps:     true,
-			allowedSocketDomains:     []uint32{unix.AF_INET, unix.AF_INET6},
+			allowedSocketDomains:     []uint32{unix.AF_UNIX},
 		},
 		ServiceTime: {
 			noNewPrivileges:      true,
@@ -48,7 +50,7 @@ func TestServicePoliciesAreExact(t *testing.T) {
 			restrictFilesystems:  true,
 			deniedSyscalls:       restrictedServiceSyscalls,
 			restrictNamespaceOps: true,
-			allowedSocketDomains: []uint32{unix.AF_INET, unix.AF_INET6},
+			allowedSocketDomains: []uint32{unix.AF_UNIX},
 		},
 		ServiceVolumes: {
 			noNewPrivileges: true,
@@ -60,8 +62,8 @@ func TestServicePoliciesAreExact(t *testing.T) {
 			restrictNamespaceOps: true,
 			allowedSocketDomains: []uint32{unix.AF_UNIX},
 		},
-		ServiceContainerd: {droppedCapabilities: []int{unix.CAP_SYS_TIME}},
-		ServiceDocker:     {droppedCapabilities: []int{unix.CAP_SYS_TIME}},
+		ServiceContainerd: {droppedCapabilities: []int{unix.CAP_SYS_TIME}, deniedSocketDomains: []uint32{unix.AF_VSOCK}},
+		ServiceDocker:     {droppedCapabilities: []int{unix.CAP_SYS_TIME}, deniedSocketDomains: []uint32{unix.AF_VSOCK}},
 	}
 	for service, wantPolicy := range want {
 		got, ok := policyFor(service)
@@ -116,11 +118,11 @@ func TestApplyServiceAppliesFilesystemsCapabilitiesAndSeccompInOrder(t *testing.
 		t.Fatalf("applyService: %v", err)
 	}
 
-	wantDropped := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13}
+	wantDropped := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13}
 	if !reflect.DeepEqual(kernel.dropped, wantDropped) {
 		t.Fatalf("dropped capabilities = %v, want %v", kernel.dropped, wantDropped)
 	}
-	wantData, err := packCapabilities([]int{unix.CAP_NET_ADMIN})
+	wantData, err := packCapabilities([]int{unix.CAP_NET_BIND_SERVICE})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +135,7 @@ func TestApplyServiceAppliesFilesystemsCapabilitiesAndSeccompInOrder(t *testing.
 	if got := kernel.calls[len(kernel.calls)-1]; got != "restrict-syscalls" {
 		t.Fatalf("last call = %q, want restrict-syscalls; all calls: %v", got, kernel.calls)
 	}
-	if want := []uint32{unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK}; !reflect.DeepEqual(kernel.socketDomains, want) {
+	if want := []uint32{unix.AF_UNIX, unix.AF_VSOCK, unix.AF_INET}; !reflect.DeepEqual(kernel.socketDomains, want) {
 		t.Fatalf("socket domains = %v, want %v", kernel.socketDomains, want)
 	}
 	if !reflect.DeepEqual(kernel.deniedSyscalls, restrictedServiceSyscalls) || !kernel.restrictNamespaceOps {
@@ -148,7 +150,7 @@ func TestContainerRuntimeLosesOnlyTheClockCapability(t *testing.T) {
 		if err := applyService(kernel, service); err != nil {
 			t.Fatalf("applyService(%s): %v", service, err)
 		}
-		if want := []string{fmt.Sprintf("drop:%d", clock)}; !reflect.DeepEqual(kernel.calls, want) {
+		if want := []string{fmt.Sprintf("drop:%d", clock), "restrict-syscalls"}; !reflect.DeepEqual(kernel.calls, want) {
 			t.Fatalf("%s policy made kernel calls %v, want %v", service, kernel.calls, want)
 		}
 		refused := errors.New("operation not permitted")
@@ -164,7 +166,7 @@ func TestApplyServiceBootUsesOnlyRequiredCapabilitiesAndKernelDenylist(t *testin
 	if err := applyService(kernel, ServiceBoot); err != nil {
 		t.Fatalf("applyService: %v", err)
 	}
-	wantData, err := packCapabilities([]int{unix.CAP_SYS_ADMIN, unix.CAP_NET_ADMIN, unix.CAP_MKNOD, unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_FOWNER, unix.CAP_SYS_TIME})
+	wantData, err := packCapabilities([]int{unix.CAP_SYS_ADMIN, unix.CAP_MKNOD, unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_FOWNER, unix.CAP_SYS_TIME})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,6 +392,7 @@ func (kernel *fakeServiceKernel) restrictSyscalls(
 	denied []uint32,
 	restrictNamespaceOps bool,
 	domains []uint32,
+	_ []uint32,
 ) error {
 	kernel.calls = append(kernel.calls, "restrict-syscalls")
 	kernel.deniedSyscalls = append([]uint32(nil), denied...)

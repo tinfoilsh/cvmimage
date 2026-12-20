@@ -27,8 +27,9 @@ func (linuxServiceKernel) restrictSyscalls(
 	denied []uint32,
 	restrictNamespaceOps bool,
 	domains []uint32,
+	deniedDomains []uint32,
 ) error {
-	filters := serviceSeccompFilters(denied, restrictNamespaceOps, domains)
+	filters := serviceSeccompFilters(denied, restrictNamespaceOps, domains, deniedDomains)
 	program := unix.SockFprog{
 		Len:    uint16(len(filters)),
 		Filter: &filters[0],
@@ -45,7 +46,7 @@ func (linuxServiceKernel) restrictSyscalls(
 	return nil
 }
 
-func serviceSeccompFilters(denied []uint32, restrictNamespaceOps bool, domains []uint32) []unix.SockFilter {
+func serviceSeccompFilters(denied []uint32, restrictNamespaceOps bool, domains, deniedDomains []uint32) []unix.SockFilter {
 	filters := []unix.SockFilter{
 		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataArchOffset},
 		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 1, K: unix.AUDIT_ARCH_X86_64},
@@ -74,6 +75,19 @@ func serviceSeccompFilters(denied []uint32, restrictNamespaceOps bool, domains [
 			unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)},
 			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataNumberOffset},
 		)
+	}
+	if deniedDomains != nil {
+		filters = append(filters,
+			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jf: uint8(2*len(deniedDomains) + 2), K: unix.SYS_SOCKET},
+			unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataArg0Offset},
+		)
+		for _, domain := range deniedDomains {
+			filters = append(filters,
+				unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jf: 1, K: domain},
+				unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EAFNOSUPPORT)},
+			)
+		}
+		filters = append(filters, unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataNumberOffset})
 	}
 	if domains != nil {
 		filters = append(filters,

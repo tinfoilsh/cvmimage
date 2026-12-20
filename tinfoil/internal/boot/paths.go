@@ -26,7 +26,6 @@ const (
 	HPKEKeyPath           = PrivateDir + "/hpke_key.json"
 	CollateralRequestPath = PrivateDir + "/collateral-request.json"
 	ShimConfigPath        = PrivateDir + "/shim.json"
-	EgressConfigPath      = PrivateDir + "/egress.json"
 	ExternalConfigPath    = PrivateDir + "/external-config.json"
 	PrivateModelsDir      = PrivateDir + "/models"
 	RuntimeConfigPath     = PrivateDir + "/runtime-config.json"
@@ -51,12 +50,29 @@ const (
 	ShimPIDPath               = "/run/tinfoil/pids/tinfoil-shim.pid"
 	EgressPIDPath             = "/run/tinfoil/pids/tinfoil-egress.pid"
 
+	// The relay takes the CVM's own connections on EgressSocket, and container relay sockets on EgressRegisterSocket.
+	EgressDir            = "/run/tinfoil/egress"
+	EgressSocket         = EgressDir + "/connect.sock"
+	EgressRegisterSocket = EgressDir + "/register.sock"
+	// EgressProxyAddress is the relay's CONNECT listener for dockerd, containerd and nvattest.
+	EgressProxyAddress = "127.0.0.1:3128"
+	// EgressCADir holds the bundle that allowlist containers trust, mounted at the same path.
+	EgressCADir         = "/run/tinfoil/egress-ca"
+	EgressCABundle      = EgressCADir + "/ca-bundle.pem"
+	HTTPChallengeSocket = "/run/tinfoil/acme/http01.sock"
+	// NetnsDir holds one directory per container network namespace: its holder's control socket and portals.
+	NetnsDir = "/run/tinfoil/netns"
+
 	// ShimListenPort is the public TLS port served by tinfoil-shim.
 	ShimListenPort = 443
 
 	// HTTPChallengePort is the plaintext-HTTP port served by tinfoil-boot
 	// during cert-proxy + tls-challenge.
 	HTTPChallengePort = 80
+
+	// HostConnectPort and HostDatagramPort are the host's vsock services for outbound streams and datagrams.
+	HostConnectPort  = 4100
+	HostDatagramPort = 4101
 
 	// InitBinary is PID 1 after the measured root replaces the initrd.
 	InitBinary         = "/usr/bin/tinfoil-pid1"
@@ -66,11 +82,8 @@ const (
 	LifecycleSocketDir = "/run/tinfoil/lifecycle"
 	LifecycleSocket    = LifecycleSocketDir + "/lifecycle.sock"
 	EgressBinary       = "/usr/bin/tinfoil-egress"
+	NetnsBinary        = "/usr/bin/tinfoil-netns"
 	TimeBinary         = "/usr/bin/tinfoil-time"
 	VolumeWorkerBinary = "/usr/bin/tinfoil-volume-worker"
 	ShimBinary         = "/usr/bin/tinfoil-shim"
-
-	// ExternalNICPCIAddress is the measured virtio-net topology ABI. It MUST
-	// match tinfoild/admin/guest_topology.go.
-	ExternalNICPCIAddress = "0000:00:02.0"
 )

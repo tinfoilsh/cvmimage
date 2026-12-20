@@ -4,27 +4,21 @@
 package containernet
 
 const (
-	// PolicyAliasCIDR is reserved for virtual TCP peers. Addresses in this
-	// range must never be assigned to an interface or gateway. The host must
-	// enforce per-source bindings and reject delivery to its own services.
-	PolicyAliasCIDR = "10.254.0.0/24"
+	// InternalCIDR holds every container address; the relay never takes a flow to it.
+	InternalCIDR = "172.16.0.0/12"
 
-	// ShimNetName is the implicit Docker network connecting the shim (host
-	// netns) to its upstream container. Always closed; never declarable by
-	// the operator.
-	ShimNetName = "shim-net"
+	// LinkCIDR is split into one /30 per container: its portal address, then its own.
+	LinkCIDR = "172.16.0.0/16"
 
-	// ShimNetSubnetCIDR is a tiny, fixed subnet reserved for the private
-	// shim-to-upstream hop. The shim dials ShimUpstreamIP directly.
-	ShimNetSubnetCIDR = "172.31.255.0/30"
-	ShimNetGatewayIP  = "172.31.255.1"
-	ShimUpstreamIP    = "172.31.255.2"
+	// SyntheticCIDR holds the addresses an allowlist's hosts file gives its entries.
+	SyntheticCIDR = "198.18.0.0/15"
 
-	// PublishedHostIP binds operator ports and is what the shim's tunnel dials;
-	// Docker DNATs it from nat-OUTPUT, keeping the port off every other interface.
-	PublishedHostIP = "127.0.0.1"
+	LoopbackCIDR = "127.0.0.0/8"
 
-	// AllowSetPrefix is the nftables-set name prefix for an `egress:
-	// allowlist` network's resolved IPs: allow-<network-name>.
-	AllowSetPrefix = "allow-"
+	// PrimaryResolver and SecondaryResolver are the measured resolvers an open network reaches over UDP.
+	PrimaryResolver   = "1.1.1.1"
+	SecondaryResolver = "1.0.0.1"
+
+	// WirePrefix names a container's veth to a peer, followed by the peer's link index.
+	WirePrefix = "wire"
 )

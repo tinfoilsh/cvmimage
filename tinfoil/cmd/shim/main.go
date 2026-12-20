@@ -11,8 +11,10 @@ import (
 	"flag"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
@@ -20,6 +22,7 @@ import (
 
 	"log"
 
+	"github.com/mdlayher/vsock"
 	"github.com/tinfoilsh/encrypted-http-body-protocol/identity"
 	envelope "github.com/tinfoilsh/tinfoil-go/verify/document"
 	"golang.org/x/time/rate"
@@ -29,6 +32,7 @@ import (
 	"tinfoil/internal/attestedkeys"
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
+	"tinfoil/internal/egress"
 	"tinfoil/internal/key"
 	localjwt "tinfoil/internal/key/jwt"
 	"tinfoil/internal/key/online"
@@ -39,12 +43,14 @@ var (
 	configFile         = flag.String("c", boot.ShimConfigPath, "Path to config file")
 	externalConfigFile = flag.String("e", boot.ExternalConfigPath, "Path to external config file")
 	attestationFD      = flag.Int("attestation-fd", noAttestationFD, "Inherited attestation Unix listener")
+	listenFD           = flag.Int("listen-fd", noListenFD, "Inherited vsock listener for client connections")
 	statusOnly         = flag.Bool("status-only", false, "Serve only boot status; never upgrade or write boot state")
 )
 
 const (
 	shimReadHeaderTimeout = 10 * time.Second
 	shimIdleTimeout       = 2 * time.Minute
+	noListenFD            = -1
 )
 
 func main() {
@@ -90,6 +96,16 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	var publicListener net.Listener
+	if *listenFD != noListenFD {
+		file := os.NewFile(uintptr(*listenFD), "listener")
+		publicListener, err = vsock.FileListener(file)
+		file.Close()
+		if err != nil {
+			log.Fatalf("Opening client listener: %v", err)
+		}
+	}
+	egress.Install()
 
 	if *statusOnly {
 		// PID1 sealed the boot failure and restarted the shim solely so the
@@ -100,7 +116,7 @@ func main() {
 		go upgradeWhenReady(ctx, &handler, &cert)
 		log.Printf("Starting tinfoil shim (waiting for boot)")
 	}
-	if err := serveWithAttestation(ctx, srv, localListener); err != nil {
+	if err := serveWithAttestation(ctx, srv, publicListener, localListener); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -263,16 +279,14 @@ func upgradeWhenReady(ctx context.Context, handler *atomic.Value, cert *atomic.P
 			rateLimiter = NewRateLimiter(rate.Limit(config.RateLimit), config.RateBurst)
 		}
 
-		upstreamHost := resolveUpstreamHost(config.UpstreamContainer)
-		upstreamAddr := fmt.Sprintf("%s:%d", upstreamHost, config.UpstreamPort)
-		log.Printf("Shim upstream resolved: %s → %s", config.UpstreamContainer, upstreamAddr)
-
 		targets, err := publishedPorts(boot.RuntimeConfigPath)
 		if err != nil {
 			return fmt.Errorf("loading published ports: %w", err)
 		}
+		upstream := portalTo(config.UpstreamContainer, config.UpstreamPort)
+		log.Printf("Shim upstream resolved: %s → %s", config.UpstreamContainer, upstream.address)
 
-		fullHandler := NewShimServer(validator, rateLimiter, identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig, upstreamAddr, targets)
+		fullHandler := NewShimServer(validator, rateLimiter, identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig, upstream, targets)
 		handler.Store(http.HandlerFunc(fullHandler.ServeHTTP))
 
 		log.Println("Shim fully operational")

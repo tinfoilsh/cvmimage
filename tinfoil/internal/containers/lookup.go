@@ -31,7 +31,7 @@ const (
 	lookupPass             = 1
 )
 
-// relayLookup is the spike's program; the address tests compare in network byte order, as the context holds it.
+// The address tests compare in network byte order, as the context holds it.
 func relayLookup(relays *ebpf.Map) asm.Instructions {
 	loopbackMask, loopback := wordMask(containernet.LoopbackCIDR)
 	internalMask, internal := wordMask(containernet.InternalCIDR)

@@ -213,7 +213,6 @@ func (n *namespace) serveDatagrams(packets *net.UDPConn) {
 	}
 }
 
-// openFlow asks the holder in dir for a UDP socket bound to local and connected to remote.
 func openFlow(dir string, local, remote netip.AddrPort) (*net.UDPConn, error) {
 	files, err := containernet.Ask(dir, containernet.RequestUDP+" "+local.String()+" "+remote.String())
 	if err != nil {
@@ -241,7 +240,6 @@ func (n *namespace) datagramTarget(destination netip.AddrPort) (string, bool) {
 	return "", false
 }
 
-// pump carries a flow's datagrams both ways until it is idle for udpFlowIdle.
 func pump(flow *net.UDPConn, host *socket.Conn) {
 	closeBoth := func() { flow.Close(); host.Close() }
 	idle := time.AfterFunc(udpFlowIdle, closeBoth)

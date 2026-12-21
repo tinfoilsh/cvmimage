@@ -36,7 +36,6 @@ const (
 	CacheDir              = PrivateDir + "/tfshim-cache"
 	StatePath             = PrivateDir + "/boot-state.json"
 	ClockConfirmedPath    = PrivateDir + "/clock-confirmed"
-	EgressStatePath       = PrivateDir + "/egress-prev"
 
 	// NVIDIABootstrapStatusPath is the fixed PID 1 to tinfoil-boot handoff
 	// for NVIDIA bring-up readiness.

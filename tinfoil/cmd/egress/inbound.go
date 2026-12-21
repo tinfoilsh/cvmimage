@@ -11,7 +11,6 @@ import (
 	"tinfoil/internal/containernet"
 )
 
-// serveInboundStreams splices each stream the host opens to port to target.
 func serveInboundStreams(port uint32, target inboundTarget) error {
 	listener, err := vsock.ListenContextID(unix.VMADDR_CID_ANY, port, nil)
 	if err != nil {

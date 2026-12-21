@@ -33,22 +33,18 @@ const (
 	RegisterPrefix = "register "
 )
 
-// HolderDir is the directory of the holder for container.
 func HolderDir(container string) string {
 	return filepath.Join(boot.NetnsDir, container)
 }
 
-// ControlSocket is the holder's control socket inside dir.
 func ControlSocket(dir string) string {
 	return filepath.Join(dir, controlSocket)
 }
 
-// PortalPath is the socket inside dir that reaches the container's port.
 func PortalPath(dir string, port int) string {
 	return filepath.Join(dir, strconv.Itoa(port)+portalSuffix)
 }
 
-// Send writes one message and passes files with it.
 func Send(conn *net.UnixConn, message string, files ...*os.File) error {
 	fds := make([]int, len(files))
 	for index, file := range files {
@@ -62,7 +58,6 @@ func Send(conn *net.UnixConn, message string, files ...*os.File) error {
 	return err
 }
 
-// Receive reads one message and the files passed with it.
 func Receive(conn *net.UnixConn) (string, []*os.File, error) {
 	message, oob := make([]byte, maxMessage), make([]byte, unix.CmsgSpace(maxFiles*4))
 	n, oobn, _, _, err := conn.ReadMsgUnix(message, oob)
@@ -89,7 +84,6 @@ func Receive(conn *net.UnixConn) (string, []*os.File, error) {
 	return string(message[:n]), files, nil
 }
 
-// Ask sends request to the holder serving dir and returns the files it answers with.
 func Ask(dir, request string, files ...*os.File) ([]*os.File, error) {
 	conn, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: ControlSocket(dir), Net: "unixpacket"})
 	if err != nil {

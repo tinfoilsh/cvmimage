@@ -146,8 +146,9 @@ keys to it, and bind SSH authorization to an owner-controlled source.
 
 The CVM has no network device and its kernel has no TCP/IP stack: nothing in
 it can create an `AF_INET` or `AF_INET6` socket. Its vsock transport is the
-only path to the host, and only `tinfoil-egress`, the relay, opens vsock
-sockets: PID 1 hands the shim its listener for port 443, Docker's own seccomp
+only path to the host. Only `tinfoil-egress`, the relay, connects to the host
+over it, and the only other vsock socket is the shim's listener for port 443,
+which PID 1 opens and hands over: Docker's own seccomp
 profile and the policy of `containerd` and `dockerd` refuse `AF_VSOCK`, and
 every network namespace created after boot has no vsock transport
 (`net/vsock/child_ns_mode=local`). The CVM's own services reach their fixed

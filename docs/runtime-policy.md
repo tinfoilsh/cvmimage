@@ -86,13 +86,14 @@ An administrator container also gets the CVM's lifecycle socket at
 the ASCII byte `s` shuts the CVM down the way the host's shutdown request does.
 The response is plain `ok`, `rejected`, or `failed`.
 
-Admin containers use declared `networks` and `ports` like ordinary
-workloads. An `egress: open` network provides Internet access; published ports
+Admin containers have no IP sockets (see Ordinary workloads): declared
+`networks` and `ports` do not connect them, and they cannot serve SSH. An
+ordinary workload's published ports
 are reachable only through the shim's authenticated, attested CONNECT tunnel.
 The one exception is direct SSH: publishing guest port 22 and setting
 `cvm-network.inbound-ports: [22]` has `tinfoil-egress` take that port from the
-host and pass it to the container. This works for ordinary containers too,
-without changing their user or privileges or needing a network. For example,
+host and pass it to the container,
+without changing its user or privileges or needing a network. For example,
 `ports: ["22:2223"]` exposes a non-root SSH server on container port 2223.
 The debug toolbox keeps port 2222 and suppresses this exception. Images may run an inner Docker daemon with its own Unix socket,
 so `docker ps` does not show the SSH wrapper; the kernel has no bridge or
@@ -158,13 +159,14 @@ connections to its proxy address, and no others, into connections to that
 socket.
 
 Every container has a placeholder container, `<name>.netns`, that runs
-`tinfoil-netns` with `CAP_SYS_PTRACE` as its only capability. The container
-shares the placeholder's network and PID namespaces, and its seccomp profile,
-otherwise Docker's default, hands its IPv4 socket calls to the placeholder,
-which carries them out on Unix sockets: a port the container listens on is a
-socket file in a directory of the placeholder's. IPv6 sockets are refused, UDP
-reaches only destinations outside the CVM, and a `cvm_admin` container, which
-Docker runs without a seccomp profile, has no IP sockets. Each container has
+`tinfoil-netns` with `CAP_SYS_PTRACE` as its only capability. An ordinary
+container shares the placeholder's network and PID namespaces, and its seccomp
+profile, otherwise Docker's default, hands its IPv4 socket calls to the
+placeholder, which carries them out on Unix sockets: a port the container
+listens on is a socket file in a directory of the placeholder's. IPv6 sockets
+are refused and UDP reaches only destinations outside the CVM. A `cvm_admin`
+container, which Docker runs without a seccomp profile, shares only the
+placeholder's network namespace and has no IP sockets. Each container has
 an address and a portal address from a fixed `/30` in `172.16.0.0/16`, as
 names only: the hosts file gives its peers' addresses, and it sees the shim
 and the relay connect from its portal address. A container reaches the

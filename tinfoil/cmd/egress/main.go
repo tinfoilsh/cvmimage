@@ -75,12 +75,7 @@ func run() error {
 			return err
 		}
 	}
-	for port, target := range loaded.inboundUDP {
-		if err := serveInboundDatagrams(uint32(port), target); err != nil {
-			return err
-		}
-	}
-	log.Printf("relaying %d container namespaces, %d inbound TCP and %d inbound UDP ports", len(loaded.namespaces), len(loaded.inboundTCP), len(loaded.inboundUDP))
+	log.Printf("relaying %d container namespaces and %d inbound TCP ports", len(loaded.namespaces), len(loaded.inboundTCP))
 	<-ctx.Done()
 	return nil
 }

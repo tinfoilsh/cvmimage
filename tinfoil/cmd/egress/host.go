@@ -80,23 +80,6 @@ func dialDatagrams(ctx context.Context, target string) (*socket.Conn, error) {
 	return conn, nil
 }
 
-// listenDatagrams accepts the host's datagram channels for an inbound UDP port.
-func listenDatagrams(port uint32) (*socket.Conn, error) {
-	conn, err := socket.Socket(unix.AF_VSOCK, unix.SOCK_SEQPACKET, 0, vsockName, nil)
-	if err != nil {
-		return nil, err
-	}
-	if err := conn.Bind(&unix.SockaddrVM{CID: unix.VMADDR_CID_ANY, Port: port}); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	if err := conn.Listen(unix.SOMAXCONN); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return conn, nil
-}
-
 // sendOrDrop sends one message unless the channel is full, as a full UDP path would drop it.
 func sendOrDrop(conn syscall.Conn, message []byte) {
 	raw, err := conn.SyscallConn()

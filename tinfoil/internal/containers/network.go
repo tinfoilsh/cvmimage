@@ -30,7 +30,7 @@ const (
 	netnsSuffix           = ".netns"
 	netnsExecPollInterval = 50 * time.Millisecond
 	disableIPv6Sysctl     = "net.ipv6.conf.all.disable_ipv6"
-	// The holder binds original destinations and client addresses on any port.
+	// The holder binds original destinations on any port.
 	unprivilegedPortsSysctl = "net.ipv4.ip_unprivileged_port_start"
 	// The holder, running as netnsUser, creates its sockets in its directory.
 	holderDirMode         = 0o777
@@ -90,7 +90,7 @@ func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Conf
 		return err
 	}
 	route := "none"
-	if link.Egress != "closed" || receivesUDP(c) {
+	if link.Egress != "closed" {
 		route = "any"
 	}
 	if err := runInNetns(ctx, cli, holder.ID, []string{netnsMountPath, "up", link.Address.String(), link.Portal.String(), route}); err != nil {
@@ -149,11 +149,6 @@ func portalPorts(c Container, cfg *Config) []int {
 		}
 	}
 	return ports
-}
-
-func receivesUDP(c Container) bool {
-	mappings, _ := runtimeconfig.ParsePorts(c.Ports)
-	return slices.ContainsFunc(mappings, func(mapping runtimeconfig.PortMapping) bool { return mapping.UDP })
 }
 
 // connectPeers creates a veth pair to each peer whose namespace is ready, then marks name's namespace ready.

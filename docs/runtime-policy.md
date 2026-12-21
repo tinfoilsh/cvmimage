@@ -180,13 +180,11 @@ image's roots at `/run/tinfoil/egress-ca/ca-bundle.pem`, also named by
 On an `egress: open` network the relay carries TCP and UDP to any public IPv4
 address, and DNS is an ordinary UDP flow to `1.1.1.1` and `1.0.0.1`.
 
-A container may publish ports with `ports: ["<host>:<container>"]`, or
-`"<host>:<container>/udp"`, which requires a host port no other container
-claims and one the CVM does not listen on itself (443, 80, and the debug
-toolbox's 2222). `cvm-network.inbound-ports` lists the ports the host
-forwards, a number for TCP and `"<port>/udp"` for UDP; the relay passes a TCP
-stream to the publishing container's portal and gives each UDP client a socket
-bound to the client's address. The measurement says nothing about the published
+A container may publish TCP ports with `ports: ["<host>:<container>"]`, which
+requires a host port no other container claims and one the CVM does not listen
+on itself (443, 80, and the debug toolbox's 2222). `cvm-network.inbound-ports`
+lists the ports the host forwards; the relay passes each stream to the
+publishing container's portal. The measurement says nothing about the published
 service's own integrity or confidentiality; keeping it free of runtime
 vulnerabilities is the deployer's job.
 

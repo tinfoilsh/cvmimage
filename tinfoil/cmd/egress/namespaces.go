@@ -290,22 +290,16 @@ func pump(flow *net.UDPConn, host *socket.Conn) {
 			flow.Write(buffer[:size])
 		}
 	}()
-	forward(flow, host, nil, idle)
-	closeBoth()
-}
-
-// forward sends each datagram flow receives to host, after prefix, until flow closes.
-func forward(flow *net.UDPConn, host *socket.Conn, prefix []byte, idle *time.Timer) {
-	buffer := make([]byte, len(prefix)+maxDatagram)
-	copy(buffer, prefix)
+	buffer := make([]byte, maxDatagram)
 	for {
-		size, err := flow.Read(buffer[len(prefix):])
+		size, err := flow.Read(buffer)
 		if err != nil {
-			return
+			break
 		}
 		idle.Reset(udpFlowIdle)
-		sendOrDrop(host, buffer[:len(prefix)+size])
+		sendOrDrop(host, buffer[:size])
 	}
+	closeBoth()
 }
 
 func originalDestination(oob []byte) (netip.AddrPort, bool) {

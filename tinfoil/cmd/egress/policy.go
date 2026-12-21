@@ -93,7 +93,6 @@ func pullEndpoint(target string) bool {
 type policy struct {
 	namespaces map[string]*namespace
 	inboundTCP map[int]inboundTarget
-	inboundUDP map[int]udpTarget
 	// authenticated holds every host an allowlist reaches over TLS.
 	authenticated []string
 }
@@ -102,13 +101,8 @@ type inboundTarget struct {
 	network, address string
 }
 
-type udpTarget struct {
-	holder  string
-	address netip.AddrPort
-}
-
 func loadPolicy() (*policy, error) {
-	result := &policy{namespaces: map[string]*namespace{}, inboundTCP: map[int]inboundTarget{}, inboundUDP: map[int]udpTarget{}}
+	result := &policy{namespaces: map[string]*namespace{}, inboundTCP: map[int]inboundTarget{}}
 	_, debug, err := measuredConfig()
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
@@ -161,15 +155,10 @@ func loadPolicy() (*policy, error) {
 			return nil, err
 		}
 		for _, mapping := range mappings {
-			if !slices.Contains(inbound, runtimeconfig.InboundPort{Port: mapping.Host, UDP: mapping.UDP}) {
+			if mapping.UDP || !slices.Contains(inbound, runtimeconfig.InboundPort{Port: mapping.Host}) {
 				continue
 			}
-			holder := containernet.HolderDir(container.Name)
-			if mapping.UDP {
-				result.inboundUDP[mapping.Host] = udpTarget{holder: holder, address: netip.AddrPortFrom(link.Address, uint16(mapping.Container))}
-			} else {
-				result.inboundTCP[mapping.Host] = inboundTarget{network: "unix", address: containernet.PortalPath(holder, mapping.Container)}
-			}
+			result.inboundTCP[mapping.Host] = inboundTarget{network: "unix", address: containernet.PortalPath(containernet.HolderDir(container.Name), mapping.Container)}
 		}
 	}
 	if debug && runtimeconfig.HasReservedDebugContainer(config) {

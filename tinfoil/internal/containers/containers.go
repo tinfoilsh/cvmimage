@@ -404,9 +404,16 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 	hostConfig.Resources.PidsLimit = pidsLimit
 	hostConfig.NetworkMode = container.NetworkMode("container:" + c.Name + netnsSuffix)
 	if link.Egress == "allowlist" {
-		hostConfig.Binds = append(hostConfig.Binds, boot.EgressCADir+":"+boot.EgressCADir+":ro")
-		for _, variable := range trustStoreVariables {
-			containerConfig.Env = append(containerConfig.Env, variable+"="+boot.EgressCABundle)
+		allowed, err := runtimeconfig.Allowlist(cfg.Networks[link.Network])
+		if err != nil {
+			return nil, nil, runtimeconfig.Link{}, err
+		}
+		// The relay publishes its bundle only when it answers some entry with its own certificate.
+		if slices.ContainsFunc(allowed, func(entry runtimeconfig.Allowed) bool { return entry.Scheme == runtimeconfig.AllowTLS }) {
+			hostConfig.Binds = append(hostConfig.Binds, boot.EgressCADir+":"+boot.EgressCADir+":ro")
+			for _, variable := range trustStoreVariables {
+				containerConfig.Env = append(containerConfig.Env, variable+"="+boot.EgressCABundle)
+			}
 		}
 	}
 

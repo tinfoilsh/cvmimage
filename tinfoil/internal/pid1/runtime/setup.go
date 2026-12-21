@@ -73,12 +73,8 @@ var sysctlPolicy = []sysctlSetting{
 	{path: "kernel/warn_limit", value: "10"},
 	{path: "kernel/yama/ptrace_scope", value: "1"},
 	{path: "net/core/bpf_jit_harden", value: "2"},
-	{path: "net/core/default_qdisc", value: "fq_codel", optional: true},
-	{path: "net/ipv4/ip_forward", value: "0"},
 	// Written once, before any namespace exists: every container namespace then has no vsock transport to the host.
 	{path: "net/vsock/child_ns_mode", value: "local"},
-	{path: "net/ipv4/conf/default/rp_filter", value: "2"},
-	{path: "net/ipv4/conf/all/rp_filter", value: "2"},
 	{path: "vm/max_map_count", value: "1048576"},
 	{path: "vm/mmap_min_addr", value: "65536"},
 }

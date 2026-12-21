@@ -198,11 +198,7 @@ func TestSysctlPolicyHardensPinnedKernelInterfaces(t *testing.T) {
 		"kernel/warn_limit":                "10",
 		"kernel/yama/ptrace_scope":         "1",
 		"net/core/bpf_jit_harden":          "2",
-		"net/core/default_qdisc":           "fq_codel",
-		"net/ipv4/ip_forward":              "0",
 		"net/vsock/child_ns_mode":          "local",
-		"net/ipv4/conf/default/rp_filter":  "2",
-		"net/ipv4/conf/all/rp_filter":      "2",
 		"vm/max_map_count":                 "1048576",
 		"vm/mmap_min_addr":                 "65536",
 		"kernel/printk":                    "4 4 1 7",
@@ -216,7 +212,7 @@ func TestSysctlPolicyHardensPinnedKernelInterfaces(t *testing.T) {
 			if setting.value != value {
 				t.Errorf("sysctl %s = %q, want %q", setting.path, setting.value, value)
 			}
-			if setting.optional && setting.path != "net/core/default_qdisc" {
+			if setting.optional {
 				t.Errorf("security sysctl %s is optional", setting.path)
 			}
 			delete(want, setting.path)

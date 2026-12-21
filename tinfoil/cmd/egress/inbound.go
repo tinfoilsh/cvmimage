@@ -7,12 +7,14 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/mdlayher/socket"
 	"github.com/mdlayher/vsock"
 	"golang.org/x/sys/unix"
 
+	"tinfoil/internal/boot"
 	"tinfoil/internal/containernet"
 )
 
@@ -31,6 +33,7 @@ func serveInboundStreams(port uint32, target inboundTarget) error {
 			if err != nil {
 				return
 			}
+			boot.WidenVsockWindow(conn.(syscall.Conn))
 			go func() {
 				upstream, err := net.Dial(target.network, target.address)
 				if err != nil {

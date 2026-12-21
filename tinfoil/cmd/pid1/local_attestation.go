@@ -5,6 +5,8 @@ import (
 	"os"
 
 	"golang.org/x/sys/unix"
+
+	"tinfoil/internal/boot"
 )
 
 const localAttestationSocketMode = 0o666
@@ -35,6 +37,7 @@ func newShimListener(port uint32) (*os.File, error) {
 		return nil, err
 	}
 	file := os.NewFile(uintptr(fd), "shim-listener")
+	boot.WidenVsockWindow(file)
 	if err := unix.Bind(fd, &unix.SockaddrVM{CID: unix.VMADDR_CID_ANY, Port: port}); err != nil {
 		file.Close()
 		return nil, err

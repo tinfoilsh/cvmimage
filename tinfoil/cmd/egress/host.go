@@ -29,6 +29,7 @@ func dialHost(ctx context.Context, target string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	boot.WidenVsockWindow(conn)
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	if _, err := fmt.Fprintf(conn, "%s %s\n", streamRequest, target); err != nil {

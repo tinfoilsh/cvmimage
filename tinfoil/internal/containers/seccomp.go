@@ -45,6 +45,8 @@ func emulatedCalls() []specs.LinuxSyscall {
 func seccompProfile(container string) (string, error) {
 	profile := seccomp.DefaultProfile()
 	profile.ListenerPath = filepath.Join(containernet.HolderDir(container), containernet.NotifySocket)
+	// A profile that names any flag loses the one runc sets for a profile that names none, so it names that one too.
+	profile.Flags = []specs.LinuxSeccompFlag{specs.LinuxSeccompFlagSpecAllow, specs.LinuxSeccompFlagWaitKillableRecv}
 	emulated := emulatedCalls()
 	profile.Syscalls = slices.DeleteFunc(profile.Syscalls, func(rule *seccomp.Syscall) bool {
 		rule.Names = slices.DeleteFunc(rule.Names, func(name string) bool {

@@ -59,6 +59,8 @@ type Supervisor struct {
 	datagrams map[uint64]*datagram
 	stash     []stashed
 	turns     map[uint64]*turn
+	// connections holds, by the listener name it was bound to, each socket that then connected: its name cannot say where to.
+	connections map[place]connection
 }
 
 type turn struct {
@@ -67,7 +69,7 @@ type turn struct {
 }
 
 func New(config Config) *Supervisor {
-	return &Supervisor{Config: config, pid: int32(os.Getpid()), datagrams: map[uint64]*datagram{}, turns: map[uint64]*turn{}}
+	return &Supervisor{Config: config, pid: int32(os.Getpid()), datagrams: map[uint64]*datagram{}, turns: map[uint64]*turn{}, connections: map[place]connection{}}
 }
 
 func (s *Supervisor) ephemeral() uint16 {

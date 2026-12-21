@@ -22,6 +22,16 @@ type stashed struct {
 	at       time.Time
 }
 
+type place struct {
+	inside bool
+	port   uint16
+}
+
+type connection struct {
+	socket uint64
+	to     netip.AddrPort
+}
+
 func (c *call) socket() (int64, error) {
 	flags := int(int32(c.args[1]))
 	kind, protocol := flags&^(unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC), int(int32(c.args[2]))
@@ -228,6 +238,7 @@ func (c *call) dial(fd int, to netip.AddrPort) error {
 			if request != "" && unix.Send(fd, []byte(request), unix.MSG_NOSIGNAL) != nil {
 				return unix.ECONNREFUSED
 			}
+			s.note(fd, name, to)
 			return nil
 		case unix.ENOENT:
 			return unix.ECONNREFUSED
@@ -251,6 +262,16 @@ func (c *call) dial(fd int, to netip.AddrPort) error {
 		default:
 			return err
 		}
+	}
+}
+
+// note keeps where a socket that was bound like a listener then connected.
+func (s *Supervisor) note(fd int, name string, to netip.AddrPort) {
+	if port, inside, ok := s.bound(name); ok {
+		cookie, _ := unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_COOKIE)
+		s.mu.Lock()
+		s.connections[place{inside, port}] = connection{cookie, to}
+		s.mu.Unlock()
 	}
 }
 
@@ -347,8 +368,13 @@ func (s *Supervisor) connected(fd int, port uint16, inside bool, peer string) (l
 	own := cred.Pid == s.pid
 	source, destination, claimed := client(peer)
 	from, peerInside, file := s.bound(peer)
+	if file {
+		s.mu.Lock()
+		destination = s.connections[place{peerInside, from}].to
+		s.mu.Unlock()
+	}
 	local = netip.AddrPortFrom(s.Address, port)
-	if inside || own && (file && peerInside || claimed && destination.Addr().IsLoopback()) {
+	if inside || own && (file && peerInside || (claimed || file) && destination.Addr().IsLoopback()) {
 		local = netip.AddrPortFrom(loopback, port)
 	}
 	remote = netip.AddrPortFrom(s.Portal, uint16(ephemeralFirst+cookie%ephemeralCount))
@@ -389,6 +415,17 @@ func (s *Supervisor) addresses(fd int) (local, remote netip.AddrPort, kind int) 
 	case connecting:
 		return source, remote, unix.SOCK_STREAM
 	case err == nil:
+		cookie, _ := unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_COOKIE)
+		s.mu.Lock()
+		made := s.connections[place{inside, port}]
+		s.mu.Unlock()
+		if made.to.IsValid() && made.socket == cookie {
+			local = netip.AddrPortFrom(s.Address, port)
+			if inside || made.to.Addr().IsLoopback() || made.to.Addr().IsUnspecified() {
+				local = netip.AddrPortFrom(loopback, port)
+			}
+			return local, made.to, unix.SOCK_STREAM
+		}
 		local, remote = s.connected(fd, port, inside, peer)
 	case inside:
 		local = netip.AddrPortFrom(loopback, port)

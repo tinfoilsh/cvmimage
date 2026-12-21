@@ -63,7 +63,15 @@ func (s *Supervisor) copyOut(cookie uint64, d *datagram, fd int) {
 		s.mu.Lock()
 		remote := d.remote
 		s.mu.Unlock()
-		if remote.IsValid() && n <= maxDatagram {
+		switch {
+		case !remote.IsValid() || n > maxDatagram:
+		case s.refused(remote.Addr()) != nil:
+			// As an ICMP error would, the refusal reaches the caller's next receive: an empty datagram with an empty file.
+			if mark, err := unix.MemfdCreate("", unix.MFD_CLOEXEC); err == nil {
+				containernet.SendOrDrop(d.app, nil, unix.UnixRights(mark))
+				unix.Close(mark)
+			}
+		default:
 			s.send(d, remote, message[:containernet.DatagramHeader+n])
 		}
 	}
@@ -165,7 +173,8 @@ func (s *Supervisor) associate(fd int, to netip.AddrPort) (ours bool, err error)
 		return false, nil
 	}
 	if to.IsValid() {
-		if err := s.refused(to.Addr()); err != nil {
+		// As on Linux, connecting needs only a route: a destination that refuses datagrams does so when one is sent.
+		if err := s.refused(to.Addr()); err == unix.ENETUNREACH {
 			return true, err
 		}
 		s.autobind(d)
@@ -349,16 +358,23 @@ func (c *call) receive(fd int, d *datagram, flags int, buffers []unix.RemoteIove
 	c.s.mu.Lock()
 	from = d.remote
 	c.s.mu.Unlock()
+	var refused bool
 	messages, _ := unix.ParseSocketControlMessage(control[:controlSize])
 	for _, message := range messages {
 		sources, _ := unix.ParseUnixRights(&message)
 		for _, source := range sources {
 			header := make([]byte, containernet.DatagramHeader)
-			if n, _ := unix.Pread(source, header, 0); n == len(header) {
+			switch n, _ := unix.Pread(source, header, 0); n {
+			case len(header):
 				from = unpack(header)
+			case 0:
+				refused = true
 			}
 			unix.Close(source)
 		}
+	}
+	if refused {
+		return 0, false, from, unix.ECONNREFUSED
 	}
 	payload = payload[:min(size, len(payload))]
 	rest := len(payload)

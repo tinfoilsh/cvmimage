@@ -133,8 +133,8 @@ github.com/tinfoilsh/encrypted-http-body-protocol v0.8.0 h1:U1hKhf5ZT62P3OAC3n+b
 github.com/tinfoilsh/encrypted-http-body-protocol v0.8.0/go.mod h1:zF6e0gesDXC8AkrVWs7BxiRZV2xF5jgqH2rljdaGOk8=
 github.com/tinfoilsh/modelwrap v0.3.0 h1:XZnBu5YsCm35EOx3XQq93JH0gDqpuTyMUbFKrbETUL0=
 github.com/tinfoilsh/modelwrap v0.3.0/go.mod h1:y3ov37f4WkQVA0jwJ/Rg7yQtKZuZloaQC+U7GgSoa8w=
-github.com/tinfoilsh/tinfoil-config v0.3.3 h1:HNjtiVzhF6QmR5wCcQwnUw1tD5S02mVGbWTLIY40DhU=
-github.com/tinfoilsh/tinfoil-config v0.3.3/go.mod h1:eS6S8oGMRPPA8r+smJBPx2gAJWJS8YAFOdD0qAZHM5I=
+github.com/tinfoilsh/tinfoil-config v0.3.4-0.20261221082753-80806ad12da9 h1:2uuMPvpewC3in5UeLbZlT62Aa7Qs2aTeeb0WGLL8oUE=
+github.com/tinfoilsh/tinfoil-config v0.3.4-0.20261221082753-80806ad12da9/go.mod h1:eS6S8oGMRPPA8r+smJBPx2gAJWJS8YAFOdD0qAZHM5I=
 github.com/tinfoilsh/tinfoil-go v0.18.2 h1:VFfnnrx8GL4sTNcvkCyReqlDN1ZAdqQ3BqxRKdvgJ9I=
 github.com/tinfoilsh/tinfoil-go v0.18.2/go.mod h1:v6LXefcSlVF6bCS1Hb7ldDCdgLTw5LcBCfAAz7frZhQ=
 github.com/transparency-dev/formats v0.1.1 h1:4bVHJc+KdBgpA1OJD1yjI+g0i5Z1graCppTMH8lWKJI=

@@ -99,6 +99,9 @@ func NewCertManager(
 			return nil, fmt.Errorf("failed to set TLS-ALPN-01 provider: %w", err)
 		}
 	case ChallengeModeHTTP01:
+		if err := os.MkdirAll(filepath.Dir(httpChallengeSocket), 0o755); err != nil {
+			return nil, fmt.Errorf("failed to create HTTP challenge socket directory: %w", err)
+		}
 		// The relay carries the host's port 80 to this socket.
 		if err := client.Challenge.SetHTTP01Provider(
 			http01.NewUnixProviderServer(httpChallengeSocket, challengeSocketMode),

@@ -46,7 +46,7 @@ var namespaces = struct {
 	ready map[string]bool
 }{ready: map[string]bool{}}
 
-func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Config, link containernet.Link, debug bool) error {
+func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Config, link runtimeconfig.Link, debug bool) error {
 	dir := containernet.HolderDir(c.Name)
 	if err := os.RemoveAll(dir); err != nil {
 		return err
@@ -110,20 +110,20 @@ func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Conf
 }
 
 // namespaceNames gives an allowlist network no resolver that answers.
-func namespaceNames(c Container, cfg *Config, link containernet.Link) ([]string, []netip.Addr, error) {
-	links, err := containernet.Links(cfg)
+func namespaceNames(c Container, cfg *Config, link runtimeconfig.Link) ([]string, []netip.Addr, error) {
+	links, err := runtimeconfig.Links(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
 	var hosts []string
-	for _, peer := range containernet.Peers(cfg)[c.Name] {
+	for _, peer := range runtimeconfig.Peers(cfg)[c.Name] {
 		hosts = append(hosts, peer+":"+links[peer].Address.String())
 	}
 	switch link.Egress {
 	case "open":
 		return hosts, []netip.Addr{netip.MustParseAddr(containernet.PrimaryResolver), netip.MustParseAddr(containernet.SecondaryResolver)}, nil
 	case "allowlist":
-		allowed, err := containernet.Allowlist(cfg.Networks[link.Network])
+		allowed, err := runtimeconfig.Allowlist(cfg.Networks[link.Network])
 		if err != nil {
 			return nil, nil, err
 		}
@@ -158,7 +158,7 @@ func receivesUDP(c Container) bool {
 
 // connectPeers creates a veth pair to each peer whose namespace is ready, then marks name's namespace ready.
 func connectPeers(ctx context.Context, cli *client.Client, name string, cfg *Config) error {
-	links, err := containernet.Links(cfg)
+	links, err := runtimeconfig.Links(cfg)
 	if err != nil {
 		return err
 	}
@@ -169,7 +169,7 @@ func connectPeers(ctx context.Context, cli *client.Client, name string, cfg *Con
 		return err
 	}
 	defer own.Close()
-	for _, peer := range containernet.Peers(cfg)[name] {
+	for _, peer := range runtimeconfig.Peers(cfg)[name] {
 		if !namespaces.ready[peer] {
 			continue
 		}
@@ -277,7 +277,7 @@ func (r *relayRegistrar) remove(name string) {
 // KeepRelayRegistered registers the egress namespaces again whenever the relay restarts.
 func KeepRelayRegistered(ctx context.Context, config *Config) {
 	if config != nil {
-		links, _ := containernet.Links(config)
+		links, _ := runtimeconfig.Links(config)
 		registrar.mu.Lock()
 		for name, link := range links {
 			if link.Egress != "closed" {

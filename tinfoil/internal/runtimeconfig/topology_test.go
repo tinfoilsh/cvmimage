@@ -1,4 +1,4 @@
-package containernet
+package runtimeconfig
 
 import (
 	"fmt"
@@ -7,14 +7,14 @@ import (
 	"testing"
 
 	shimconfig "tinfoil/internal/config"
-	"tinfoil/internal/runtimeconfig"
+	"tinfoil/internal/containernet"
 )
 
 func TestLinks(t *testing.T) {
-	config := &runtimeconfig.Config{
+	config := &Config{
 		ShimCfg:  &shimconfig.Config{UpstreamContainer: "api"},
-		Networks: map[string]*runtimeconfig.NetworkSpec{"web": {Egress: "open"}, "ipc": {Egress: "closed"}},
-		Containers: []runtimeconfig.Container{
+		Networks: map[string]*NetworkSpec{"web": {Egress: "open"}, "ipc": {Egress: "closed"}},
+		Containers: []Container{
 			{Name: "api", Networks: []string{"web", "ipc"}},
 			{Name: "worker", Networks: []string{"ipc"}},
 			{Name: "offline"},
@@ -36,8 +36,8 @@ func TestLinks(t *testing.T) {
 		t.Fatalf("Peers() = %v, want %v", peers, wantPeers)
 	}
 
-	for len(config.Containers) <= 1<<(linkBits-prefix(LinkCIDR).Bits()) {
-		config.Containers = append(config.Containers, runtimeconfig.Container{Name: fmt.Sprint("extra-", len(config.Containers)), Ports: []string{"1:1"}})
+	for len(config.Containers) <= 1<<(linkBits-prefix(containernet.LinkCIDR).Bits()) {
+		config.Containers = append(config.Containers, Container{Name: fmt.Sprint("extra-", len(config.Containers)), Ports: []string{"1:1"}})
 	}
 	if _, err := Links(config); err == nil {
 		t.Fatal("a container past the link range must be refused, not given another container's link")

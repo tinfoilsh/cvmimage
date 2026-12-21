@@ -31,8 +31,8 @@ const (
 // namespace is a container namespace with egress, and the relay sockets its holder last handed over.
 type namespace struct {
 	name    string
-	link    containernet.Link
-	allowed map[string]containernet.Allowed
+	link    runtimeconfig.Link
+	allowed map[string]runtimeconfig.Allowed
 
 	mu      sync.Mutex
 	sockets []io.Closer

@@ -24,7 +24,6 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
-	"tinfoil/internal/containernet"
 	"tinfoil/internal/ecrregistry"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/secretstore"
@@ -160,7 +159,7 @@ func RemoveManagedExcept(ctx context.Context, config *Config, preserved map[stri
 		return fmt.Errorf("creating docker client: %w", err)
 	}
 	defer cli.Close()
-	links, err := containernet.Links(config)
+	links, err := runtimeconfig.Links(config)
 	if err != nil {
 		return err
 	}
@@ -340,7 +339,7 @@ func createAndStartContainer(ctx context.Context, cli *client.Client, c Containe
 	return nil
 }
 
-func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) (*container.Config, *container.HostConfig, *containernet.Link, error) {
+func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) (*container.Config, *container.HostConfig, *runtimeconfig.Link, error) {
 	if c.Image == "" {
 		return nil, nil, nil, fmt.Errorf("no image specified for container %s", c.Name)
 	}
@@ -379,7 +378,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		pidsLimit = &n
 	}
 
-	links, err := containernet.Links(cfg)
+	links, err := runtimeconfig.Links(cfg)
 	if err != nil {
 		return nil, nil, nil, err
 	}

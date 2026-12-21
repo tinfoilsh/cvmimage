@@ -1,4 +1,4 @@
-package containernet
+package runtimeconfig
 
 import (
 	"encoding/binary"
@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"tinfoil/internal/runtimeconfig"
+	"tinfoil/internal/containernet"
 )
 
 const linkBits = 30
@@ -23,16 +23,16 @@ type Link struct {
 }
 
 // Links alone decides container addresses; the holder, the relay and the shim only render them.
-func Links(config *runtimeconfig.Config) (map[string]Link, error) {
-	within := netip.MustParsePrefix(LinkCIDR)
+func Links(config *Config) (map[string]Link, error) {
+	within := netip.MustParsePrefix(containernet.LinkCIDR)
 	links := map[string]Link{}
 	for index, container := range config.Containers {
-		upstream := runtimeconfig.ShimUpstreamSet(config) && container.Name == config.ShimCfg.UpstreamContainer
+		upstream := ShimUpstreamSet(config) && container.Name == config.ShimCfg.UpstreamContainer
 		if len(container.Networks) == 0 && len(container.Ports) == 0 && !upstream {
 			continue
 		}
 		if index >= 1<<(linkBits-within.Bits()) {
-			return nil, fmt.Errorf("container %s: %s holds no /%d link %d", container.Name, LinkCIDR, linkBits, index)
+			return nil, fmt.Errorf("container %s: %s holds no /%d link %d", container.Name, containernet.LinkCIDR, linkBits, index)
 		}
 		portal := nth(within, uint32(index)<<(within.Addr().BitLen()-linkBits)+1)
 		link := Link{Index: index, Portal: portal, Address: portal.Next(), Egress: "closed"}
@@ -47,7 +47,7 @@ func Links(config *runtimeconfig.Config) (map[string]Link, error) {
 }
 
 // Peers maps each container to the others sharing one of its declared networks, in config order.
-func Peers(config *runtimeconfig.Config) map[string][]string {
+func Peers(config *Config) map[string][]string {
 	peers := map[string][]string{}
 	for _, container := range config.Containers {
 		for _, other := range config.Containers {
@@ -62,23 +62,23 @@ func Peers(config *runtimeconfig.Config) map[string][]string {
 
 // Allowed is an allowlist entry and the address its host has in the container's hosts file.
 type Allowed struct {
-	runtimeconfig.AllowEntry
+	AllowEntry
 	Address netip.Addr
 }
 
 // Allowlist gives each host of an allowlist network a synthetic address, in the order hosts are first listed.
-func Allowlist(network *runtimeconfig.NetworkSpec) ([]Allowed, error) {
+func Allowlist(network *NetworkSpec) ([]Allowed, error) {
 	addresses := map[string]netip.Addr{}
 	var allowed []Allowed
 	for _, raw := range network.Allow {
-		entry, err := runtimeconfig.ParseAllow(raw)
+		entry, err := ParseAllow(raw)
 		if err != nil {
 			return nil, err
 		}
 		entry.Host = strings.ToLower(entry.Host)
 		address, seen := addresses[entry.Host]
 		if !seen {
-			address = nth(netip.MustParsePrefix(SyntheticCIDR), uint32(len(addresses)+1))
+			address = nth(netip.MustParsePrefix(containernet.SyntheticCIDR), uint32(len(addresses)+1))
 			addresses[entry.Host] = address
 		}
 		allowed = append(allowed, Allowed{AllowEntry: entry, Address: address})

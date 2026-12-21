@@ -18,7 +18,6 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
-	"tinfoil/internal/containernet"
 	"tinfoil/internal/containers"
 	"tinfoil/internal/egress"
 	"tinfoil/internal/runtimeconfig"
@@ -278,7 +277,7 @@ func (m *manager) boot(override []byte) (result error) {
 		preserved[runtimeconfig.ReservedDebugContainerName] = true
 		// Every update rebuilds the links, and a kept container cannot be moved onto them.
 		for _, declared := range []*runtimeconfig.Config{previous, config} {
-			links, err := containernet.Links(declared)
+			links, err := runtimeconfig.Links(declared)
 			if err != nil {
 				return err
 			}

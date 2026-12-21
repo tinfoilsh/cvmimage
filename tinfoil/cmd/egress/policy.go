@@ -127,7 +127,7 @@ func loadPolicy() (*policy, error) {
 	if err != nil {
 		return nil, err
 	}
-	links, err := containernet.Links(config)
+	links, err := runtimeconfig.Links(config)
 	if err != nil {
 		return nil, err
 	}
@@ -141,9 +141,9 @@ func loadPolicy() (*policy, error) {
 			continue
 		}
 		if link.Egress != "closed" {
-			n := &namespace{name: container.Name, link: link, allowed: map[string]containernet.Allowed{}}
+			n := &namespace{name: container.Name, link: link, allowed: map[string]runtimeconfig.Allowed{}}
 			if link.Egress == "allowlist" {
-				allowed, err := containernet.Allowlist(config.Networks[link.Network])
+				allowed, err := runtimeconfig.Allowlist(config.Networks[link.Network])
 				if err != nil {
 					return nil, err
 				}

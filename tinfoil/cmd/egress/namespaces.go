@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	udpFlowIdle      = 2 * time.Minute
+	datagramIdle     = 2 * time.Minute
 	maxDatagram      = 1<<16 - 1
 	originalDstSpace = 64
 	hostDialTimeout  = 30 * time.Second
@@ -169,10 +169,10 @@ func (r *relay) intercept(ctx context.Context, name string, conn net.Conn, host,
 	containernet.Splice(server, upstream)
 }
 
-// serveDatagrams takes each flow's first datagram; the flow's connected holder socket takes the rest.
+// serveDatagrams takes each session's first datagram; the session's connected holder socket takes the rest.
 func (n *namespace) serveDatagrams(packets *net.UDPConn) {
-	// A flow's datagrams that arrive before its holder socket exists find its host channel here.
-	var flows sync.Map
+	// Datagrams that arrive before their session's holder socket exists find its host channel here.
+	var sessions sync.Map
 	buffer, oob := make([]byte, maxDatagram), make([]byte, originalDstSpace)
 	for {
 		size, oobSize, _, source, err := packets.ReadMsgUDPAddrPort(buffer, oob)
@@ -184,7 +184,7 @@ func (n *namespace) serveDatagrams(packets *net.UDPConn) {
 			continue
 		}
 		key := [2]netip.AddrPort{unmapped(source), destination}
-		if host, known := flows.Load(key); known {
+		if host, known := sessions.Load(key); known {
 			sendOrDrop(host.(*socket.Conn), buffer[:size])
 			continue
 		}
@@ -192,28 +192,28 @@ func (n *namespace) serveDatagrams(packets *net.UDPConn) {
 		if !allowed {
 			continue
 		}
-		flow, err := openFlow(containernet.HolderDir(n.name), destination, unmapped(source))
+		container, err := holderSocket(containernet.HolderDir(n.name), destination, unmapped(source))
 		if err != nil {
-			log.Printf("%s: udp flow to %s: %v", n.name, destination, err)
+			log.Printf("%s: udp to %s: %v", n.name, destination, err)
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
 		host, err := dialDatagrams(ctx, target)
 		cancel()
 		if err != nil {
-			flow.Close()
+			container.Close()
 			continue
 		}
 		sendOrDrop(host, buffer[:size])
-		flows.Store(key, host)
+		sessions.Store(key, host)
 		go func() {
-			pump(flow, host)
-			flows.Delete(key)
+			copyDatagrams(container, host)
+			sessions.Delete(key)
 		}()
 	}
 }
 
-func openFlow(dir string, local, remote netip.AddrPort) (*net.UDPConn, error) {
+func holderSocket(dir string, local, remote netip.AddrPort) (*net.UDPConn, error) {
 	files, err := containernet.Ask(dir, containernet.RequestUDP+" "+local.String()+" "+remote.String())
 	if err != nil {
 		return nil, err
@@ -240,9 +240,9 @@ func (n *namespace) datagramTarget(destination netip.AddrPort) (string, bool) {
 	return "", false
 }
 
-func pump(flow *net.UDPConn, host *socket.Conn) {
-	closeBoth := func() { flow.Close(); host.Close() }
-	idle := time.AfterFunc(udpFlowIdle, closeBoth)
+func copyDatagrams(container *net.UDPConn, host *socket.Conn) {
+	closeBoth := func() { container.Close(); host.Close() }
+	idle := time.AfterFunc(datagramIdle, closeBoth)
 	defer idle.Stop()
 	go func() {
 		buffer := make([]byte, maxDatagram)
@@ -252,17 +252,17 @@ func pump(flow *net.UDPConn, host *socket.Conn) {
 				closeBoth()
 				return
 			}
-			idle.Reset(udpFlowIdle)
-			flow.Write(buffer[:size])
+			idle.Reset(datagramIdle)
+			container.Write(buffer[:size])
 		}
 	}()
 	buffer := make([]byte, maxDatagram)
 	for {
-		size, err := flow.Read(buffer)
+		size, err := container.Read(buffer)
 		if err != nil {
 			break
 		}
-		idle.Reset(udpFlowIdle)
+		idle.Reset(datagramIdle)
 		sendOrDrop(host, buffer[:size])
 	}
 	closeBoth()

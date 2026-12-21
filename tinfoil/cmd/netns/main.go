@@ -164,8 +164,8 @@ func (h *holder) answer(request string, files []*os.File) ([]*os.File, error) {
 		if localErr != nil || remoteErr != nil {
 			return nil, fmt.Errorf("invalid udp request %q", request)
 		}
-		flow, err := socket(unix.SOCK_DGRAM, local, remote)
-		return []*os.File{flow}, err
+		udp, err := socket(unix.SOCK_DGRAM, local, remote)
+		return []*os.File{udp}, err
 	default:
 		containernet.CloseFiles(files)
 		return nil, fmt.Errorf("unknown request %q", request)

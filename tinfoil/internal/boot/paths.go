@@ -49,17 +49,17 @@ const (
 	ShimPIDPath               = "/run/tinfoil/pids/tinfoil-shim.pid"
 	EgressPIDPath             = "/run/tinfoil/pids/tinfoil-egress.pid"
 
-	// The relay takes the CVM's own connections on EgressSocket, and container relay sockets on EgressRegisterSocket.
-	EgressDir            = "/run/tinfoil/egress"
-	EgressSocket         = EgressDir + "/connect.sock"
-	EgressRegisterSocket = EgressDir + "/register.sock"
-	// EgressProxyAddress is the relay's CONNECT listener for dockerd, containerd and nvattest.
+	// The relay takes the CVM's own connections on EgressSocket, and each container's under EgressDir/containers.
+	EgressDir    = "/run/tinfoil/egress"
+	EgressSocket = EgressDir + "/connect.sock"
+	// EgressPullSocket is the relay's CONNECT listener for image pulls; dockerd reaches it as EgressProxyAddress.
+	EgressPullSocket   = EgressDir + "/pull.sock"
 	EgressProxyAddress = "127.0.0.1:3128"
 	// EgressCADir holds the bundle that allowlist containers trust, mounted at the same path.
 	EgressCADir         = "/run/tinfoil/egress-ca"
 	EgressCABundle      = EgressCADir + "/ca-bundle.pem"
 	HTTPChallengeSocket = "/run/tinfoil/acme/http01.sock"
-	// NetnsDir holds one directory per container network namespace: its holder's control socket and portals.
+	// NetnsDir holds one directory per container: its holder's notification socket and the container's listeners.
 	NetnsDir = "/run/tinfoil/netns"
 
 	// ShimListenPort is the public TLS port served by tinfoil-shim.

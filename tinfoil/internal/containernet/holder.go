@@ -1,12 +1,12 @@
 package containernet
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"net"
-	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -14,98 +14,67 @@ import (
 )
 
 const (
-	// HolderMount is where a holder sees its directory under boot.NetnsDir.
-	HolderMount   = "/run/tinfoil-netns"
-	controlSocket = "control.sock"
-	portalSuffix  = ".sock"
-	maxMessage    = 1024
-	maxFiles      = 8
+	// HolderMount is where a holder sees NotifyDir, ListenersDir and LoopbackDir of its directory under boot.NetnsDir.
+	HolderMount = "/run/tinfoil-netns"
+	// PeersMount holds one directory per peer, named by the peer's address: that peer's ListenersDir.
+	PeersMount = "/run/tinfoil-peers"
+	// EgressMount is where a holder with egress sees its directory under boot.EgressDir.
+	EgressMount = "/run/tinfoil-egress"
 
-	// Requests a holder answers. RequestUDP takes the address to bind and the address to connect.
-	RequestNetns = "netns"
-	RequestKeep  = "keep"
-	RequestRelay = "relay"
-	RequestUDP   = "udp"
+	// NotifySocket, in NotifyDir, is where the runtime hands a holder its container's seccomp notification descriptors.
+	NotifyDir    = "notify"
+	NotifySocket = NotifyDir + "/notify.sock"
+	// ListenersDir holds a socket per TCP port the container listens on beyond loopback, named by the port.
+	ListenersDir = "tcp"
+	// LoopbackDir holds a socket per TCP port the container listens on at a loopback address only.
+	LoopbackDir = "loopback"
 
-	ReplyOK = "ok"
+	// StreamSocket takes a container's outbound streams: the line "tcp ADDRESS:PORT", then the stream's bytes.
+	StreamSocket  = "stream.sock"
+	StreamRequest = "tcp"
+	// DatagramSocket takes a connection per container UDP socket; DatagramHeader bytes, the remote IPv4 address and big-endian port, precede each datagram.
+	DatagramSocket = "datagram.sock"
+	DatagramHeader = 6
 
-	// RegisterPrefix precedes the container name when tinfoil-containers hands the relay that container's sockets.
-	RegisterPrefix = "register "
+	// ClientName starts the abstract name a container's connecting socket is bound to; its source address and port follow.
+	ClientName = "tinfoil/"
+
+	// WrapCommand is the tinfoil-netns subcommand that runs a CVM service with boot.EgressProxyAddress leading to boot.EgressPullSocket.
+	WrapCommand = "wrap"
+
+	listenerRetry = 10 * time.Millisecond
 )
 
 func HolderDir(container string) string {
 	return filepath.Join(boot.NetnsDir, container)
 }
 
-func ControlSocket(dir string) string {
-	return filepath.Join(dir, controlSocket)
+func EgressDir(container string) string {
+	return filepath.Join(boot.EgressDir, "containers", container)
 }
 
-func PortalPath(dir string, port int) string {
-	return filepath.Join(dir, strconv.Itoa(port)+portalSuffix)
+func ListenerPath(dir string, port int) string {
+	return filepath.Join(dir, ListenersDir, strconv.Itoa(port))
 }
 
-func Send(conn *net.UnixConn, message string, files ...*os.File) error {
-	fds := make([]int, len(files))
-	for index, file := range files {
-		fds[index] = int(file.Fd())
-	}
-	var rights []byte
-	if len(fds) > 0 {
-		rights = unix.UnixRights(fds...)
-	}
-	_, _, err := conn.WriteMsgUnix([]byte(message), rights, nil)
-	return err
-}
-
-func Receive(conn *net.UnixConn) (string, []*os.File, error) {
-	message, oob := make([]byte, maxMessage), make([]byte, unix.CmsgSpace(maxFiles*4))
-	n, oobn, _, _, err := conn.ReadMsgUnix(message, oob)
+// DialListener connects to the socket a container listens on at port. The holder owns dir, so a symbolic link in its place is refused.
+func DialListener(ctx context.Context, dir string, port int) (net.Conn, error) {
+	fd, err := unix.Openat2(unix.AT_FDCWD, ListenerPath(dir, port), &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	if n == 0 && oobn == 0 {
-		return "", nil, errors.New("connection closed")
-	}
-	controls, err := unix.ParseSocketControlMessage(oob[:oobn])
-	if err != nil {
-		return "", nil, err
-	}
-	var files []*os.File
-	for _, control := range controls {
-		fds, err := unix.ParseUnixRights(&control)
-		if err != nil {
-			return "", nil, err
+	defer unix.Close(fd)
+	var dialer net.Dialer
+	// A full listener refuses at once where TCP would wait, so the wait is here.
+	for {
+		conn, err := dialer.DialContext(ctx, "unix", "/proc/self/fd/"+strconv.Itoa(fd))
+		if !errors.Is(err, unix.EAGAIN) {
+			return conn, err
 		}
-		for _, fd := range fds {
-			files = append(files, os.NewFile(uintptr(fd), "received"))
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(listenerRetry):
 		}
-	}
-	return string(message[:n]), files, nil
-}
-
-func Ask(dir, request string, files ...*os.File) ([]*os.File, error) {
-	conn, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: ControlSocket(dir), Net: "unixpacket"})
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	if err := Send(conn, request, files...); err != nil {
-		return nil, err
-	}
-	reply, received, err := Receive(conn)
-	if err == nil && reply != ReplyOK {
-		err = fmt.Errorf("holder: %s", reply)
-	}
-	if err != nil {
-		CloseFiles(received)
-		return nil, err
-	}
-	return received, nil
-}
-
-func CloseFiles(files []*os.File) {
-	for _, file := range files {
-		file.Close()
 	}
 }

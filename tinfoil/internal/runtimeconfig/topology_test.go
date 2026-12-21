@@ -25,6 +25,7 @@ func TestLinks(t *testing.T) {
 	want := map[string]Link{
 		"api":     {Index: 0, Portal: addr("172.16.0.1"), Address: addr("172.16.0.2"), Network: "web", Egress: "open"},
 		"worker":  {Index: 1, Portal: addr("172.16.0.5"), Address: addr("172.16.0.6"), Egress: "closed"},
+		"offline": {Index: 2, Portal: addr("172.16.0.9"), Address: addr("172.16.0.10"), Egress: "closed"},
 		"sandbox": {Index: 3, Portal: addr("172.16.0.13"), Address: addr("172.16.0.14"), Network: "web", Egress: "open"},
 	}
 	got, err := Links(config)

@@ -91,14 +91,6 @@ func ModelIsIsolated(config *Config, name string) bool {
 	return sharedconfig.ModelIsIsolated(config, name)
 }
 
-func ReservedDebugRuntimeEnabled(containerName string, debug bool) bool {
-	return sharedconfig.ReservedDebugRuntimeEnabled(containerName, options(debug))
-}
-
-func ShimUpstreamSet(config *Config) bool {
-	return sharedconfig.ShimUpstreamSet(config)
-}
-
 func HasReservedDebugContainer(config *Config) bool {
 	return sharedconfig.HasReservedDebugContainer(config)
 }

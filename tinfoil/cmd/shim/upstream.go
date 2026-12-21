@@ -11,14 +11,15 @@ import (
 
 const upstreamDialTimeout = 30 * time.Second
 
-// portal is where the shim dials one port of a container: the socket its holder serves.
+// portal is where the shim dials one port of a container: the listener at port under address, its holder's directory.
 type portal struct {
 	network string
 	address string
+	port    int
 }
 
 func portalTo(container string, port int) portal {
-	return portal{network: "unix", address: containernet.PortalPath(containernet.HolderDir(container), port)}
+	return portal{address: containernet.HolderDir(container), port: port}
 }
 
 func upstreamTransport(upstream portal) *http.Transport {
@@ -32,6 +33,9 @@ func upstreamTransport(upstream portal) *http.Transport {
 }
 
 func (p portal) dial(ctx context.Context) (net.Conn, error) {
+	if p.network == "" {
+		return containernet.DialListener(ctx, p.address, p.port)
+	}
 	var dialer net.Dialer
 	return dialer.DialContext(ctx, p.network, p.address)
 }

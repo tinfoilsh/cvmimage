@@ -37,14 +37,6 @@ const (
 // trustStoreVariables point the usual TLS libraries at the egress bundle.
 var trustStoreVariables = []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"}
 
-// A container's network namespace starts with the kernel's defaults, not the
-// CVM's settings. At its default of 1, this setting makes a connection that
-// was idle send again from its initial congestion window.
-const (
-	slowStartAfterIdleSysctl = "net.ipv4.tcp_slow_start_after_idle"
-	slowStartAfterIdleOff    = "0"
-)
-
 // containerLogsOff keeps no container output. Nothing in the CVM reads it
 // outside debug mode, and it can hold whatever a workload prints about the
 // requests it serves. Debug mode leaves Docker's default, which keeps all of
@@ -159,17 +151,10 @@ func RemoveManagedExcept(ctx context.Context, config *Config, preserved map[stri
 		return fmt.Errorf("creating docker client: %w", err)
 	}
 	defer cli.Close()
-	links, err := runtimeconfig.Links(config)
-	if err != nil {
-		return err
-	}
 	var errs []error
 	for _, declared := range config.Containers {
 		if preserved[declared.Name] {
 			continue
-		}
-		if _, linked := links[declared.Name]; linked {
-			forgetNamespace(declared.Name)
 		}
 		for _, name := range []string{declared.Name, declared.Name + netnsSuffix} {
 			_, err := cli.ContainerRemove(ctx, name, client.ContainerRemoveOptions{Force: true})
@@ -314,10 +299,8 @@ func createAndStartContainer(ctx context.Context, cli *client.Client, c Containe
 	if err != nil {
 		return err
 	}
-	if link != nil {
-		if err := startHolder(ctx, cli, c, cfg, *link, debug); err != nil {
-			return fmt.Errorf("starting network: %w", err)
-		}
+	if err := startHolder(ctx, cli, c, cfg, link, debug); err != nil {
+		return fmt.Errorf("starting network: %w", err)
 	}
 
 	log.Printf("Creating container %s", c.Name)
@@ -339,9 +322,9 @@ func createAndStartContainer(ctx context.Context, cli *client.Client, c Containe
 	return nil
 }
 
-func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) (*container.Config, *container.HostConfig, *runtimeconfig.Link, error) {
+func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) (*container.Config, *container.HostConfig, runtimeconfig.Link, error) {
 	if c.Image == "" {
-		return nil, nil, nil, fmt.Errorf("no image specified for container %s", c.Name)
+		return nil, nil, runtimeconfig.Link{}, fmt.Errorf("no image specified for container %s", c.Name)
 	}
 
 	// Build environment variables
@@ -380,9 +363,9 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 
 	links, err := runtimeconfig.Links(cfg)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, runtimeconfig.Link{}, err
 	}
-	link, linked := links[c.Name]
+	link := links[c.Name]
 
 	// Host configuration
 	hostConfig := &container.HostConfig{
@@ -419,11 +402,8 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.Binds = append(hostConfig.Binds, boot.AttestedKeysDir+"/"+id+":"+runtimeconfig.AttestedKeysContainerDir+"/"+id+":ro")
 	}
 	hostConfig.Resources.PidsLimit = pidsLimit
-	hostConfig.NetworkMode = "none"
-	if linked {
-		hostConfig.NetworkMode = container.NetworkMode("container:" + c.Name + netnsSuffix)
-	}
-	if linked && link.Egress == "allowlist" {
+	hostConfig.NetworkMode = container.NetworkMode("container:" + c.Name + netnsSuffix)
+	if link.Egress == "allowlist" {
 		hostConfig.Binds = append(hostConfig.Binds, boot.EgressCADir+":"+boot.EgressCADir+":ro")
 		for _, variable := range trustStoreVariables {
 			containerConfig.Env = append(containerConfig.Env, variable+"="+boot.EgressCABundle)
@@ -471,30 +451,21 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.Binds = append(hostConfig.Binds, boot.SealRegisterPath+":"+boot.SealRegisterPath)
 	}
 
-	if !c.CVMAdmin && runtimeconfig.ReservedDebugRuntimeEnabled(c.Name, debug) {
-		// tinctl ssh reaches the toolbox through the relay, on the CVM's loopback.
-		hostConfig.NetworkMode = "host"
-	}
-	hostConfig.Sysctls = networkSysctls(hostConfig.NetworkMode)
-
 	// GPU configuration
 	if err := configureGPUs(c.GPUs, hostConfig); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, runtimeconfig.Link{}, err
 	}
 
-	if !hostConfig.NetworkMode.IsContainer() {
-		return containerConfig, hostConfig, nil, nil
+	if !c.CVMAdmin {
+		// The holder's supervisor serves only the processes it can see.
+		hostConfig.PidMode = container.PidMode(hostConfig.NetworkMode)
+		profile, err := seccompProfile(c.Name)
+		if err != nil {
+			return nil, nil, runtimeconfig.Link{}, err
+		}
+		hostConfig.SecurityOpt = append(hostConfig.SecurityOpt, "seccomp="+profile)
 	}
-	return containerConfig, hostConfig, &link, nil
-}
-
-// networkSysctls returns the sysctls of a container's network namespace.
-// Docker accepts them only for a namespace of the container's own.
-func networkSysctls(mode container.NetworkMode) map[string]string {
-	if !mode.IsPrivate() {
-		return nil
-	}
-	return map[string]string{slowStartAfterIdleSysctl: slowStartAfterIdleOff}
+	return containerConfig, hostConfig, link, nil
 }
 
 func volumeBinds(vol string) []string {

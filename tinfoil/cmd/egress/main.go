@@ -15,7 +15,6 @@ import (
 const egressDirMode = 0o700
 
 type relay struct {
-	policy    *policy
 	authority *authority
 }
 
@@ -37,7 +36,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	r := &relay{policy: loaded}
+	r := &relay{}
 	if len(loaded.authenticated) > 0 {
 		if r.authority, err = newAuthority(loaded.authenticated); err != nil {
 			return err
@@ -55,23 +54,23 @@ func run() error {
 	}
 	defer cvm.Close()
 	go serveConnect(cvm, fixedEndpoint)
-	pulls, err := net.Listen("tcp4", boot.EgressProxyAddress)
+	pulls, err := listenUnix("unix", boot.EgressPullSocket)
 	if err != nil {
 		return err
 	}
 	defer pulls.Close()
 	go serveConnect(pulls, pullEndpoint)
-	registrations, err := listenUnix("unixpacket", boot.EgressRegisterSocket)
-	if err != nil {
-		return err
+	for _, n := range loaded.namespaces {
+		if err := n.serve(r); err != nil {
+			return err
+		}
 	}
-	defer registrations.Close()
-	go r.serveRegistrations(registrations.(*net.UnixListener))
-	if err := serveInboundStreams(boot.HTTPChallengePort, inboundTarget{network: "unix", address: boot.HTTPChallengeSocket}); err != nil {
+	challenge := func() (net.Conn, error) { return net.Dial("unix", boot.HTTPChallengeSocket) }
+	if err := serveInboundStreams(boot.HTTPChallengePort, challenge); err != nil {
 		return err
 	}
 	for port, target := range loaded.inboundTCP {
-		if err := serveInboundStreams(uint32(port), target); err != nil {
+		if err := serveInboundStreams(uint32(port), target.dial); err != nil {
 			return err
 		}
 	}

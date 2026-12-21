@@ -21,7 +21,4 @@ const (
 	// PrimaryResolver and SecondaryResolver are the measured resolvers an open network reaches over UDP.
 	PrimaryResolver   = "1.1.1.1"
 	SecondaryResolver = "1.0.0.1"
-
-	// WirePrefix names a container's veth to a peer, followed by the peer's link index.
-	WirePrefix = "wire"
 )

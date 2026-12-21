@@ -117,11 +117,6 @@ func run(ctx context.Context, invocation invocation) error {
 	runtimeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	egress.Install()
-	installed, err := loadRuntimeConfig(boot.RuntimeConfigPath, debug)
-	if err != nil {
-		return fmt.Errorf("reading installed config: %w", err)
-	}
-	go containers.KeepRelayRegistered(runtimeCtx, installed)
 	manager := &manager{
 		ctx:            runtimeCtx,
 		debug:          debug,
@@ -275,16 +270,6 @@ func (m *manager) boot(override []byte) (result error) {
 			return errors.New("debug config must retain tinfoil-debug-toolbox")
 		}
 		preserved[runtimeconfig.ReservedDebugContainerName] = true
-		// Every update rebuilds the links, and a kept container cannot be moved onto them.
-		for _, declared := range []*runtimeconfig.Config{previous, config} {
-			links, err := runtimeconfig.Links(declared)
-			if err != nil {
-				return err
-			}
-			if _, linked := links[runtimeconfig.ReservedDebugContainerName]; linked {
-				return fmt.Errorf("%s has a network link, so it cannot be kept across an update", runtimeconfig.ReservedDebugContainerName)
-			}
-		}
 	}
 	frozenEgress, err := freezeFromPIDFile(boot.EgressPIDPath)
 	if err != nil {

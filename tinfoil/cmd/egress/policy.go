@@ -2,13 +2,14 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"slices"
-	"strconv"
 
 	"tinfoil/internal/boot"
 	"tinfoil/internal/containernet"
@@ -16,7 +17,11 @@ import (
 	"tinfoil/internal/runtimeconfig"
 )
 
-const httpsPort = "443"
+const (
+	httpsPort = "443"
+	// debugPortFormat reads runtimeconfig.ReservedDebugPort, the port the debug toolbox serves SSH on in its container.
+	debugPortFormat = "%d/tcp"
+)
 
 // fixedHosts are the endpoints the CVM's own services reach besides those its measured config names.
 var fixedHosts = []string{
@@ -91,18 +96,25 @@ func pullEndpoint(target string) bool {
 
 // policy is what the installed config lets containers do.
 type policy struct {
-	namespaces map[string]*namespace
+	namespaces []*namespace
 	inboundTCP map[int]inboundTarget
 	// authenticated holds every host an allowlist reaches over TLS.
 	authenticated []string
 }
 
 type inboundTarget struct {
-	network, address string
+	container string
+	port      int
+}
+
+func (t inboundTarget) dial() (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
+	defer cancel()
+	return containernet.DialListener(ctx, containernet.HolderDir(t.container), t.port)
 }
 
 func loadPolicy() (*policy, error) {
-	result := &policy{namespaces: map[string]*namespace{}, inboundTCP: map[int]inboundTarget{}}
+	result := &policy{inboundTCP: map[int]inboundTarget{}}
 	_, debug, err := measuredConfig()
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
@@ -130,10 +142,7 @@ func loadPolicy() (*policy, error) {
 		return nil, err
 	}
 	for _, container := range config.Containers {
-		link, linked := links[container.Name]
-		if !linked {
-			continue
-		}
+		link := links[container.Name]
 		if link.Egress != "closed" {
 			n := &namespace{name: container.Name, link: link, allowed: map[string]runtimeconfig.Allowed{}}
 			if link.Egress == "allowlist" {
@@ -148,7 +157,7 @@ func loadPolicy() (*policy, error) {
 					}
 				}
 			}
-			result.namespaces[container.Name] = n
+			result.namespaces = append(result.namespaces, n)
 		}
 		mappings, err := runtimeconfig.ParsePorts(container.Ports)
 		if err != nil {
@@ -158,12 +167,15 @@ func loadPolicy() (*policy, error) {
 			if mapping.UDP || !slices.Contains(inbound, runtimeconfig.InboundPort{Port: mapping.Host}) {
 				continue
 			}
-			result.inboundTCP[mapping.Host] = inboundTarget{network: "unix", address: containernet.PortalPath(containernet.HolderDir(container.Name), mapping.Container)}
+			result.inboundTCP[mapping.Host] = inboundTarget{container: container.Name, port: mapping.Container}
 		}
 	}
 	if debug && runtimeconfig.HasReservedDebugContainer(config) {
-		// The debug toolbox shares the CVM's namespace and serves SSH on its loopback.
-		result.inboundTCP[runtimeconfig.ReservedDebugHostPort] = inboundTarget{network: "tcp", address: net.JoinHostPort("127.0.0.1", strconv.Itoa(runtimeconfig.ReservedDebugHostPort))}
+		var port int
+		if _, err := fmt.Sscanf(runtimeconfig.ReservedDebugPort, debugPortFormat, &port); err != nil {
+			return nil, err
+		}
+		result.inboundTCP[runtimeconfig.ReservedDebugHostPort] = inboundTarget{container: runtimeconfig.ReservedDebugContainerName, port: port}
 	}
 	return result, nil
 }

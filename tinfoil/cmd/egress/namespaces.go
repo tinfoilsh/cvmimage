@@ -3,85 +3,54 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"io"
+	"encoding/binary"
 	"log"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/mdlayher/socket"
-	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/containernet"
 	"tinfoil/internal/runtimeconfig"
 )
 
 const (
-	datagramIdle     = 2 * time.Minute
-	maxDatagram      = 1<<16 - 1
-	originalDstSpace = 64
-	hostDialTimeout  = 30 * time.Second
+	datagramIdle    = 2 * time.Minute
+	maxDatagram     = 1<<16 - 1
+	hostDialTimeout = 30 * time.Second
 )
 
-// namespace is a container namespace with egress, and the relay sockets its holder last handed over.
+// namespace is a container namespace with egress.
 type namespace struct {
 	name    string
 	link    runtimeconfig.Link
 	allowed map[string]runtimeconfig.Allowed
-
-	mu      sync.Mutex
-	sockets []io.Closer
 }
 
-// serveRegistrations takes relay sockets from tinfoil-containers.
-func (r *relay) serveRegistrations(listener *net.UnixListener) {
-	for {
-		conn, err := listener.AcceptUnix()
-		if err != nil {
-			return
-		}
-		go func() {
-			defer conn.Close()
-			for {
-				message, files, err := containernet.Receive(conn)
-				if err != nil {
-					return
-				}
-				name, registering := strings.CutPrefix(message, containernet.RegisterPrefix)
-				n := r.policy.namespaces[name]
-				if !registering || n == nil || len(files) != 2 {
-					log.Printf("refusing registration %q with %d sockets", message, len(files))
-					containernet.CloseFiles(files)
-					continue
-				}
-				n.install(r, files[0], files[1])
-			}
-		}()
+// serve listens in the directory n's holder mounts, replacing only the sockets a previous relay left in it.
+func (n *namespace) serve(r *relay) error {
+	dir := containernet.EgressDir(n.name)
+	if err := os.MkdirAll(dir, egressDirMode); err != nil {
+		return err
 	}
-}
-
-// install replaces n's relay sockets; closing the old ones ends their loops.
-func (n *namespace) install(r *relay, tcp, udp *os.File) {
-	listener, err := net.FileListener(tcp)
-	packets, packetErr := net.FilePacketConn(udp)
-	containernet.CloseFiles([]*os.File{tcp, udp})
-	if err != nil || packetErr != nil {
-		log.Printf("%s: relay sockets: %v %v", n.name, err, packetErr)
-		return
+	streams, err := listenUnix("unix", filepath.Join(dir, containernet.StreamSocket))
+	if err != nil {
+		return err
 	}
-	n.mu.Lock()
-	for _, old := range n.sockets {
-		old.Close()
+	datagrams, err := listenUnix("unixpacket", filepath.Join(dir, containernet.DatagramSocket))
+	if err != nil {
+		return err
 	}
-	n.sockets = []io.Closer{listener, packets}
-	n.mu.Unlock()
 	log.Printf("%s: relaying %s egress", n.name, n.link.Egress)
-	go n.serveStreams(r, listener)
-	go n.serveDatagrams(packets.(*net.UDPConn))
+	go n.serveStreams(r, streams)
+	go n.serveDatagrams(datagrams)
+	return nil
 }
 
 func (n *namespace) serveStreams(r *relay, listener net.Listener) {
@@ -94,10 +63,17 @@ func (n *namespace) serveStreams(r *relay, listener net.Listener) {
 	}
 }
 
-// stream relays one TCP flow. Its destination is only ever the accepted socket's local address.
+// stream relays one TCP stream. Its destination is only ever the one its request line names.
 func (n *namespace) stream(r *relay, conn net.Conn) {
-	destination := conn.LocalAddr().(*net.TCPAddr).AddrPort()
-	destination = netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())
+	conn.SetReadDeadline(time.Now().Add(connectHeaderTimeout))
+	line, err := readLine(conn)
+	address, requested := strings.CutPrefix(line, containernet.StreamRequest+" ")
+	destination, parseErr := netip.ParseAddrPort(address)
+	if err != nil || !requested || parseErr != nil {
+		conn.Close()
+		return
+	}
+	conn.SetReadDeadline(time.Time{})
 	ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
 	defer cancel()
 	if internal(destination.Addr()) {
@@ -169,61 +145,55 @@ func (r *relay) intercept(ctx context.Context, name string, conn net.Conn, host,
 	containernet.Splice(server, upstream)
 }
 
-// serveDatagrams takes each session's first datagram; the session's connected holder socket takes the rest.
-func (n *namespace) serveDatagrams(packets *net.UDPConn) {
-	// Datagrams that arrive before their session's holder socket exists find its host channel here.
-	var sessions sync.Map
-	buffer, oob := make([]byte, maxDatagram), make([]byte, originalDstSpace)
+func (n *namespace) serveDatagrams(listener net.Listener) {
 	for {
-		size, oobSize, _, source, err := packets.ReadMsgUDPAddrPort(buffer, oob)
+		conn, err := listener.Accept()
 		if err != nil {
 			return
 		}
-		destination, ok := originalDestination(oob[:oobSize])
-		if !ok {
+		go n.datagrams(conn.(*net.UnixConn))
+	}
+}
+
+// datagrams relays one container UDP socket. Each destination it may reach gets a host channel of its own.
+func (n *namespace) datagrams(container *net.UnixConn) {
+	var sessions sync.Map
+	message := make([]byte, containernet.DatagramHeader+maxDatagram)
+	for {
+		size, err := container.Read(message)
+		if err != nil || size < containernet.DatagramHeader {
+			break
+		}
+		remote, payload := [containernet.DatagramHeader]byte(message), message[containernet.DatagramHeader:size]
+		if known, ok := sessions.Load(remote); ok {
+			host := known.(*socket.Conn)
+			host.SetReadDeadline(time.Now().Add(datagramIdle))
+			sendOrDrop(host, payload)
 			continue
 		}
-		key := [2]netip.AddrPort{unmapped(source), destination}
-		if host, known := sessions.Load(key); known {
-			sendOrDrop(host.(*socket.Conn), buffer[:size])
-			continue
-		}
+		destination := netip.AddrPortFrom(netip.AddrFrom4([net.IPv4len]byte(remote[:])), binary.BigEndian.Uint16(remote[net.IPv4len:]))
 		target, allowed := n.datagramTarget(destination)
 		if !allowed {
-			continue
-		}
-		container, err := holderSocket(containernet.HolderDir(n.name), destination, unmapped(source))
-		if err != nil {
-			log.Printf("%s: udp to %s: %v", n.name, destination, err)
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
 		host, err := dialDatagrams(ctx, target)
 		cancel()
 		if err != nil {
-			container.Close()
 			continue
 		}
-		sendOrDrop(host, buffer[:size])
-		sessions.Store(key, host)
+		sendOrDrop(host, payload)
+		sessions.Store(remote, host)
 		go func() {
-			copyDatagrams(container, host)
-			sessions.Delete(key)
+			copyReplies(container, host, remote)
+			sessions.Delete(remote)
 		}()
 	}
-}
-
-func holderSocket(dir string, local, remote netip.AddrPort) (*net.UDPConn, error) {
-	files, err := containernet.Ask(dir, containernet.RequestUDP+" "+local.String()+" "+remote.String())
-	if err != nil {
-		return nil, err
-	}
-	defer containernet.CloseFiles(files)
-	packets, err := net.FilePacketConn(files[0])
-	if err != nil {
-		return nil, err
-	}
-	return packets.(*net.UDPConn), nil
+	container.Close()
+	sessions.Range(func(_, host any) bool {
+		host.(*socket.Conn).Close()
+		return true
+	})
 }
 
 func (n *namespace) datagramTarget(destination netip.AddrPort) (string, bool) {
@@ -240,51 +210,16 @@ func (n *namespace) datagramTarget(destination netip.AddrPort) (string, bool) {
 	return "", false
 }
 
-func copyDatagrams(container *net.UDPConn, host *socket.Conn) {
-	closeBoth := func() { container.Close(); host.Close() }
-	idle := time.AfterFunc(datagramIdle, closeBoth)
-	defer idle.Stop()
-	go func() {
-		buffer := make([]byte, maxDatagram)
-		for {
-			size, err := host.Read(buffer)
-			if err != nil {
-				closeBoth()
-				return
-			}
-			idle.Reset(datagramIdle)
-			container.Write(buffer[:size])
-		}
-	}()
-	buffer := make([]byte, maxDatagram)
+// copyReplies returns a session's datagrams to the container, each behind remote's address, until the session is idle.
+func copyReplies(container *net.UnixConn, host *socket.Conn, remote [containernet.DatagramHeader]byte) {
+	message := append(remote[:], make([]byte, maxDatagram)...)
 	for {
-		size, err := container.Read(buffer)
+		host.SetReadDeadline(time.Now().Add(datagramIdle))
+		size, err := host.Read(message[len(remote):])
 		if err != nil {
 			break
 		}
-		idle.Reset(datagramIdle)
-		sendOrDrop(host, buffer[:size])
+		sendOrDrop(container, message[:len(remote)+size])
 	}
-	closeBoth()
-}
-
-func originalDestination(oob []byte) (netip.AddrPort, bool) {
-	controls, err := unix.ParseSocketControlMessage(oob)
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	for _, control := range controls {
-		if control.Header.Level != unix.SOL_IP || control.Header.Type != unix.IP_ORIGDSTADDR {
-			continue
-		}
-		address, err := unix.ParseOrigDstAddr(&control)
-		if inet, ok := address.(*unix.SockaddrInet4); err == nil && ok {
-			return netip.AddrPortFrom(netip.AddrFrom4(inet.Addr), uint16(inet.Port)), true
-		}
-	}
-	return netip.AddrPort{}, false
-}
-
-func unmapped(address netip.AddrPort) netip.AddrPort {
-	return netip.AddrPortFrom(address.Addr().Unmap(), address.Port())
+	host.Close()
 }

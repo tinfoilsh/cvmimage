@@ -12,7 +12,7 @@ import (
 
 const linkBits = 30
 
-// Link is a container's network namespace: its own address, and the portal address the CVM reaches it from.
+// Link is a container's place among the others: its own address, and the portal address it sees the CVM connect from.
 type Link struct {
 	Index   int
 	Portal  netip.Addr
@@ -22,15 +22,11 @@ type Link struct {
 	Egress  string
 }
 
-// Links alone decides container addresses; the holder, the relay and the shim only render them.
+// Links alone decides container addresses; the holders only report them.
 func Links(config *Config) (map[string]Link, error) {
 	within := netip.MustParsePrefix(containernet.LinkCIDR)
 	links := map[string]Link{}
 	for index, container := range config.Containers {
-		upstream := ShimUpstreamSet(config) && container.Name == config.ShimCfg.UpstreamContainer
-		if len(container.Networks) == 0 && len(container.Ports) == 0 && !upstream {
-			continue
-		}
 		if index >= 1<<(linkBits-within.Bits()) {
 			return nil, fmt.Errorf("container %s: %s holds no /%d link %d", container.Name, containernet.LinkCIDR, linkBits, index)
 		}

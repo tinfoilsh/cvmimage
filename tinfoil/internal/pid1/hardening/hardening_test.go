@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -21,11 +20,11 @@ func TestServicePoliciesAreExact(t *testing.T) {
 		},
 		ServiceContainers: {
 			noNewPrivileges:      true,
-			boundCapabilities:    []int{unix.CAP_NET_ADMIN, unix.CAP_BPF},
+			boundCapabilities:    []int{},
 			restrictFilesystems:  true,
-			deniedSyscalls:       slices.DeleteFunc(slices.Clone(restrictedServiceSyscalls), func(number uint32) bool { return number == unix.SYS_BPF }),
+			deniedSyscalls:       restrictedServiceSyscalls,
 			restrictNamespaceOps: true,
-			allowedSocketDomains: []uint32{unix.AF_UNIX, unix.AF_NETLINK},
+			allowedSocketDomains: []uint32{unix.AF_UNIX},
 		},
 		ServiceEgress: {
 			noNewPrivileges:      true,
@@ -33,7 +32,7 @@ func TestServicePoliciesAreExact(t *testing.T) {
 			restrictFilesystems:  true,
 			deniedSyscalls:       restrictedServiceSyscalls,
 			restrictNamespaceOps: true,
-			allowedSocketDomains: []uint32{unix.AF_UNIX, unix.AF_VSOCK, unix.AF_INET},
+			allowedSocketDomains: []uint32{unix.AF_UNIX, unix.AF_VSOCK},
 		},
 		ServiceShim: {
 			noNewPrivileges:          true,
@@ -135,7 +134,7 @@ func TestApplyServiceAppliesFilesystemsCapabilitiesAndSeccompInOrder(t *testing.
 	if got := kernel.calls[len(kernel.calls)-1]; got != "restrict-syscalls" {
 		t.Fatalf("last call = %q, want restrict-syscalls; all calls: %v", got, kernel.calls)
 	}
-	if want := []uint32{unix.AF_UNIX, unix.AF_VSOCK, unix.AF_INET}; !reflect.DeepEqual(kernel.socketDomains, want) {
+	if want := []uint32{unix.AF_UNIX, unix.AF_VSOCK}; !reflect.DeepEqual(kernel.socketDomains, want) {
 		t.Fatalf("socket domains = %v, want %v", kernel.socketDomains, want)
 	}
 	if !reflect.DeepEqual(kernel.deniedSyscalls, restrictedServiceSyscalls) || !kernel.restrictNamespaceOps {

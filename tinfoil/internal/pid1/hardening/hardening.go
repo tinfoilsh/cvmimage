@@ -6,7 +6,6 @@ package hardening
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 
 	"golang.org/x/sys/unix"
@@ -144,18 +143,12 @@ func policyFor(service Service) (servicePolicy, bool) {
 			allowedSocketDomains: []uint32{unix.AF_UNIX},
 		}, true
 	case ServiceContainers:
-		// It loads each container namespace's socket-lookup program and relay map.
-		policy := restrictedServicePolicy(
-			[]int{unix.CAP_NET_ADMIN, unix.CAP_BPF},
-			[]uint32{unix.AF_UNIX, unix.AF_NETLINK},
-		)
-		policy.deniedSyscalls = slices.DeleteFunc(slices.Clone(policy.deniedSyscalls), func(number uint32) bool { return number == unix.SYS_BPF })
-		return policy, true
+		return restrictedServicePolicy([]int{}, []uint32{unix.AF_UNIX}), true
 	case ServiceEgress:
 		// Without NET_BIND_SERVICE no vsock port below 1024 can be bound.
 		return restrictedServicePolicy(
 			[]int{unix.CAP_NET_BIND_SERVICE},
-			[]uint32{unix.AF_UNIX, unix.AF_VSOCK, unix.AF_INET},
+			[]uint32{unix.AF_UNIX, unix.AF_VSOCK},
 		), true
 	case ServiceShim:
 		policy := restrictedServicePolicy([]int{}, []uint32{unix.AF_UNIX})

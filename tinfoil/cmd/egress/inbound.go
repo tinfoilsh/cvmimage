@@ -11,7 +11,7 @@ import (
 	"tinfoil/internal/containernet"
 )
 
-func serveInboundStreams(port uint32, target inboundTarget) error {
+func serveInboundStreams(port uint32, dial func() (net.Conn, error)) error {
 	listener, err := vsock.ListenContextID(unix.VMADDR_CID_ANY, port, nil)
 	if err != nil {
 		return err
@@ -24,7 +24,7 @@ func serveInboundStreams(port uint32, target inboundTarget) error {
 			}
 			boot.WidenVsockWindow(conn.(syscall.Conn))
 			go func() {
-				upstream, err := net.Dial(target.network, target.address)
+				upstream, err := dial()
 				if err != nil {
 					conn.Close()
 					return

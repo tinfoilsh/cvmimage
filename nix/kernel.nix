@@ -58,7 +58,6 @@ let
       ./patches/kernel-vsock-rx-batching.patch
       ./patches/kernel-vsock-hash-peer-port.patch
       ./patches/kernel-vsock-shared-rx-ring.patch
-      ./patches/kernel-vsock-multiqueue.patch
     ];
   };
 

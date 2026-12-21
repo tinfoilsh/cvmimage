@@ -30,23 +30,22 @@ let
   # Keep library directories whole for NSS, provider, and other dlopen-only edges.
   ubuntuPayloadPaths = [
     "etc/bindresvport.blacklist"
-    "etc/netconfig"
     "etc/gai.conf"
     "etc/ld.so.conf"
     "etc/ld.so.conf.d"
     "etc/mke2fs.conf"
     "etc/ssl/openssl.cnf"
-    "usr/bin/ip"
     "usr/lib/ssl/cert.pem"
     "usr/lib/ssl/certs"
     "usr/lib/ssl/openssl.cnf"
     "usr/lib/ssl/private"
     "usr/lib/x86_64-linux-gnu"
     "usr/lib64/ld-linux-x86-64.so.2"
-    "usr/sbin/ip"
     "usr/sbin/ldconfig"
     "usr/sbin/mke2fs"
     "usr/sbin/mkfs.ext4"
+  ] ++ pkgs.lib.optionals gpuSupport [
+    "etc/netconfig"
   ];
 
   # The measured host owns CUDA, CDI, attestation, and fabric operation only.

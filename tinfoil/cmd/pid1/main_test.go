@@ -209,7 +209,6 @@ func TestLifecycleOrdersLoopbackThenNVIDIABeforeContainerd(t *testing.T) {
 	defer mu.Unlock()
 	filesystems := slices.Index(events, "runtime-filesystems")
 	console := slices.Index(events, "debug-console")
-	loopback := slices.Index(events, "loopback")
 	bootstrap := slices.Index(events, "nvidia-bootstrap")
 	lock := slices.Index(events, "module-lock")
 	egress := slices.Index(events, egressName)
@@ -218,7 +217,7 @@ func TestLifecycleOrdersLoopbackThenNVIDIABeforeContainerd(t *testing.T) {
 	containers := slices.Index(events, containersName)
 	shim := slices.Index(events, shimName)
 	boot := slices.Index(events, string(hardening.ServiceBoot))
-	if filesystems < 0 || console != filesystems+1 || loopback != console+1 || bootstrap != loopback+1 || lock != bootstrap+1 || egress <= lock || containerd <= egress || docker <= containerd || shim <= docker || boot <= shim || containers <= boot {
+	if filesystems < 0 || console != filesystems+1 || bootstrap != console+1 || lock != bootstrap+1 || egress <= lock || containerd <= egress || docker <= containerd || shim <= docker || boot <= shim || containers <= boot {
 		t.Fatalf("startup events = %v", events)
 	}
 }

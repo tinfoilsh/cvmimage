@@ -266,9 +266,6 @@ func runLifecycle(parent context.Context, deps lifecycleDeps, readiness *readine
 		return err
 	}
 	defer secretHandoff.Close()
-	if err := deps.oneShot(bootCtx, command("loopback", "/usr/sbin/ip", "link", "set", "dev", "lo", "up")); err != nil {
-		return err
-	}
 	if err := deps.nvidia(bootCtx); err != nil {
 		return err
 	}

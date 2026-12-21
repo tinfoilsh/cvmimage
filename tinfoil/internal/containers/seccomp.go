@@ -15,7 +15,6 @@ import (
 // The arguments that decide whether a call needs the holder's supervisor.
 const (
 	socketDomain    = 0
-	acceptAddress   = 1
 	optionLevel     = 1
 	optionName      = 2
 	datagramAddress = 4
@@ -33,9 +32,7 @@ func emulatedCalls() []specs.LinuxSyscall {
 		{Names: []string{"socket"}, Action: specs.ActAllow, Args: when(socketDomain, specs.OpEqualTo, unix.AF_NETLINK)},
 		{Names: []string{"socket"}, Action: specs.ActNotify, Args: when(socketDomain, specs.OpEqualTo, unix.AF_INET)},
 		{Names: []string{"socket"}, Action: specs.ActErrno, ErrnoRet: &unsupported, Args: when(socketDomain, specs.OpEqualTo, unix.AF_INET6)},
-		{Names: []string{"bind", "connect", "getsockname", "getpeername", "getsockopt", "sendmsg", "recvmsg", "sendmmsg", "recvmmsg"}, Action: specs.ActNotify},
-		{Names: []string{"accept", "accept4"}, Action: specs.ActAllow, Args: when(acceptAddress, specs.OpEqualTo, noAddress)},
-		{Names: []string{"accept", "accept4"}, Action: specs.ActNotify, Args: when(acceptAddress, specs.OpNotEqual, noAddress)},
+		{Names: []string{"bind", "connect", "accept", "accept4", "getsockname", "getpeername", "getsockopt", "sendmsg", "recvmsg", "sendmmsg", "recvmmsg"}, Action: specs.ActNotify},
 		{Names: []string{"sendto", "recvfrom"}, Action: specs.ActAllow, Args: when(datagramAddress, specs.OpEqualTo, noAddress)},
 		{Names: []string{"sendto", "recvfrom"}, Action: specs.ActNotify, Args: when(datagramAddress, specs.OpNotEqual, noAddress)},
 		{Names: []string{"setsockopt"}, Action: specs.ActAllow, Args: append(when(optionLevel, specs.OpEqualTo, unix.SOL_SOCKET), when(optionName, specs.OpNotEqual, unix.SO_REUSEPORT)...)},

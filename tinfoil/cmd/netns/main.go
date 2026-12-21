@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"syscall"
 
+	inetshim "github.com/tinfoilsh/inet-shim"
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/boot"
@@ -129,7 +130,7 @@ func become(command []string, to int) error {
 	<-started
 	// The filter belongs to the thread that installs it, and stays with what that thread executes.
 	runtime.LockOSThread()
-	listener, err := inet.Filter()
+	listener, err := inetshim.Filter()
 	if err != nil {
 		return err
 	}

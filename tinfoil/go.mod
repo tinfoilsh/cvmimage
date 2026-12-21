@@ -27,6 +27,7 @@ require (
 	github.com/prometheus/common v0.72.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tinfoilsh/encrypted-http-body-protocol v0.8.0
+	github.com/tinfoilsh/inet-shim v0.0.0-20261221225113-289a94af2fd8
 	github.com/tinfoilsh/modelwrap v0.3.0
 	github.com/tinfoilsh/tinfoil-config v0.3.4-0.20261221082753-80806ad12da9
 	github.com/tinfoilsh/tinfoil-go v0.18.2

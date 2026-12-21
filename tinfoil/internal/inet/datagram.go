@@ -197,43 +197,84 @@ func (c *call) own() (int, *datagram, error) {
 	return fd, d, nil
 }
 
-func (c *call) sendto() (int64, error) {
+// carry carries out a send or receive on one of the supervisor's datagram sockets, and leaves any other socket's to the kernel.
+func (c *call) carry() (int64, error) {
 	fd, d, err := c.own()
 	if err != nil {
 		return 0, err
 	}
 	defer unix.Close(fd)
-	family, to := c.address(c.args[4], c.args[5])
-	switch {
-	case family != unix.AF_INET:
-		return 0, errProceed
-	case c.args[2] > maxDatagram:
-		return 0, unix.EMSGSIZE
+	switch c.number {
+	case unix.SYS_SENDTO:
+		family, to := c.address(c.args[4], c.args[5])
+		switch {
+		case family != unix.AF_INET:
+			return 0, errProceed
+		case c.args[2] > maxDatagram:
+			return 0, unix.EMSGSIZE
+		}
+		return c.forward(d, to, []unix.RemoteIovec{{Base: uintptr(c.args[1]), Len: int(c.args[2])}})
+	case unix.SYS_SENDMSG:
+		return c.sendOne(d, c.args[1])
+	case unix.SYS_SENDMMSG:
+		return c.batch(func(at uint64, _ int) (int64, error) { return c.sendOne(d, at) })
+	case unix.SYS_RECVFROM:
+		buffers := []unix.RemoteIovec{{Base: uintptr(c.args[1]), Len: int(min(c.args[2], maxDatagram))}}
+		size, _, from, err := c.receive(fd, d, int(int32(c.args[3])), buffers)
+		if err != nil {
+			return 0, err
+		}
+		return size, c.putAddress(from, c.args[4], c.args[5])
+	case unix.SYS_RECVMSG:
+		return c.receiveOne(fd, d, c.args[1], int(int32(c.args[2])))
 	}
-	return c.forward(d, to, []unix.RemoteIovec{{Base: uintptr(c.args[1]), Len: int(c.args[2])}})
+	return c.batch(func(at uint64, flags int) (int64, error) {
+		return c.receiveOne(fd, d, at, flags|int(int32(c.args[3])))
+	})
 }
 
-func (c *call) sendmsg() (int64, error) {
-	fd, d, err := c.own()
+// sendOne sends the message at an address in the caller's memory, to the socket's own destination when it names none.
+func (c *call) sendOne(d *datagram, at uint64) (int64, error) {
+	m, buffers, more, err := c.msghdr(at, maxDatagram)
 	if err != nil {
 		return 0, err
 	}
-	defer unix.Close(fd)
-	m, buffers, more, err := c.msghdr(maxDatagram)
+	named := m.name != 0 && m.nameSize != 0
 	family, to := c.address(m.name, uint64(m.nameSize))
-	c.s.mu.Lock()
-	connected := d.remote.IsValid()
-	c.s.mu.Unlock()
+	if !named {
+		c.s.mu.Lock()
+		to = d.remote
+		c.s.mu.Unlock()
+	}
 	switch {
-	case err == nil && m.name == 0 && !connected:
+	case !named && !to.IsValid():
 		return 0, unix.EDESTADDRREQ
-	case err != nil || family != unix.AF_INET:
-		// A message that names no destination is the socket's own to send.
-		return 0, errProceed
+	case named && family != unix.AF_INET:
+		return 0, unix.EAFNOSUPPORT
 	case more:
 		return 0, unix.EMSGSIZE
 	}
 	return c.forward(d, to, buffers)
+}
+
+// batch runs one on each message of the caller's vector, the first as the call asks and the rest without waiting, stores each result as that message's length, and gives how many succeeded.
+func (c *call) batch(one func(at uint64, flags int) (int64, error)) (int64, error) {
+	var done uint64
+	for flags := 0; done < min(uint64(uint32(c.args[2])), maxVectors); done, flags = done+1, unix.MSG_DONTWAIT {
+		at := c.args[1] + done*uint64(unsafe.Sizeof(batched{}))
+		size, err := one(at, flags)
+		if err == nil {
+			length := uint32(size)
+			err = c.write(at+uint64(unsafe.Offsetof(batched{}.size)), bytesOf(&length))
+		}
+		switch {
+		case err == errDone, err != nil && done == 0:
+			return 0, err
+		case err != nil:
+			return int64(done), nil
+		}
+	}
+	return int64(done), nil
 }
 
 func (c *call) forward(d *datagram, to netip.AddrPort, buffers []unix.RemoteIovec) (int64, error) {
@@ -257,28 +298,9 @@ func room(buffers []unix.RemoteIovec) (size int) {
 	return size
 }
 
-func (c *call) recvfrom() (int64, error) {
-	fd, d, err := c.own()
-	if err != nil {
-		return 0, err
-	}
-	defer unix.Close(fd)
-	buffers := []unix.RemoteIovec{{Base: uintptr(c.args[1]), Len: int(min(c.args[2], maxDatagram))}}
-	size, _, from, err := c.receive(fd, d, int(int32(c.args[3])), buffers)
-	if err != nil {
-		return 0, err
-	}
-	return size, c.putAddress(from, c.args[4], c.args[5])
-}
-
-func (c *call) recvmsg() (int64, error) {
-	fd, d, err := c.own()
-	if err != nil {
-		return 0, err
-	}
-	defer unix.Close(fd)
-	flags := int(int32(c.args[2]))
-	m, buffers, _, err := c.msghdr(maxDatagram)
+// receiveOne receives into the message at an address in the caller's memory.
+func (c *call) receiveOne(fd int, d *datagram, at uint64, flags int) (int64, error) {
+	m, buffers, _, err := c.msghdr(at, maxDatagram)
 	switch {
 	case err != nil:
 		return 0, err
@@ -293,10 +315,10 @@ func (c *call) recvmsg() (int64, error) {
 	if truncated {
 		m.flags = unix.MSG_TRUNC
 	}
-	if err := c.write(c.args[1]+uint64(unsafe.Offsetof(m.controlSize)), bytesOf(&m)[unsafe.Offsetof(m.controlSize):]); err != nil || m.name == 0 {
+	if err := c.write(at+uint64(unsafe.Offsetof(m.controlSize)), bytesOf(&m)[unsafe.Offsetof(m.controlSize):]); err != nil || m.name == 0 {
 		return size, err
 	}
-	return size, c.putAddress(from, m.name, c.args[1]+uint64(unsafe.Offsetof(m.nameSize)))
+	return size, c.putAddress(from, m.name, at+uint64(unsafe.Offsetof(m.nameSize)))
 }
 
 func (c *call) receive(fd int, d *datagram, flags int, buffers []unix.RemoteIovec) (result int64, truncated bool, from netip.AddrPort, err error) {

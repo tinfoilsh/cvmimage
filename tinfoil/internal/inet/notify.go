@@ -19,7 +19,7 @@ const (
 	arg1Offset   = 24
 )
 
-// The kernel's struct seccomp_notif, seccomp_notif_resp, seccomp_notif_addfd, msghdr, iovec and sockaddr_in.
+// The kernel's struct seccomp_notif, seccomp_notif_resp, seccomp_notif_addfd, msghdr, mmsghdr, iovec and sockaddr_in.
 type notification struct {
 	id      uint64
 	pid     uint32
@@ -55,6 +55,12 @@ type message struct {
 	controlSize uint64
 	flags       int32
 	_           int32
+}
+
+type batched struct {
+	message
+	size uint32
+	_    uint32
 }
 
 type vector struct {
@@ -181,8 +187,8 @@ func (c *call) transfer(move func(int, []unix.Iovec, []unix.RemoteIovec, uint) (
 	return nil
 }
 
-func (c *call) msghdr(limit int) (m message, buffers []unix.RemoteIovec, more bool, err error) {
-	if err = c.read(c.args[1], bytesOf(&m)); err != nil {
+func (c *call) msghdr(at uint64, limit int) (m message, buffers []unix.RemoteIovec, more bool, err error) {
+	if err = c.read(at, bytesOf(&m)); err != nil {
 		return m, nil, false, err
 	}
 	if m.count > maxVectors {

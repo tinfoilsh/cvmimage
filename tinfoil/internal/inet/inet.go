@@ -134,14 +134,8 @@ func (c *call) handle() (int64, error) {
 		return c.getsockopt()
 	case unix.SYS_SETSOCKOPT:
 		return c.setsockopt()
-	case unix.SYS_SENDTO:
-		return c.sendto()
-	case unix.SYS_SENDMSG:
-		return c.sendmsg()
-	case unix.SYS_RECVFROM:
-		return c.recvfrom()
-	case unix.SYS_RECVMSG:
-		return c.recvmsg()
+	case unix.SYS_SENDTO, unix.SYS_SENDMSG, unix.SYS_SENDMMSG, unix.SYS_RECVFROM, unix.SYS_RECVMSG, unix.SYS_RECVMMSG:
+		return c.carry()
 	}
 	return 0, errProceed
 }

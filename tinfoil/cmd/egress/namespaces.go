@@ -48,19 +48,9 @@ func (n *namespace) serve(r *relay) error {
 		return err
 	}
 	log.Printf("%s: relaying %s egress", n.name, n.link.Egress)
-	go n.serveStreams(r, streams)
-	go n.serveDatagrams(datagrams)
+	go accept(streams, func(conn net.Conn) { n.stream(r, conn) })
+	go accept(datagrams, func(conn net.Conn) { n.datagrams(conn.(*net.UnixConn)) })
 	return nil
-}
-
-func (n *namespace) serveStreams(r *relay, listener net.Listener) {
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		go n.stream(r, conn)
-	}
 }
 
 // stream relays one TCP stream. Its destination is only ever the one its request line names.
@@ -143,16 +133,6 @@ func (r *relay) intercept(ctx context.Context, name string, conn net.Conn, host,
 		return
 	}
 	containernet.Splice(server, upstream)
-}
-
-func (n *namespace) serveDatagrams(listener net.Listener) {
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		go n.datagrams(conn.(*net.UnixConn))
-	}
 }
 
 // datagrams relays one container UDP socket. Each destination it may reach gets a host channel of its own.

@@ -16,22 +16,14 @@ func serveInboundStreams(port uint32, dial func() (net.Conn, error)) error {
 	if err != nil {
 		return err
 	}
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			boot.WidenVsockWindow(conn.(syscall.Conn))
-			go func() {
-				upstream, err := dial()
-				if err != nil {
-					conn.Close()
-					return
-				}
-				containernet.Splice(conn, upstream)
-			}()
+	go accept(listener, func(conn net.Conn) {
+		boot.WidenVsockWindow(conn.(syscall.Conn))
+		upstream, err := dial()
+		if err != nil {
+			conn.Close()
+			return
 		}
-	}()
+		containernet.Splice(conn, upstream)
+	})
 	return nil
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -12,17 +13,30 @@ import (
 	"tinfoil/internal/containernet"
 )
 
-const connectHeaderTimeout = 10 * time.Second
+const (
+	connectHeaderTimeout = 10 * time.Second
+	acceptRetry          = 100 * time.Millisecond
+)
+
+// accept hands each connection to handle until listener closes; a failure such as running out of descriptors is waited out.
+func accept(listener net.Listener, handle func(net.Conn)) {
+	for {
+		conn, err := listener.Accept()
+		switch {
+		case errors.Is(err, net.ErrClosed):
+			return
+		case err != nil:
+			log.Printf("accepting on %s: %v", listener.Addr(), err)
+			time.Sleep(acceptRetry)
+		default:
+			go handle(conn)
+		}
+	}
+}
 
 // serveConnect relays the CVM's own HTTP CONNECT requests to the targets allowed admits.
 func serveConnect(listener net.Listener, allowed func(string) bool) {
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		go handleConnect(conn, allowed)
-	}
+	accept(listener, func(conn net.Conn) { handleConnect(conn, allowed) })
 }
 
 func handleConnect(conn net.Conn, allowed func(string) bool) {

@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -27,7 +26,6 @@ const (
 	serveCommand = "serve"
 	// helperFD is the first of the files a command passes to its child.
 	helperFD = 3
-	fdSize   = 4
 )
 
 func main() {
@@ -83,7 +81,7 @@ func hold(address, portal string) error {
 				return
 			}
 			go func() {
-				notifications, err := receive(conn)
+				notifications, err := containernet.ReceiveDescriptor(conn)
 				if err != nil {
 					log.Printf("tinfoil-netns: %v", err)
 					return
@@ -94,25 +92,6 @@ func hold(address, portal string) error {
 	}()
 	<-ctx.Done()
 	return nil
-}
-
-func receive(conn *net.UnixConn) (int, error) {
-	defer conn.Close()
-	control := make([]byte, unix.CmsgSpace(fdSize))
-	_, n, _, _, err := conn.ReadMsgUnix(make([]byte, 1), control)
-	if err != nil {
-		return -1, err
-	}
-	messages, err := unix.ParseSocketControlMessage(control[:n])
-	if err != nil {
-		return -1, err
-	}
-	for _, message := range messages {
-		if fds, err := unix.ParseUnixRights(&message); err == nil && len(fds) > 0 {
-			return fds[0], nil
-		}
-	}
-	return -1, errors.New("no descriptor received")
 }
 
 func wrap(command []string) error {
@@ -145,7 +124,7 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	listener, err := receive(conn.(*net.UnixConn))
+	listener, err := containernet.ReceiveDescriptor(conn.(*net.UnixConn))
 	if err != nil {
 		return err
 	}

@@ -31,9 +31,10 @@ const (
 	// LoopbackDir holds a socket per TCP port the container listens on at a loopback address only.
 	LoopbackDir = "loopback"
 
-	// StreamSocket takes a container's outbound streams: the line "tcp ADDRESS:PORT", then the stream's bytes.
-	StreamSocket  = "stream.sock"
-	StreamRequest = "tcp"
+	// StreamSocket takes a container's outbound streams. Its holder asks with the line "tcp ADDRESS:PORT"; the relay answers one byte, StreamConnected or the errno the container's connect returns, and after StreamConnected is passed the descriptor of the stream's container end.
+	StreamSocket    = "stream.sock"
+	StreamRequest   = "tcp"
+	StreamConnected = 0
 	// DatagramSocket takes a connection per container UDP socket; DatagramHeader bytes, the remote IPv4 address and big-endian port, precede each datagram.
 	DatagramSocket = "datagram.sock"
 	DatagramHeader = 6
@@ -106,4 +107,24 @@ func SendOrDrop(conn syscall.Conn, message, control []byte) {
 		unix.Syscall(unix.SYS_SENDMSG, fd, uintptr(unsafe.Pointer(&header)), unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
 		return true
 	})
+}
+
+// ReceiveDescriptor takes the one descriptor sent over conn, and closes conn.
+func ReceiveDescriptor(conn *net.UnixConn) (int, error) {
+	defer conn.Close()
+	control := make([]byte, unix.CmsgSpace(unix.SizeofInt))
+	_, n, _, _, err := conn.ReadMsgUnix(make([]byte, 1), control)
+	if err != nil {
+		return -1, err
+	}
+	messages, err := unix.ParseSocketControlMessage(control[:n])
+	if err != nil {
+		return -1, err
+	}
+	for _, message := range messages {
+		if fds, err := unix.ParseUnixRights(&message); err == nil && len(fds) > 0 {
+			return fds[0], nil
+		}
+	}
+	return -1, errors.New("no descriptor received")
 }

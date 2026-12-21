@@ -169,7 +169,7 @@ func (c *call) dial(fd int, to netip.AddrPort) error {
 	ip, port := to.Addr(), strconv.Itoa(int(to.Port()))
 	inside := ip.IsLoopback() || ip.IsUnspecified()
 	var paths []string
-	var request string
+	var outside bool
 	switch fixed := s.Fixed[to]; {
 	case fixed != "":
 		paths = []string{fixed}
@@ -182,11 +182,10 @@ func (c *call) dial(fd int, to netip.AddrPort) error {
 	case inside || internal.Contains(ip) || s.Egress == "":
 		return unix.ENETUNREACH
 	default:
-		paths = []string{filepath.Join(s.Egress, containernet.StreamSocket)}
-		request = containernet.StreamRequest + " " + to.String() + "\n"
+		outside = true
 	}
 	block := blocking(fd)
-	if block && !c.wait {
+	if (block || outside) && !c.wait {
 		return errWait
 	}
 	done, err := c.turn(fd)
@@ -216,6 +215,18 @@ func (c *call) dial(fd int, to netip.AddrPort) error {
 	case claimed && claim.Addr() != source, !claimed && !listening:
 		return unix.EINVAL
 	}
+	if outside {
+		// The relay reaches the destination before the socket is connected; an attempt of this call that a signal cut short may have got that far.
+		if _, err := unix.Getpeername(fd); err != nil {
+			if err := s.through(fd, to); err != nil {
+				return err
+			}
+		} else if _, destination, ok := client(name); ok && destination != to {
+			return unix.EISCONN
+		}
+		s.note(fd, name, to)
+		return nil
+	}
 	if block {
 		// A full listener holds a blocking socket in connect for its send timeout, which is cut to a slice for as long as the supervisor connects.
 		limit, err := unix.GetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO)
@@ -235,9 +246,6 @@ func (c *call) dial(fd int, to netip.AddrPort) error {
 		}
 		switch err {
 		case nil:
-			if request != "" && unix.Send(fd, []byte(request), unix.MSG_NOSIGNAL) != nil {
-				return unix.ECONNREFUSED
-			}
 			s.note(fd, name, to)
 			return nil
 		case unix.ENOENT:
@@ -263,6 +271,59 @@ func (c *call) dial(fd int, to netip.AddrPort) error {
 			return err
 		}
 	}
+}
+
+// through has the relay reach an address outside the CVM, then connects fd to a socket whose other end it passes to the relay. It goes on whatever becomes of its caller: a call that a signal restarts finds fd connected, or asks again.
+func (s *Supervisor) through(fd int, to netip.AddrPort) error {
+	relay, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(relay)
+	limit := unix.NsecToTimeval(int64(connectLimit))
+	unix.SetsockoptTimeval(relay, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &limit)
+	answer := []byte(containernet.StreamRequest + " " + to.String() + "\n")
+	if unix.Connect(relay, &unix.SockaddrUnix{Name: filepath.Join(s.Egress, containernet.StreamSocket)}) != nil || unix.Send(relay, answer, unix.MSG_NOSIGNAL) != nil {
+		return unix.ECONNREFUSED
+	}
+	for {
+		n, err := unix.Read(relay, answer[:1])
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil || n == 0 {
+			return unix.ECONNREFUSED
+		}
+		break
+	}
+	if answer[0] != containernet.StreamConnected {
+		return unix.Errno(answer[0])
+	}
+	listener, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(listener)
+	// Bound to no name of its own, the listener is given an abstract one that nothing else has.
+	if err := unix.Bind(listener, &unix.SockaddrUnix{}); err != nil {
+		return err
+	}
+	if err := unix.Listen(listener, 1); err != nil {
+		return err
+	}
+	name, err := unix.Getsockname(listener)
+	if err != nil {
+		return err
+	}
+	if err := unix.Connect(fd, name); err != nil {
+		return err
+	}
+	end, _, err := unix.Accept4(listener, unix.SOCK_CLOEXEC)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(end)
+	return unix.Sendmsg(relay, answer[:1], unix.UnixRights(end), nil, 0)
 }
 
 // note keeps where a socket that was bound like a listener then connected.
@@ -471,7 +532,7 @@ func (c *call) getsockopt() (int64, error) {
 		value = make([]byte, maxOption)
 	case unix.SOL_SOCKET:
 		option := int32(c.args[2])
-		if option != unix.SO_DOMAIN && option != unix.SO_TYPE && option != unix.SO_PROTOCOL {
+		if option != unix.SO_DOMAIN && option != unix.SO_TYPE && option != unix.SO_PROTOCOL && option != unix.SO_ERROR {
 			return 0, errProceed
 		}
 		fd, err := c.dup()
@@ -479,6 +540,15 @@ func (c *call) getsockopt() (int64, error) {
 			return 0, err
 		}
 		defer unix.Close(fd)
+		if option == unix.SO_ERROR {
+			// A connect that a signal interrupted goes on: the socket has no error to read until that is over.
+			done, err := c.turn(fd)
+			if err != nil {
+				return 0, err
+			}
+			done()
+			return 0, errProceed
+		}
 		_, _, kind := c.s.addresses(fd)
 		protocol := unix.IPPROTO_TCP
 		switch kind {

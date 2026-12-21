@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mdlayher/socket"
+	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/containernet"
 	"tinfoil/internal/runtimeconfig"
@@ -50,13 +51,13 @@ func (n *namespace) serve(r *relay) error {
 		return err
 	}
 	log.Printf("%s: relaying %s egress", n.name, n.link.Egress)
-	go accept(streams, func(conn net.Conn) { n.stream(r, conn) })
+	go accept(streams, func(conn net.Conn) { n.stream(r, conn.(*net.UnixConn)) })
 	go accept(datagrams, func(conn net.Conn) { n.datagrams(conn.(*net.UnixConn)) })
 	return nil
 }
 
-// stream relays one TCP stream. Its destination is only ever the one its request line names.
-func (n *namespace) stream(r *relay, conn net.Conn) {
+// stream relays one TCP stream. Its destination is only ever the one its request line names, and the container's socket is connected only once that is reached.
+func (n *namespace) stream(r *relay, conn *net.UnixConn) {
 	conn.SetReadDeadline(time.Now().Add(connectHeaderTimeout))
 	line, err := readLine(conn)
 	address, requested := strings.CutPrefix(line, containernet.StreamRequest+" ")
@@ -68,11 +69,7 @@ func (n *namespace) stream(r *relay, conn net.Conn) {
 	conn.SetReadDeadline(time.Time{})
 	ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
 	defer cancel()
-	if internal(destination.Addr()) {
-		conn.Close()
-		return
-	}
-	var target string
+	var target, intercepted string
 	switch n.link.Egress {
 	case "open":
 		if public(destination.Addr()) || netip.MustParsePrefix(containernet.PolicyAliasCIDR).Contains(destination.Addr()) {
@@ -82,37 +79,58 @@ func (n *namespace) stream(r *relay, conn net.Conn) {
 		if entry, allowed := n.allowed[allowKey(false, destination)]; allowed {
 			target = net.JoinHostPort(entry.Host, strconv.Itoa(entry.Port))
 			if entry.Scheme != runtimeconfig.AllowTCP {
-				r.intercept(ctx, n.name, conn, entry.Host, target)
-				return
+				intercepted = entry.Host
 			}
 		}
 	}
-	if target == "" {
-		conn.Close()
+	if target == "" || internal(destination.Addr()) {
+		refuse(conn, unix.ENETUNREACH)
 		return
 	}
 	upstream, err := dialHost(ctx, target)
 	if err != nil {
 		log.Printf("%s: %v", n.name, err)
-		conn.Close()
+		if ctx.Err() != nil {
+			refuse(conn, unix.ETIMEDOUT)
+		} else {
+			refuse(conn, unix.ECONNREFUSED)
+		}
+		return
+	}
+	conn.Write([]byte{containernet.StreamConnected})
+	conn.SetReadDeadline(time.Now().Add(connectHeaderTimeout))
+	fd, err := containernet.ReceiveDescriptor(conn)
+	if err != nil {
+		upstream.Close()
+		return
+	}
+	file := os.NewFile(uintptr(fd), containernet.StreamSocket)
+	stream, err := net.FileConn(file)
+	file.Close()
+	if err != nil {
+		upstream.Close()
+		return
+	}
+	if intercepted != "" {
+		r.intercept(ctx, n.name, stream, upstream, intercepted)
 		return
 	}
 	cancel()
-	containernet.Splice(conn, upstream)
+	containernet.Splice(stream, upstream)
+}
+
+func refuse(conn net.Conn, reason unix.Errno) {
+	conn.Write([]byte{byte(reason)})
+	conn.Close()
 }
 
 // intercept verifies the host upstream before answering the container, so the host's ALPN choice is the only one offered.
-func (r *relay) intercept(ctx context.Context, name string, conn net.Conn, host, target string) {
+func (r *relay) intercept(ctx context.Context, name string, conn, raw net.Conn, host string) {
 	var upstream *tls.Conn
 	server := tls.Server(conn, &tls.Config{
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			raw, err := dialHost(ctx, target)
-			if err != nil {
-				return nil, err
-			}
 			upstream = tls.Client(raw, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS13, NextProtos: hello.SupportedProtos})
 			if err := upstream.HandshakeContext(ctx); err != nil {
-				raw.Close()
 				return nil, err
 			}
 			leaf, err := r.authority.leaf(host)
@@ -127,11 +145,9 @@ func (r *relay) intercept(ctx context.Context, name string, conn net.Conn, host,
 		},
 	})
 	if err := server.HandshakeContext(ctx); err != nil {
-		log.Printf("%s: %s: %v", name, target, err)
+		log.Printf("%s: %s: %v", name, host, err)
 		conn.Close()
-		if upstream != nil {
-			upstream.Close()
-		}
+		raw.Close()
 		return
 	}
 	containernet.Splice(server, upstream)

@@ -81,7 +81,7 @@ func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Conf
 		hostConfig.Binds = append(hostConfig.Binds, egress+":"+containernet.EgressMount+":ro")
 	}
 	holder, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config:     &container.Config{Image: c.Image, User: holderUser, Entrypoint: entrypoint, Healthcheck: holderHealth},
+		Config:     &container.Config{Image: c.Image, Hostname: c.Name, User: holderUser, Entrypoint: entrypoint, Healthcheck: holderHealth},
 		HostConfig: hostConfig,
 		Name:       c.Name + netnsSuffix,
 	})
@@ -148,7 +148,7 @@ func waitForHolder(ctx context.Context, cli *client.Client, holder, dir string) 
 // namespaceNames gives an allowlist network no resolver that answers.
 func namespaceNames(c Container, cfg *Config, links map[string]runtimeconfig.Link) ([]string, []netip.Addr, error) {
 	link := links[c.Name]
-	var hosts []string
+	hosts := []string{c.Name + ":" + link.Address.String()}
 	for _, peer := range runtimeconfig.Peers(cfg)[c.Name] {
 		hosts = append(hosts, peer+":"+links[peer].Address.String())
 	}

@@ -141,10 +141,14 @@ func loadPolicy() (*policy, error) {
 	if err != nil {
 		return nil, err
 	}
+	sessions := map[string]chan struct{}{}
 	for _, container := range config.Containers {
 		link := links[container.Name]
 		if link.Egress != "closed" {
-			n := &namespace{name: container.Name, link: link, allowed: map[string]runtimeconfig.Allowed{}}
+			if sessions[link.Network] == nil {
+				sessions[link.Network] = make(chan struct{}, maxDatagramSessions)
+			}
+			n := &namespace{name: container.Name, link: link, allowed: map[string]runtimeconfig.Allowed{}, sessions: sessions[link.Network]}
 			if link.Egress == "allowlist" {
 				allowed, err := runtimeconfig.Allowlist(config.Networks[link.Network])
 				if err != nil {

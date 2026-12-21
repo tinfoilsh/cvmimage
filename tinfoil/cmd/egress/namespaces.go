@@ -24,6 +24,8 @@ const (
 	datagramIdle    = 2 * time.Minute
 	maxDatagram     = 1<<16 - 1
 	hostDialTimeout = 30 * time.Second
+	// maxDatagramSessions bounds the host channels one network's containers hold open for datagrams.
+	maxDatagramSessions = 256
 )
 
 // namespace is a container namespace with egress.
@@ -31,6 +33,8 @@ type namespace struct {
 	name    string
 	link    runtimeconfig.Link
 	allowed map[string]runtimeconfig.Allowed
+	// sessions is shared by the containers of the network.
+	sessions chan struct{}
 }
 
 // serve listens in the directory n's holder mounts, replacing only the sockets a previous relay left in it.
@@ -156,10 +160,16 @@ func (n *namespace) datagrams(container *net.UnixConn) {
 		if !allowed {
 			continue
 		}
+		select {
+		case n.sessions <- struct{}{}:
+		default:
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
 		host, err := dialDatagrams(ctx, target)
 		cancel()
 		if err != nil {
+			<-n.sessions
 			continue
 		}
 		sendOrDrop(host, payload)
@@ -167,6 +177,7 @@ func (n *namespace) datagrams(container *net.UnixConn) {
 		go func() {
 			copyReplies(container, host, remote)
 			sessions.Delete(remote)
+			<-n.sessions
 		}()
 	}
 	container.Close()

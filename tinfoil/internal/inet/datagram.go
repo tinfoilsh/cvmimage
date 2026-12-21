@@ -55,7 +55,8 @@ func (c *call) open(flags int) (int64, error) {
 }
 
 func (s *Supervisor) copyOut(cookie uint64, d *datagram, fd int) {
-	message := make([]byte, containernet.DatagramHeader+maxDatagram)
+	// One byte more than a datagram holds tells a longer send, which is dropped, from the longest.
+	message := make([]byte, containernet.DatagramHeader+maxDatagram+1)
 	for {
 		n, err := d.app.Read(message[containernet.DatagramHeader:])
 		// An empty datagram reads as the end of the file does.
@@ -65,7 +66,7 @@ func (s *Supervisor) copyOut(cookie uint64, d *datagram, fd int) {
 		s.mu.Lock()
 		remote := d.remote
 		s.mu.Unlock()
-		if remote.IsValid() {
+		if remote.IsValid() && n <= maxDatagram {
 			s.send(d, remote, message[:containernet.DatagramHeader+n])
 		}
 	}
@@ -247,7 +248,12 @@ func (c *call) sendmsg() (int64, error) {
 	defer unix.Close(fd)
 	m, buffers, more, err := c.msghdr(maxDatagram)
 	family, to := c.address(m.name, uint64(m.nameSize))
+	c.s.mu.Lock()
+	connected := d.remote.IsValid()
+	c.s.mu.Unlock()
 	switch {
+	case err == nil && m.name == 0 && !connected:
+		return 0, unix.EDESTADDRREQ
 	case err != nil || family != unix.AF_INET:
 		// A message that names no destination is the socket's own to send.
 		return 0, errProceed

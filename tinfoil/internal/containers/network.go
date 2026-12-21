@@ -27,6 +27,8 @@ const (
 	holderUser    = "0"
 	// The supervisor reads its container's memory and descriptors, and needs no other privilege.
 	holderCapability = "SYS_PTRACE"
+	// A holder ignores every signal it can, so Docker stops it by killing it.
+	holderStopSignal = "SIGKILL"
 )
 
 // holderHealth keeps Docker from running the image's health check inside the holder.
@@ -81,7 +83,7 @@ func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Conf
 		hostConfig.Binds = append(hostConfig.Binds, egress+":"+containernet.EgressMount+":ro")
 	}
 	holder, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config:     &container.Config{Image: c.Image, Hostname: c.Name, User: holderUser, Entrypoint: entrypoint, Healthcheck: holderHealth},
+		Config:     &container.Config{Image: c.Image, Hostname: c.Name, User: holderUser, Entrypoint: entrypoint, Healthcheck: holderHealth, StopSignal: holderStopSignal},
 		HostConfig: hostConfig,
 		Name:       c.Name + netnsSuffix,
 	})

@@ -2,7 +2,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"net"
@@ -50,17 +49,14 @@ func run(args []string) error {
 }
 
 func hold(address, portal string) error {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
+	// The holder is the first process of its PID namespace: no signal from inside may end it, and the kernel reaps the orphans it inherits when SIGCHLD is ignored.
+	signal.Ignore()
 	path := filepath.Join(containernet.HolderMount, containernet.NotifySocket)
 	os.Remove(path)
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
-	// The holder is the first process of its PID namespace: the kernel reaps the orphans it inherits when SIGCHLD is ignored.
-	signal.Ignore(syscall.SIGCHLD)
 	config := inet.Config{Dir: containernet.HolderMount}
 	if config.Address, err = netip.ParseAddr(address); err != nil {
 		return err
@@ -74,24 +70,20 @@ func hold(address, portal string) error {
 		}
 	}
 	supervisor := inet.New(config)
-	go func() {
-		for {
-			conn, err := listener.AcceptUnix()
+	for {
+		conn, err := listener.AcceptUnix()
+		if err != nil {
+			return err
+		}
+		go func() {
+			notifications, err := containernet.ReceiveDescriptor(conn)
 			if err != nil {
+				log.Printf("tinfoil-netns: %v", err)
 				return
 			}
-			go func() {
-				notifications, err := containernet.ReceiveDescriptor(conn)
-				if err != nil {
-					log.Printf("tinfoil-netns: %v", err)
-					return
-				}
-				supervisor.Serve(notifications)
-			}()
-		}
-	}()
-	<-ctx.Done()
-	return nil
+			supervisor.Serve(notifications)
+		}()
+	}
 }
 
 func wrap(command []string) error {

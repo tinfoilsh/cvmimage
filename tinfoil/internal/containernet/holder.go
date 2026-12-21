@@ -28,6 +28,9 @@ const (
 	RequestUDP   = "udp"
 
 	ReplyOK = "ok"
+
+	// RegisterPrefix precedes the container name when tinfoil-containers hands the relay that container's sockets.
+	RegisterPrefix = "register "
 )
 
 // HolderDir is the directory of the holder for container.

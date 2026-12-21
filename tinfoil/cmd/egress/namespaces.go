@@ -21,7 +21,6 @@ import (
 )
 
 const (
-	registerPrefix   = "register "
 	udpFlowIdle      = 2 * time.Minute
 	maxDatagram      = 1<<16 - 1
 	originalDstSpace = 64
@@ -52,7 +51,7 @@ func (r *relay) serveRegistrations(listener *net.UnixListener) {
 				if err != nil {
 					return
 				}
-				name, registering := strings.CutPrefix(message, registerPrefix)
+				name, registering := strings.CutPrefix(message, containernet.RegisterPrefix)
 				n := r.policy.namespaces[name]
 				if !registering || n == nil || len(files) != 2 {
 					log.Printf("refusing registration %q with %d sockets", message, len(files))
@@ -105,42 +104,33 @@ func (n *namespace) stream(r *relay, conn net.Conn) {
 		conn.Close()
 		return
 	}
+	var target string
 	switch n.link.Egress {
 	case "open":
-		if !public(destination.Addr()) && !netip.MustParsePrefix(containernet.PolicyAliasCIDR).Contains(destination.Addr()) {
-			conn.Close()
-			return
+		if public(destination.Addr()) || netip.MustParsePrefix(containernet.PolicyAliasCIDR).Contains(destination.Addr()) {
+			target = destination.String()
 		}
-		upstream, err := dialHost(ctx, destination.String())
-		if err != nil {
-			log.Printf("%s: %v", n.name, err)
-			conn.Close()
-			return
-		}
-		cancel()
-		containernet.Splice(conn, upstream)
 	case "allowlist":
-		entry, allowed := n.allowed[allowKey(false, destination)]
-		if !allowed {
-			conn.Close()
-			return
-		}
-		target := net.JoinHostPort(entry.Host, strconv.Itoa(entry.Port))
-		if entry.Scheme == runtimeconfig.AllowTCP {
-			upstream, err := dialHost(ctx, target)
-			if err != nil {
-				log.Printf("%s: %v", n.name, err)
-				conn.Close()
+		if entry, allowed := n.allowed[allowKey(false, destination)]; allowed {
+			target = net.JoinHostPort(entry.Host, strconv.Itoa(entry.Port))
+			if entry.Scheme != runtimeconfig.AllowTCP {
+				r.intercept(ctx, n.name, conn, entry.Host, target)
 				return
 			}
-			cancel()
-			containernet.Splice(conn, upstream)
-			return
 		}
-		r.intercept(ctx, n.name, conn, entry.Host, target)
-	default:
-		conn.Close()
 	}
+	if target == "" {
+		conn.Close()
+		return
+	}
+	upstream, err := dialHost(ctx, target)
+	if err != nil {
+		log.Printf("%s: %v", n.name, err)
+		conn.Close()
+		return
+	}
+	cancel()
+	containernet.Splice(conn, upstream)
 }
 
 // intercept verifies the host upstream before answering the container, so the host's ALPN choice is the only one offered.
@@ -181,7 +171,8 @@ func (r *relay) intercept(ctx context.Context, name string, conn net.Conn, host,
 
 // serveDatagrams takes each flow's first datagram; the flow's connected holder socket takes the rest.
 func (n *namespace) serveDatagrams(packets *net.UDPConn) {
-	var flows flowTable
+	// A flow's datagrams that arrive before its holder socket exists find its host channel here.
+	var flows sync.Map
 	buffer, oob := make([]byte, maxDatagram), make([]byte, originalDstSpace)
 	for {
 		size, oobSize, _, source, err := packets.ReadMsgUDPAddrPort(buffer, oob)
@@ -192,9 +183,9 @@ func (n *namespace) serveDatagrams(packets *net.UDPConn) {
 		if !ok {
 			continue
 		}
-		key := unmapped(source).String() + ">" + destination.String()
-		if host := flows.get(key); host != nil {
-			sendOrDrop(host, buffer[:size])
+		key := [2]netip.AddrPort{unmapped(source), destination}
+		if host, known := flows.Load(key); known {
+			sendOrDrop(host.(*socket.Conn), buffer[:size])
 			continue
 		}
 		target, allowed := n.datagramTarget(destination)
@@ -214,35 +205,12 @@ func (n *namespace) serveDatagrams(packets *net.UDPConn) {
 			continue
 		}
 		sendOrDrop(host, buffer[:size])
-		flows.run(key, host, func() { pump(flow, host) })
+		flows.Store(key, host)
+		go func() {
+			pump(flow, host)
+			flows.Delete(key)
+		}()
 	}
-}
-
-// flowTable finds the host channel of a flow whose holder socket does not exist yet when a datagram arrives.
-type flowTable struct {
-	mu    sync.Mutex
-	flows map[string]*socket.Conn
-}
-
-func (t *flowTable) get(key string) *socket.Conn {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.flows[key]
-}
-
-func (t *flowTable) run(key string, host *socket.Conn, carry func()) {
-	t.mu.Lock()
-	if t.flows == nil {
-		t.flows = map[string]*socket.Conn{}
-	}
-	t.flows[key] = host
-	t.mu.Unlock()
-	go func() {
-		carry()
-		t.mu.Lock()
-		delete(t.flows, key)
-		t.mu.Unlock()
-	}()
 }
 
 // openFlow asks the holder in dir for a UDP socket bound to local and connected to remote.

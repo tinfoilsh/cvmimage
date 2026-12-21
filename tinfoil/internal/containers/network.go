@@ -33,9 +33,8 @@ const (
 	// The holder binds original destinations on any port.
 	unprivilegedPortsSysctl = "net.ipv4.ip_unprivileged_port_start"
 	// The holder, running as netnsUser, creates its sockets in its directory.
-	holderDirMode         = 0o777
-	relayRetryInterval    = 100 * time.Millisecond
-	registerRequestPrefix = "register "
+	holderDirMode      = 0o777
+	relayRetryInterval = 100 * time.Millisecond
 )
 
 var noResolver = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
@@ -334,7 +333,7 @@ func register(conn *net.UnixConn, name string) error {
 	if err := setRelaySockets(relays, files[2], files[3]); err != nil {
 		return err
 	}
-	return containernet.Send(conn, registerRequestPrefix+name, files[2], files[3])
+	return containernet.Send(conn, containernet.RegisterPrefix+name, files[2], files[3])
 }
 
 // runInNetns gives command the privileges to configure the namespace, which the placeholder itself never holds.

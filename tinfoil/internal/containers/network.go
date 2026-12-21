@@ -40,16 +40,13 @@ var noResolver = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
 // holderDirs are mounted into a holder one by one: it cannot replace the root of a mount, and peers mount its ListenersDir.
 var holderDirs = []string{containernet.NotifyDir, containernet.ListenersDir, containernet.LoopbackDir}
 
-func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Config, link runtimeconfig.Link, debug bool) error {
+func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Config, links map[string]runtimeconfig.Link, debug bool) error {
+	link := links[c.Name]
 	dir := containernet.HolderDir(c.Name)
 	if err := emptyHolderDir(dir); err != nil {
 		return err
 	}
-	hosts, resolvers, err := namespaceNames(c, cfg, link)
-	if err != nil {
-		return err
-	}
-	links, err := runtimeconfig.Links(cfg)
+	hosts, resolvers, err := namespaceNames(c, cfg, links)
 	if err != nil {
 		return err
 	}
@@ -158,11 +155,8 @@ func waitForHolder(ctx context.Context, cli *client.Client, holder, dir string) 
 }
 
 // namespaceNames gives an allowlist network no resolver that answers.
-func namespaceNames(c Container, cfg *Config, link runtimeconfig.Link) ([]string, []netip.Addr, error) {
-	links, err := runtimeconfig.Links(cfg)
-	if err != nil {
-		return nil, nil, err
-	}
+func namespaceNames(c Container, cfg *Config, links map[string]runtimeconfig.Link) ([]string, []netip.Addr, error) {
+	link := links[c.Name]
 	var hosts []string
 	for _, peer := range runtimeconfig.Peers(cfg)[c.Name] {
 		hosts = append(hosts, peer+":"+links[peer].Address.String())

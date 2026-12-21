@@ -22,13 +22,11 @@ import (
 
 const (
 	datagramIdle    = 2 * time.Minute
-	maxDatagram     = 1<<16 - 1
 	hostDialTimeout = 30 * time.Second
 	// maxDatagramSessions bounds the host channels one network's containers hold open for datagrams.
 	maxDatagramSessions = 256
 )
 
-// namespace is a container namespace with egress.
 type namespace struct {
 	name    string
 	link    runtimeconfig.Link
@@ -142,7 +140,7 @@ func (r *relay) intercept(ctx context.Context, name string, conn net.Conn, host,
 // datagrams relays one container UDP socket. Each destination it may reach gets a host channel of its own.
 func (n *namespace) datagrams(container *net.UnixConn) {
 	var sessions sync.Map
-	message := make([]byte, containernet.DatagramHeader+maxDatagram)
+	message := make([]byte, containernet.DatagramHeader+containernet.MaxDatagram)
 	for {
 		size, err := container.Read(message)
 		if err != nil || size < containernet.DatagramHeader {
@@ -152,7 +150,7 @@ func (n *namespace) datagrams(container *net.UnixConn) {
 		if known, ok := sessions.Load(remote); ok {
 			host := known.(*socket.Conn)
 			host.SetReadDeadline(time.Now().Add(datagramIdle))
-			sendOrDrop(host, payload)
+			containernet.SendOrDrop(host, payload, nil)
 			continue
 		}
 		destination := netip.AddrPortFrom(netip.AddrFrom4([net.IPv4len]byte(remote[:])), binary.BigEndian.Uint16(remote[net.IPv4len:]))
@@ -172,7 +170,7 @@ func (n *namespace) datagrams(container *net.UnixConn) {
 			<-n.sessions
 			continue
 		}
-		sendOrDrop(host, payload)
+		containernet.SendOrDrop(host, payload, nil)
 		sessions.Store(remote, host)
 		go func() {
 			copyReplies(container, host, remote)
@@ -203,14 +201,14 @@ func (n *namespace) datagramTarget(destination netip.AddrPort) (string, bool) {
 
 // copyReplies returns a session's datagrams to the container, each behind remote's address, until the session is idle.
 func copyReplies(container *net.UnixConn, host *socket.Conn, remote [containernet.DatagramHeader]byte) {
-	message := append(remote[:], make([]byte, maxDatagram)...)
+	message := append(remote[:], make([]byte, containernet.MaxDatagram)...)
 	for {
 		host.SetReadDeadline(time.Now().Add(datagramIdle))
 		size, err := host.Read(message[len(remote):])
 		if err != nil {
 			break
 		}
-		sendOrDrop(container, message[:len(remote)+size])
+		containernet.SendOrDrop(container, message[:len(remote)+size], nil)
 	}
 	host.Close()
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"syscall"
 
 	"github.com/mdlayher/socket"
 	"github.com/mdlayher/vsock"
@@ -78,16 +77,4 @@ func dialDatagrams(ctx context.Context, target string) (*socket.Conn, error) {
 		return nil, err
 	}
 	return conn, nil
-}
-
-// sendOrDrop sends one message unless the channel is full, as a full UDP path would drop it.
-func sendOrDrop(conn syscall.Conn, message []byte) {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return
-	}
-	raw.Write(func(fd uintptr) bool {
-		unix.Send(int(fd), message, unix.MSG_DONTWAIT)
-		return true
-	})
 }

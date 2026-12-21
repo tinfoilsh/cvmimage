@@ -26,7 +26,7 @@ const (
 	retry        = 10 * time.Millisecond
 	stashLimit   = 5 * time.Second
 	connectLimit = 5 * time.Second
-	maxDatagram  = 65507
+	maxDatagram  = containernet.MaxDatagram
 	maxOption    = 1024
 )
 

@@ -73,13 +73,13 @@ func echoListener(t *testing.T) int {
 
 func tunnelServer(t *testing.T, port int, validator key.Validator) *httptest.Server {
 	t.Helper()
-	targets := map[string]portal{strconv.Itoa(port): loopback(fmt.Sprintf("127.0.0.1:%d", port))}
+	targets := map[string]portal{strconv.Itoa(port): loopback(t, fmt.Sprintf("127.0.0.1:%d", port))}
 	id, err := identity.NewIdentity()
 	if err != nil {
 		t.Fatalf("creating identity: %v", err)
 	}
 	shim := NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil,
-		&config.Config{UpstreamPort: 9999}, &config.ExternalConfig{}, loopback("127.0.0.1:9999"), targets)
+		&config.Config{UpstreamPort: 9999}, &config.ExternalConfig{}, loopback(t, "127.0.0.1:9999"), targets)
 
 	server := httptest.NewUnstartedServer(shim)
 	server.EnableHTTP2 = true

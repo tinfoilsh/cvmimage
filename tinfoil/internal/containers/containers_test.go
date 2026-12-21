@@ -316,7 +316,7 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 				Networks: map[string]*NetworkSpec{"dev": {Egress: "open"}},
 				Volumes:  []runtimeconfig.VolumeSpec{{Name: "workspace"}},
 			}
-			cc, hc, link, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
+			cc, hc, links, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -326,8 +326,8 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 			if len(hc.CapDrop) != 0 || len(hc.SecurityOpt) != 1 || hc.SecurityOpt[0] != "no-new-privileges:false" {
 				t.Fatalf("admin privilege restrictions: caps=%v security=%v", hc.CapDrop, hc.SecurityOpt)
 			}
-			if link.Egress != "open" {
-				t.Fatalf("admin lost declared egress: link=%+v", link)
+			if links[name].Egress != "open" {
+				t.Fatalf("admin lost declared egress: link=%+v", links[name])
 			}
 			if len(cc.ExposedPorts) != 0 || len(hc.PortBindings) != 0 {
 				t.Fatalf("a published port must stay reachable over the container's link only: exposed=%v bindings=%v", cc.ExposedPorts, hc.PortBindings)
@@ -343,9 +343,9 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 			}
 			c.Networks, c.Ports, cfg.ShimCfg = nil, nil, nil
 			cfg.Containers = []Container{c}
-			_, hc, link, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
-			if err != nil || link.Egress != "closed" || len(hc.PortBindings) != 0 {
-				t.Fatalf("admin without networks must remain disconnected: host=%+v link=%+v err=%v", hc, link, err)
+			_, hc, links, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
+			if err != nil || links[name].Egress != "closed" || len(hc.PortBindings) != 0 {
+				t.Fatalf("admin without networks must remain disconnected: host=%+v link=%+v err=%v", hc, links[name], err)
 			}
 		}
 	}
@@ -357,7 +357,7 @@ func TestCVMAdminDoesNotChangeOtherContainers(t *testing.T) {
 		ShimCfg:    &shimconfig.Config{UpstreamContainer: "app"},
 		Containers: []Container{c, {Name: "admin", CVMAdmin: true}},
 	}
-	cc, hc, link, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	cc, hc, links, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +365,7 @@ func TestCVMAdminDoesNotChangeOtherContainers(t *testing.T) {
 		t.Fatalf("ordinary container privileges changed: user=%q host=%+v", cc.User, hc)
 	}
 	if hc.NetworkMode != "container:app.netns" {
-		t.Fatalf("ordinary upstream lost its link: host=%+v link=%+v", hc, link)
+		t.Fatalf("ordinary upstream lost its link: host=%+v link=%+v", hc, links[c.Name])
 	}
 	if slices.Contains(hc.Binds, debugDockerSocketBind) || slices.Contains(hc.Binds, "/:/host") {
 		t.Fatalf("ordinary container received admin binds: %v", hc.Binds)

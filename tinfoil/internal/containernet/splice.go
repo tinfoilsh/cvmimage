@@ -10,7 +10,6 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
-// Splice copies a and b into each other until both directions end, then closes both.
 func Splice(a, b net.Conn) {
 	var wg sync.WaitGroup
 	copyHalf := func(to, from net.Conn) {

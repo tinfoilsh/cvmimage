@@ -6,7 +6,9 @@ import (
 	"net"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -35,6 +37,8 @@ const (
 	// DatagramSocket takes a connection per container UDP socket; DatagramHeader bytes, the remote IPv4 address and big-endian port, precede each datagram.
 	DatagramSocket = "datagram.sock"
 	DatagramHeader = 6
+	// MaxDatagram is the largest payload a UDP datagram carries over IPv4.
+	MaxDatagram = 65507
 
 	// ClientName starts the abstract name a container's connecting socket is bound to; its source address and port follow.
 	ClientName = "tinfoil/"
@@ -77,4 +81,29 @@ func DialListener(ctx context.Context, dir string, port int) (net.Conn, error) {
 		case <-time.After(listenerRetry):
 		}
 	}
+}
+
+// SendOrDrop sends one message, with any control data, unless the socket is full, as a full UDP path would drop it.
+func SendOrDrop(conn syscall.Conn, message, control []byte) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return
+	}
+	var header unix.Msghdr
+	var buffer unix.Iovec
+	if len(message) > 0 {
+		buffer.Base = &message[0]
+		buffer.SetLen(len(message))
+	}
+	header.Iov = &buffer
+	header.SetIovlen(1)
+	if len(control) > 0 {
+		header.Control = &control[0]
+		header.SetControllen(len(control))
+	}
+	raw.Write(func(fd uintptr) bool {
+		// unix.Sendmsg would add a byte to an empty datagram that carries a descriptor.
+		unix.Syscall(unix.SYS_SENDMSG, fd, uintptr(unsafe.Pointer(&header)), unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
+		return true
+	})
 }

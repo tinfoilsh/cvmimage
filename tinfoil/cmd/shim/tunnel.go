@@ -49,12 +49,6 @@ func publishedPorts(path string) (map[string]portal, error) {
 	return targets, nil
 }
 
-// tunnelConn is a tunnel's connection to its portal, which can half-close.
-type tunnelConn interface {
-	net.Conn
-	CloseWrite() error
-}
-
 func tunnels(targets map[string]portal, authorize func(http.ResponseWriter, *http.Request) bool, next http.Handler) http.Handler {
 	var open atomic.Int64
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -92,7 +86,7 @@ func tunnels(targets map[string]portal, authorize func(http.ResponseWriter, *htt
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 			return
 		}
-		conn := dialed.(tunnelConn)
+		conn := dialed.(*net.UnixConn)
 		defer conn.Close()
 
 		control := http.NewResponseController(w)
@@ -112,7 +106,7 @@ func tunnels(targets map[string]portal, authorize func(http.ResponseWriter, *htt
 
 // idleConn bounds tunnel idle time; embedding would let io.Copy's ReadFrom skip the deadline.
 type idleConn struct {
-	conn tunnelConn
+	conn *net.UnixConn
 }
 
 func (c idleConn) Read(p []byte) (int, error) {

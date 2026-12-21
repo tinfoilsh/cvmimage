@@ -9,8 +9,6 @@ import (
 )
 
 const (
-	// pidfdThread is PIDFD_THREAD: the descriptor names one thread, which need not be the first of its process.
-	pidfdThread = unix.O_EXCL
 	// maxVectors is UIO_MAXIOV.
 	maxVectors = 1024
 
@@ -147,7 +145,7 @@ func (c *call) install(fd, flags int) error {
 
 // The duplicate is the caller's own open socket: its O_NONBLOCK is not the supervisor's to change.
 func (c *call) dup() (int, error) {
-	pidfd, err := unix.PidfdOpen(int(c.pid), pidfdThread)
+	pidfd, err := unix.PidfdOpen(int(c.pid), unix.PIDFD_THREAD)
 	if err != nil {
 		return -1, errProceed
 	}

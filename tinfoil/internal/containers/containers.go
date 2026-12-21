@@ -295,11 +295,11 @@ func lastHealthLog(h *container.Health) string {
 }
 
 func createAndStartContainer(ctx context.Context, cli *client.Client, c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) error {
-	containerConfig, hostConfig, link, err := buildContainerCreateSpec(c, cfg, extConfig, secrets, debug)
+	containerConfig, hostConfig, links, err := buildContainerCreateSpec(c, cfg, extConfig, secrets, debug)
 	if err != nil {
 		return err
 	}
-	if err := startHolder(ctx, cli, c, cfg, link, debug); err != nil {
+	if err := startHolder(ctx, cli, c, cfg, links, debug); err != nil {
 		return fmt.Errorf("starting network: %w", err)
 	}
 
@@ -322,9 +322,9 @@ func createAndStartContainer(ctx context.Context, cli *client.Client, c Containe
 	return nil
 }
 
-func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) (*container.Config, *container.HostConfig, runtimeconfig.Link, error) {
+func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) (*container.Config, *container.HostConfig, map[string]runtimeconfig.Link, error) {
 	if c.Image == "" {
-		return nil, nil, runtimeconfig.Link{}, fmt.Errorf("no image specified for container %s", c.Name)
+		return nil, nil, nil, fmt.Errorf("no image specified for container %s", c.Name)
 	}
 
 	// Build environment variables
@@ -363,7 +363,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 
 	links, err := runtimeconfig.Links(cfg)
 	if err != nil {
-		return nil, nil, runtimeconfig.Link{}, err
+		return nil, nil, nil, err
 	}
 	link := links[c.Name]
 
@@ -406,7 +406,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 	if link.Egress == "allowlist" {
 		allowed, err := runtimeconfig.Allowlist(cfg.Networks[link.Network])
 		if err != nil {
-			return nil, nil, runtimeconfig.Link{}, err
+			return nil, nil, nil, err
 		}
 		// The relay publishes its bundle only when it answers some entry with its own certificate.
 		if slices.ContainsFunc(allowed, func(entry runtimeconfig.Allowed) bool { return entry.Scheme == runtimeconfig.AllowTLS }) {
@@ -460,7 +460,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 
 	// GPU configuration
 	if err := configureGPUs(c.GPUs, hostConfig); err != nil {
-		return nil, nil, runtimeconfig.Link{}, err
+		return nil, nil, nil, err
 	}
 
 	if !c.CVMAdmin {
@@ -468,11 +468,11 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.PidMode = container.PidMode(hostConfig.NetworkMode)
 		profile, err := seccompProfile(c.Name)
 		if err != nil {
-			return nil, nil, runtimeconfig.Link{}, err
+			return nil, nil, nil, err
 		}
 		hostConfig.SecurityOpt = append(hostConfig.SecurityOpt, "seccomp="+profile)
 	}
-	return containerConfig, hostConfig, link, nil
+	return containerConfig, hostConfig, links, nil
 }
 
 func volumeBinds(vol string) []string {

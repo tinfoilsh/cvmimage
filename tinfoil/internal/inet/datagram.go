@@ -7,15 +7,12 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/containernet"
 )
-
-const fdSize = 4
 
 // A datagram is a UDP socket: the caller holds one end of a pair, the supervisor the other and the addresses.
 type datagram struct {
@@ -96,14 +93,14 @@ func (s *Supervisor) copyIn(d *datagram, relay *net.UnixConn) {
 		s.mu.Unlock()
 		if remote.IsValid() {
 			if unpack(header) == remote {
-				sendOrDrop(d.app, payload, nil)
+				containernet.SendOrDrop(d.app, payload, nil)
 			}
 			continue
 		}
 		// The source travels as a descriptor of a file that holds it: a read without room for one loses it, recvfrom and recvmsg read it back.
 		if source, err := unix.MemfdCreate("", unix.MFD_CLOEXEC); err == nil {
 			unix.Pwrite(source, header, 0)
-			sendOrDrop(d.app, payload, unix.UnixRights(source))
+			containernet.SendOrDrop(d.app, payload, unix.UnixRights(source))
 			unix.Close(source)
 		}
 	}
@@ -131,32 +128,8 @@ func (s *Supervisor) send(d *datagram, to netip.AddrPort, message []byte) error 
 		return unix.ENETUNREACH
 	}
 	copy(message, pack(to))
-	sendOrDrop(relay, message, nil)
+	containernet.SendOrDrop(relay, message, nil)
 	return nil
-}
-
-func sendOrDrop(conn syscall.Conn, message, control []byte) {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return
-	}
-	var header unix.Msghdr
-	var buffer unix.Iovec
-	if len(message) > 0 {
-		buffer.Base = &message[0]
-		buffer.SetLen(len(message))
-	}
-	header.Iov = &buffer
-	header.SetIovlen(1)
-	if len(control) > 0 {
-		header.Control = &control[0]
-		header.SetControllen(len(control))
-	}
-	raw.Write(func(fd uintptr) bool {
-		// unix.Sendmsg would add a byte to an empty datagram that carries a descriptor.
-		unix.Syscall(unix.SYS_SENDMSG, fd, uintptr(unsafe.Pointer(&header)), unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
-		return true
-	})
 }
 
 func pack(address netip.AddrPort) []byte {
@@ -331,7 +304,7 @@ func (c *call) receive(fd int, d *datagram, flags int, buffers []unix.RemoteIove
 	if wait && !c.wait {
 		return 0, false, from, errWait
 	}
-	payload, control := make([]byte, room(buffers)), make([]byte, unix.CmsgSpace(fdSize))
+	payload, control := make([]byte, room(buffers)), make([]byte, unix.CmsgSpace(unix.SizeofInt))
 	var size, controlSize int
 	for {
 		if wait {

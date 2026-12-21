@@ -94,7 +94,6 @@ func pullEndpoint(target string) bool {
 	return err == nil && (port == httpsPort || fixedEndpoint(target))
 }
 
-// policy is what the installed config lets containers do.
 type policy struct {
 	namespaces []*namespace
 	inboundTCP map[int]inboundTarget

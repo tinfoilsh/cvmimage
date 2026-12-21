@@ -36,10 +36,10 @@ func accept(listener net.Listener, handle func(net.Conn)) {
 
 // serveConnect relays the CVM's own HTTP CONNECT requests to the targets allowed admits.
 func serveConnect(listener net.Listener, allowed func(string) bool) {
-	accept(listener, func(conn net.Conn) { handleConnect(conn, allowed) })
+	accept(listener, func(conn net.Conn) { handleConnect(conn.(*net.UnixConn), allowed) })
 }
 
-func handleConnect(conn net.Conn, allowed func(string) bool) {
+func handleConnect(conn *net.UnixConn, allowed func(string) bool) {
 	conn.SetReadDeadline(time.Now().Add(connectHeaderTimeout))
 	reader := bufio.NewReader(conn)
 	request, err := http.ReadRequest(reader)
@@ -71,22 +71,15 @@ func handleConnect(conn net.Conn, allowed func(string) bool) {
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
-	containernet.Splice(&bufferedConn{Conn: conn, reader: reader}, upstream)
+	containernet.Splice(&bufferedConn{UnixConn: conn, reader: reader}, upstream)
 }
 
 // bufferedConn reads what the request reader already holds before the rest of the connection.
 type bufferedConn struct {
-	net.Conn
+	*net.UnixConn
 	reader *bufio.Reader
 }
 
 func (c *bufferedConn) Read(b []byte) (int, error) {
 	return c.reader.Read(b)
-}
-
-func (c *bufferedConn) CloseWrite() error {
-	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return half.CloseWrite()
-	}
-	return c.Conn.Close()
 }

@@ -1,4 +1,4 @@
-Receive vsock packets through a ring of 64 KiB buffers that stays shared with
+Receive vsock packets through a ring of 64 KiB slots that stays shared with
 the host.
 
 The guest posted 4 KiB receive buffers, so the host cut every stream into
@@ -7,68 +7,88 @@ and TDX every interrupt and wake-up is an exit to the host, which capped
 host-to-guest throughput. swiotlb also copied each buffer in full twice, when
 posted and when completed, whatever the packet's length.
 
-When the device uses the DMA API, receive into one coherent 4 MiB ring whose
-slots each hold the largest packet a device sends. Copy the header to the
-stack and validate it, then copy exactly the payload into an skb of its own
-size and repost the slot, so each byte of shared memory is read once. Devices
-without the DMA API keep the existing path.
+Receive into one coherent 4 MiB ring whose slots each hold the largest packet a
+device sends. Copy the header to the stack and validate it, then copy exactly
+the payload into an skb of its own size and repost the slot, so each byte of
+shared memory is read once. Announce reposted slots to the device every 32
+slots and at the end of a pass; announcing each one cost an exit per small
+packet and more than halved the SEQPACKET message rate.
 
-On an SEV-SNP guest with 4 vCPUs (iperf3 over vhost-vsock, median of three runs,
-on top of the RX batching backport), host-to-guest throughput rose from 28 to
-42 Gbit/s with one stream and from 30 to 110 Gbit/s with 16, and guest CPU per
-byte fell by 40-60%. New connections per second fell by up to 9%.
+This replaces the receive path that posted skbs. An SEV-SNP or TDX guest always
+uses the DMA API for virtio; a device without it, or without memory for the
+ring, does not probe. A packet whose skb cannot be allocated is dropped with a
+warning, as a malformed one is dropped.
+
+Host to guest, 4 vCPUs, median of three runs, on top of the RX batching
+backport. SEV-SNP (iperf3 over vhost-vsock): 29 to 46 Gbit/s with one stream,
+33 to 76 with 4 and 31 to 94 with 16; guest CPU per byte fell by a third to a
+half; 1200-byte SEQPACKET messages rose from 344k to 399k per second; new
+connections per second from 4 host threads fell by 10 to 16%. TDX (2 MiB socket
+buffers): 10 to 18 Gbit/s with one stream and 11 to 31 with 4; 1200-byte
+SEQPACKET messages rose from 134k to 152k per second. Round-trip latency did
+not change on either. A flood of 64-byte SEQPACKET messages, which the reader
+kept up with on SEV-SNP, now outruns it there and is reset by the receive
+queue's length bound (ENOBUFS), as it already was on TDX. Posting 64 KiB skbs
+instead gained nothing with one stream on SEV-SNP and raised the median round
+trip from 22 to 28 us there and from 52 to 220 us on TDX.
 
 diff --git a/net/vmw_vsock/virtio_transport.c b/net/vmw_vsock/virtio_transport.c
-index 3df6d440e..905a66bb6 100644
+index 3df6d440e..8f99261bf 100644
 --- a/net/vmw_vsock/virtio_transport.c
 +++ b/net/vmw_vsock/virtio_transport.c
-@@ -28,6 +28,11 @@
+@@ -28,6 +28,12 @@
   */
  #define VIRTIO_VSOCK_RX_BATCH_MAX	64
  
 +/* One slot holds the largest packet a device sends, so bulk data needs no splitting. */
-+#define VIRTIO_VSOCK_RX_SLOT_SIZE \
-+	ALIGN(VIRTIO_VSOCK_SKB_HEADROOM + VIRTIO_VSOCK_MAX_PKT_BUF_SIZE, SMP_CACHE_BYTES)
++#define VIRTIO_VSOCK_RX_SLOT_SIZE	(VIRTIO_VSOCK_SKB_HEADROOM + VIRTIO_VSOCK_MAX_PKT_BUF_SIZE)
 +#define VIRTIO_VSOCK_RX_RING_SIZE	SZ_4M
++/* Announcing reposted slots can exit to the host, so it is done once per batch. */
++#define VIRTIO_VSOCK_RX_KICK_BATCH	32
 +
  static struct workqueue_struct *virtio_vsock_workqueue;
  static struct virtio_vsock __rcu *the_virtio_vsock;
  static DEFINE_MUTEX(the_virtio_vsock_mutex); /* protects the_virtio_vsock */
-@@ -61,6 +66,16 @@ struct virtio_vsock {
- 	int rx_buf_nr;
- 	int rx_buf_max_nr;
- 
-+	/* When set, the device writes into rx_ring, shared with it for its lifetime,
-+	 * and each packet is copied once into an skb of its own size.
-+	 */
+@@ -58,8 +64,9 @@ struct virtio_vsock {
+ 	 */
+ 	struct mutex rx_lock;
+ 	bool rx_run;
+-	int rx_buf_nr;
+-	int rx_buf_max_nr;
++	/* The device writes packets into rx_ring, which stays shared with it. */
 +	void *rx_ring;
 +	dma_addr_t rx_ring_addr;
-+	unsigned int rx_ring_slots;
-+	/* A slot whose packet is still to be copied after an allocation failure. */
-+	void *rx_pending;
-+	unsigned int rx_pending_len;
-+
+ 
  	u32 guest_cid;
  	bool seqpacket_allow;
- 
-@@ -314,14 +329,59 @@ out_rcu:
+@@ -314,34 +321,50 @@ out_rcu:
  	return ret;
  }
  
-+static void virtio_vsock_rx_ring_post(struct virtio_vsock *vsock, void *slot)
-+{
+-static void virtio_vsock_rx_fill(struct virtio_vsock *vsock)
++static void virtio_vsock_rx_post(struct virtio_vsock *vsock, void *slot)
+ {
+-	int total_len = VIRTIO_VSOCK_DEFAULT_RX_BUF_SIZE;
+-	struct scatterlist pkt, *p;
+-	struct virtqueue *vq;
+-	struct sk_buff *skb;
+-	int ret;
 +	struct virtqueue *vq = vsock->vqs[VSOCK_VQ_RX];
 +	struct scatterlist sg;
-+
+ 
+-	vq = vsock->vqs[VSOCK_VQ_RX];
 +	sg_init_table(&sg, 1);
 +	sg_dma_address(&sg) = vsock->rx_ring_addr + (slot - vsock->rx_ring);
 +	sg_dma_len(&sg) = VIRTIO_VSOCK_RX_SLOT_SIZE;
-+	if (!WARN_ON_ONCE(virtqueue_add_inbuf_premapped(vq, &sg, 1, slot, NULL, GFP_KERNEL)))
-+		virtqueue_kick(vq);
++	WARN_ON_ONCE(virtqueue_add_inbuf_premapped(vq, &sg, 1, slot, NULL, GFP_KERNEL));
 +}
-+
-+/* Returns NULL for a malformed packet and an error if no skb could be allocated. */
-+static struct sk_buff *virtio_vsock_rx_ring_copy(const void *slot, unsigned int len)
+ 
+-	do {
+-		skb = virtio_vsock_alloc_linear_skb(total_len, GFP_KERNEL);
+-		if (!skb)
+-			break;
++/* The device can still write to the slot, so the header is validated from a private copy. */
++static struct sk_buff *virtio_vsock_rx_copy(const void *slot, unsigned int len)
 +{
 +	struct virtio_vsock_hdr hdr;
 +	struct sk_buff *skb;
@@ -82,8 +102,8 @@ index 3df6d440e..905a66bb6 100644
 +		return NULL;
 +
 +	skb = virtio_vsock_alloc_skb(VIRTIO_VSOCK_SKB_HEADROOM + payload_len, GFP_KERNEL);
-+	if (!skb)
-+		return ERR_PTR(-ENOMEM);
++	if (WARN_ON_ONCE(!skb))
++		return NULL;
 +	*virtio_vsock_hdr(skb) = hdr;
 +	if (payload_len) {
 +		virtio_vsock_skb_put(skb, payload_len);
@@ -91,105 +111,133 @@ index 3df6d440e..905a66bb6 100644
 +	}
 +	return skb;
 +}
-+
- static void virtio_vsock_rx_fill(struct virtio_vsock *vsock)
- {
- 	int total_len = VIRTIO_VSOCK_DEFAULT_RX_BUF_SIZE;
- 	struct scatterlist pkt, *p;
+ 
+-		memset(skb->head, 0, VIRTIO_VSOCK_SKB_HEADROOM);
+-		sg_init_one(&pkt, virtio_vsock_hdr(skb), total_len);
+-		p = &pkt;
+-		ret = virtqueue_add_sgs(vq, &p, 0, 1, skb, GFP_KERNEL);
+-		if (ret < 0) {
+-			kfree_skb(skb);
+-			break;
+-		}
++static void virtio_vsock_rx_fill(struct virtio_vsock *vsock)
++{
++	struct virtqueue *vq = vsock->vqs[VSOCK_VQ_RX];
++	void *slot = vsock->rx_ring;
++	void *last = slot + VIRTIO_VSOCK_RX_RING_SIZE - VIRTIO_VSOCK_RX_SLOT_SIZE;
+ 
+-		vsock->rx_buf_nr++;
+-	} while (vq->num_free);
+-	if (vsock->rx_buf_nr > vsock->rx_buf_max_nr)
+-		vsock->rx_buf_max_nr = vsock->rx_buf_nr;
++	for (; vq->num_free && slot <= last; slot += VIRTIO_VSOCK_RX_SLOT_SIZE)
++		virtio_vsock_rx_post(vsock, slot);
+ 	virtqueue_kick(vq);
+ }
+ 
+@@ -634,6 +657,7 @@ static void virtio_transport_rx_work(struct work_struct *work)
+ 		container_of(work, struct virtio_vsock, rx_work);
+ 	struct sock *batch_sk = NULL;
+ 	unsigned int batch_pkts = 0;
++	unsigned int posted = 0;
+ 	struct sock *prev_batch_sk;
  	struct virtqueue *vq;
- 	struct sk_buff *skb;
-+	unsigned int i;
- 	int ret;
  
-+	if (vsock->rx_ring) {
-+		for (i = 0; i < vsock->rx_ring_slots; i++)
-+			virtio_vsock_rx_ring_post(vsock,
-+						  vsock->rx_ring + i * VIRTIO_VSOCK_RX_SLOT_SIZE);
-+		return;
-+	}
-+
- 	vq = vsock->vqs[VSOCK_VQ_RX];
- 
+@@ -647,9 +671,10 @@ static void virtio_transport_rx_work(struct work_struct *work)
  	do {
-@@ -659,10 +719,33 @@ static void virtio_transport_rx_work(struct work_struct *work)
+ 		virtqueue_disable_cb(vq);
+ 		for (;;) {
+-			unsigned int len, payload_len;
+ 			struct virtio_vsock_hdr *hdr;
+ 			struct sk_buff *skb;
++			unsigned int len;
++			void *slot;
+ 
+ 			if (!virtio_transport_more_replies(vsock)) {
+ 				/* Stop rx until the device processes already
+@@ -659,28 +684,17 @@ static void virtio_transport_rx_work(struct work_struct *work)
  				goto out;
  			}
  
 -			skb = virtqueue_get_buf(vq, &len);
-+			if (vsock->rx_pending) {
-+				skb = vsock->rx_pending;
-+				len = vsock->rx_pending_len;
-+				vsock->rx_pending = NULL;
-+			} else {
-+				skb = virtqueue_get_buf(vq, &len);
-+			}
- 			if (!skb)
+-			if (!skb)
++			slot = virtqueue_get_buf(vq, &len);
++			if (!slot)
  				break;
  
-+			if (vsock->rx_ring) {
-+				void *slot = skb;
-+
-+				skb = virtio_vsock_rx_ring_copy(slot, len);
-+				if (IS_ERR(skb)) {
-+					vsock->rx_pending = slot;
-+					vsock->rx_pending_len = len;
-+					queue_work(virtio_vsock_workqueue, &vsock->rx_work);
-+					goto out;
-+				}
-+				virtio_vsock_rx_ring_post(vsock, slot);
-+				if (!skb)
-+					continue;
-+				hdr = virtio_vsock_hdr(skb);
-+				goto deliver;
-+			}
-+
- 			vsock->rx_buf_nr--;
+-			vsock->rx_buf_nr--;
+-
+-			/* Drop short/long packets */
+-			if (unlikely(len < sizeof(*hdr) ||
+-				     len > virtio_vsock_skb_len(skb))) {
+-				kfree_skb(skb);
++			skb = virtio_vsock_rx_copy(slot, len);
++			virtio_vsock_rx_post(vsock, slot);
++			if (++posted % VIRTIO_VSOCK_RX_KICK_BATCH == 0)
++				virtqueue_kick(vq);
++			if (!skb)
+ 				continue;
+-			}
+-
+ 			hdr = virtio_vsock_hdr(skb);
+-			payload_len = le32_to_cpu(hdr->len);
+-			if (unlikely(payload_len > len - sizeof(*hdr))) {
+-				kfree_skb(skb);
+-				continue;
+-			}
+-
+-			if (payload_len)
+-				virtio_vsock_skb_put(skb, payload_len);
  
- 			/* Drop short/long packets */
-@@ -682,6 +765,7 @@ static void virtio_transport_rx_work(struct work_struct *work)
- 			if (payload_len)
- 				virtio_vsock_skb_put(skb, payload_len);
- 
-+deliver:
  			virtio_transport_deliver_tap_pkt(skb);
  
- 			/* Force virtio-transport into global mode since it
-@@ -740,6 +824,7 @@ static int virtio_vsock_vqs_init(struct virtio_vsock *vsock)
+@@ -726,8 +740,7 @@ out:
+ 		release_sock(batch_sk);
+ 		sock_put(batch_sk);
+ 	}
+-	if (vsock->rx_buf_nr < vsock->rx_buf_max_nr / 2)
+-		virtio_vsock_rx_fill(vsock);
++	virtqueue_kick(vq);
+ out_nofill:
+ 	mutex_unlock(&vsock->rx_lock);
+ }
+@@ -740,19 +753,23 @@ static int virtio_vsock_vqs_init(struct virtio_vsock *vsock)
  		{ "tx", virtio_vsock_tx_done },
  		{ "event", virtio_vsock_event_done },
  	};
 +	struct device *dma_dev;
  	int ret;
  
- 	mutex_lock(&vsock->rx_lock);
-@@ -753,6 +838,14 @@ static int virtio_vsock_vqs_init(struct virtio_vsock *vsock)
+-	mutex_lock(&vsock->rx_lock);
+-	vsock->rx_buf_nr = 0;
+-	vsock->rx_buf_max_nr = 0;
+-	mutex_unlock(&vsock->rx_lock);
+-
+ 	atomic_set(&vsock->queued_replies, 0);
+ 
+ 	ret = virtio_find_vqs(vdev, VSOCK_VQ_MAX, vsock->vqs, vqs_info, NULL);
  	if (ret < 0)
  		return ret;
  
 +	dma_dev = virtqueue_dma_dev(vsock->vqs[VSOCK_VQ_RX]);
-+	if (dma_dev) {
-+		vsock->rx_ring_slots = min(virtqueue_get_vring_size(vsock->vqs[VSOCK_VQ_RX]),
-+					   VIRTIO_VSOCK_RX_RING_SIZE / VIRTIO_VSOCK_RX_SLOT_SIZE);
-+		vsock->rx_ring = dma_alloc_coherent(dma_dev, VIRTIO_VSOCK_RX_RING_SIZE,
-+						    &vsock->rx_ring_addr, GFP_KERNEL);
++	vsock->rx_ring = dma_dev ? dma_alloc_coherent(dma_dev, VIRTIO_VSOCK_RX_RING_SIZE,
++						      &vsock->rx_ring_addr, GFP_KERNEL) : NULL;
++	if (!vsock->rx_ring) {
++		vdev->config->del_vqs(vdev);
++		return -ENOMEM;
 +	}
 +
  	virtio_vsock_update_guest_cid(vsock);
  
  	virtio_device_ready(vdev);
-@@ -819,7 +912,14 @@ static void virtio_vsock_vqs_del(struct virtio_vsock *vsock)
+@@ -818,8 +835,8 @@ static void virtio_vsock_vqs_del(struct virtio_vsock *vsock)
+ 	virtio_reset_device(vdev);
  
  	mutex_lock(&vsock->rx_lock);
- 	while ((skb = virtqueue_detach_unused_buf(vsock->vqs[VSOCK_VQ_RX])))
+-	while ((skb = virtqueue_detach_unused_buf(vsock->vqs[VSOCK_VQ_RX])))
 -		kfree_skb(skb);
-+		if (!vsock->rx_ring)
-+			kfree_skb(skb);
-+	if (vsock->rx_ring) {
-+		dma_free_coherent(virtqueue_dma_dev(vsock->vqs[VSOCK_VQ_RX]),
-+				  VIRTIO_VSOCK_RX_RING_SIZE, vsock->rx_ring, vsock->rx_ring_addr);
-+		vsock->rx_ring = NULL;
-+		vsock->rx_pending = NULL;
-+	}
++	dma_free_coherent(virtqueue_dma_dev(vsock->vqs[VSOCK_VQ_RX]), VIRTIO_VSOCK_RX_RING_SIZE,
++			  vsock->rx_ring, vsock->rx_ring_addr);
  	mutex_unlock(&vsock->rx_lock);
  
  	mutex_lock(&vsock->tx_lock);

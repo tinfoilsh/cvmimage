@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -140,6 +141,26 @@ func restartFromPIDFile(ctx context.Context, path string) error {
 
 func signalProcessGroup(pid int, signal syscall.Signal) error {
 	return syscall.Kill(-pid, signal)
+}
+
+// waitForRelay returns once the restarted relay takes connections; image pulls, which go through it, start next.
+func waitForRelay(ctx context.Context) error {
+	deadline := time.NewTimer(restartWaitTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(restartPollInterval)
+	defer ticker.Stop()
+	for {
+		if conn, err := net.Dial("unix", boot.EgressPullSocket); err == nil {
+			return conn.Close()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("waiting for the relay at %s", boot.EgressPullSocket)
+		case <-ticker.C:
+		}
+	}
 }
 
 func waitForReplacementPID(ctx context.Context, path string, previous *serviceInstance) error {

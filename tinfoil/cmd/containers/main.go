@@ -296,7 +296,11 @@ func (m *manager) boot(override []byte) (result error) {
 		return err
 	}
 	start := time.Now()
-	if err := restartFrozenFromPIDFile(m.ctx, boot.EgressPIDPath, frozenEgress); err != nil {
+	err = restartFrozenFromPIDFile(m.ctx, boot.EgressPIDPath, frozenEgress)
+	if err == nil {
+		err = waitForRelay(m.ctx)
+	}
+	if err != nil {
 		tracker.Record(boot.StageFirewall, boot.StatusFailed, time.Since(start), err.Error())
 		return fmt.Errorf("restarting egress policy: %w", err)
 	}

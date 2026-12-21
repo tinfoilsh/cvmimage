@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"time"
 
 	"tinfoil/internal/boot"
 )
@@ -20,10 +19,8 @@ func Dial(ctx context.Context, _, address string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if deadline, ok := ctx.Deadline(); ok {
-		conn.SetDeadline(deadline)
-		defer conn.SetDeadline(time.Time{})
-	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	request := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: address}, Host: address, Header: http.Header{}}
 	if err := request.Write(conn); err != nil {
 		conn.Close()
@@ -40,6 +37,9 @@ func Dial(ctx context.Context, _, address string) (net.Conn, error) {
 	if response.StatusCode != http.StatusOK || reader.Buffered() > 0 {
 		conn.Close()
 		return nil, fmt.Errorf("relay refused %s: %s", address, response.Status)
+	}
+	if !stop() {
+		return nil, ctx.Err()
 	}
 	return conn, nil
 }

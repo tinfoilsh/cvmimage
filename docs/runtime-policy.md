@@ -86,18 +86,24 @@ An administrator container also gets the CVM's lifecycle socket at
 the ASCII byte `s` shuts the CVM down the way the host's shutdown request does.
 The response is plain `ok`, `rejected`, or `failed`.
 
-Admin containers have no IP sockets (see Ordinary workloads): declared
-`networks` and `ports` do not connect them, and they cannot serve SSH. An
-ordinary workload's published ports
+Admin containers use declared `networks` and `ports` like ordinary
+workloads. Docker gives a privileged container no seccomp profile, so the
+container's command is started by `/tinfoil-netns join`, which has the
+placeholder serve its socket calls and those of every process it starts. A
+process started another way, by `docker exec` or a health check, has no IP
+sockets unless it is run through `/tinfoil-netns join` as well. An
+`egress: open` network provides Internet access; published ports
 are reachable only through the shim's authenticated, attested CONNECT tunnel.
 The one exception is direct SSH: publishing guest port 22 and setting
 `cvm-network.inbound-ports: [22]` has `tinfoil-egress` take that port from the
-host and pass it to the container,
-without changing its user or privileges or needing a network. For example,
+host and pass it to the container. This works for ordinary containers too,
+without changing their user or privileges or needing a network. For example,
 `ports: ["22:2223"]` exposes a non-root SSH server on container port 2223.
 The debug toolbox keeps port 2222 and suppresses this exception. Images may run an inner Docker daemon with its own Unix socket,
 so `docker ps` does not show the SSH wrapper; the kernel has no network
-stack, so its containers have no IP sockets either. Guest network rules are
+stack, so its containers have no network of their own: their socket calls
+reach the admin container's placeholder, and they share its address and ports.
+Guest network rules are
 not a security boundary against the CVM administrator.
 
 Persistence is unchanged: Docker's writable layers, downloaded images, and
@@ -110,18 +116,29 @@ With Docker-in-Docker, bind-mount sources are paths inside the admin container,
 so a volume mounted at `/workspace` can be used directly by its inner daemon.
 The image owns that daemon's lifecycle and can reset its RAM-backed state on
 container restart too. For example,
-the following fragment supplements the normal pinned-image and shim
-configuration:
+the following fragment supplements the normal pinned-image, shim and SSH-key
+configuration (the image must serve SSH on port 22 with the granted host key):
 
 ```yaml
+attested-keys:
+  - id: host-ssh
+    key: ecdsa-p256
+cvm-network:
+  inbound-ports: [22]
+networks:
+  dev:
+    egress: open
 volumes:
   - name: workspace
     owner: 0
     exec: true
 containers:
   - name: sandbox
-    image: <digest-pinned image>
+    image: <digest-pinned SSH image>
     cvm_admin: true
+    networks: [dev]
+    ports: ["22:22"]
+    keys: [host-ssh]
     working_dir: /workspace
     persistent_volumes: [workspace:/workspace]
 ```
@@ -130,7 +147,7 @@ Admin permission does not enable debug mode, its config-reload API, console, or
 host-supplied-secret exception. Existing debug-toolbox injection is unchanged.
 The hosting service must use a `tinfoil-config` version that accepts `cvm_admin`;
 older CVM images reject the field. Approve the new measured config before releasing
-keys to it.
+keys to it, and bind SSH authorization to an owner-controlled source.
 
 ## Ordinary workloads
 
@@ -154,11 +171,13 @@ profile, otherwise Docker's default, hands its IPv4 socket calls to the
 placeholder, which carries them out on Unix sockets: a port the container
 listens on is a socket file in a directory of the placeholder's. IPv6 sockets
 are refused and UDP reaches only destinations outside the CVM. A `cvm_admin`
-container, which Docker runs without a seccomp profile, shares only the
-placeholder's network namespace and has no IP sockets. Each container has
+container, which Docker runs without a seccomp profile, shares both namespaces
+too, and its command hands its socket calls to the placeholder itself. Each
+container has
 an address and a portal address from a fixed `/30` in `172.16.0.0/16`, as
-names only: the hosts file gives its peers' addresses, and it sees the shim
-and the relay connect from its portal address. A container reaches the
+names only: its hostname is its name, the hosts file gives its own and its
+peers' addresses, and it sees its peers, the shim and the relay connect from
+its portal address. A container reaches the
 containers it shares a declared network with because their listener
 directories, and no others, are mounted read-only into its placeholder. The
 shim and the relay connect to a container's listener socket directly.
@@ -169,6 +188,8 @@ address in `198.18.0.0/15`, and no resolver answers. The placeholder hands
 each stream or datagram for an address outside `127.0.0.0/8` and
 `172.16.0.0/12` to the relay, with its destination, over sockets the relay
 serves for that container alone; the relay refuses any destination not listed.
+A `connect` to such an address returns once the relay has reached it or
+refused it, on a non-blocking socket too.
 For a bare host or `tls://host:port` entry, the relay makes the TLS 1.3
 connection itself, verifies the host's certificate against the image's roots,
 and answers the container with a certificate from a CA it creates when it

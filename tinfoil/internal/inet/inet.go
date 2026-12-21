@@ -44,8 +44,6 @@ type Config struct {
 	Address, Portal netip.Addr
 	// Dir holds containernet.ListenersDir and LoopbackDir, Peers the listeners of each peer under its address, Egress the relay's sockets; empty when absent.
 	Dir, Peers, Egress string
-	// Groups gives the address of the peer whose supervisor runs as a group.
-	Groups map[uint32]netip.Addr
 	// Fixed gives the Unix socket that serves a destination.
 	Fixed map[netip.AddrPort]string
 }

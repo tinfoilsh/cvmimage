@@ -341,11 +341,10 @@ func (s *Supervisor) take(listener int) int {
 }
 
 func (s *Supervisor) connected(fd int, port uint16, inside bool, peer string) (local, remote netip.AddrPort) {
-	// The credentials are those of whoever connected: this supervisor by its pid, a peer's by its group. Only this supervisor's names are believed.
+	// The credentials are those of whoever connected, and only this supervisor's names are believed.
 	cred, _ := unix.GetsockoptUcred(fd, unix.SOL_SOCKET, unix.SO_PEERCRED)
 	cookie, _ := unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_COOKIE)
 	own := cred.Pid == s.pid
-	ip, known := s.Groups[cred.Gid]
 	source, destination, claimed := client(peer)
 	from, peerInside, file := s.bound(peer)
 	local = netip.AddrPortFrom(s.Address, port)
@@ -354,20 +353,14 @@ func (s *Supervisor) connected(fd int, port uint16, inside bool, peer string) (l
 	}
 	remote = netip.AddrPortFrom(s.Portal, uint16(ephemeralFirst+cookie%ephemeralCount))
 	switch {
-	case own && claimed:
-		return local, source
-	case own:
-		ip = local.Addr()
-	case !known:
+	case !own:
 		return local, remote
-	}
-	switch {
 	case claimed:
-		return local, netip.AddrPortFrom(ip, source.Port())
+		return local, source
 	case file:
-		return local, netip.AddrPortFrom(ip, from)
+		return local, netip.AddrPortFrom(local.Addr(), from)
 	}
-	return local, netip.AddrPortFrom(ip, remote.Port())
+	return local, netip.AddrPortFrom(local.Addr(), remote.Port())
 }
 
 func (s *Supervisor) addresses(fd int) (local, remote netip.AddrPort, kind int) {

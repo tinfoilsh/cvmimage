@@ -13,8 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
-	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -42,18 +40,18 @@ func main() {
 
 func run(args []string) error {
 	switch {
-	case len(args) >= 3 && args[0] == "hold":
-		return hold(args[1], args[2], args[3:])
+	case len(args) == 3 && args[0] == "hold":
+		return hold(args[1], args[2])
 	case len(args) >= 2 && args[0] == containernet.WrapCommand:
 		return wrap(args[1:])
 	case len(args) == 1 && args[0] == serveCommand:
 		return serve()
 	default:
-		return fmt.Errorf("usage: hold ADDRESS PORTAL [GID=PEERADDRESS...] | wrap COMMAND [ARG...]")
+		return fmt.Errorf("usage: hold ADDRESS PORTAL | wrap COMMAND [ARG...]")
 	}
 }
 
-func hold(address, portal string, peers []string) error {
+func hold(address, portal string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	path := filepath.Join(containernet.HolderMount, containernet.NotifySocket)
@@ -65,22 +63,12 @@ func hold(address, portal string, peers []string) error {
 	defer listener.Close()
 	// The holder is the first process of its PID namespace: the kernel reaps the orphans it inherits when SIGCHLD is ignored.
 	signal.Ignore(syscall.SIGCHLD)
-	config := inet.Config{Dir: containernet.HolderMount, Groups: map[uint32]netip.Addr{}}
+	config := inet.Config{Dir: containernet.HolderMount}
 	if config.Address, err = netip.ParseAddr(address); err != nil {
 		return err
 	}
 	if config.Portal, err = netip.ParseAddr(portal); err != nil {
 		return err
-	}
-	for _, peer := range peers {
-		group, address, _ := strings.Cut(peer, "=")
-		gid, err := strconv.ParseUint(group, 10, 32)
-		if err != nil {
-			return err
-		}
-		if config.Groups[uint32(gid)], err = netip.ParseAddr(address); err != nil {
-			return err
-		}
 	}
 	for mount, dir := range map[string]*string{containernet.PeersMount: &config.Peers, containernet.EgressMount: &config.Egress} {
 		if _, err := os.Stat(mount); err == nil {

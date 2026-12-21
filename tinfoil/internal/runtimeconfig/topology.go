@@ -14,7 +14,6 @@ const linkBits = 30
 
 // Link is a container's place among the others: its own address, and the portal address it sees the CVM connect from.
 type Link struct {
-	Index   int
 	Portal  netip.Addr
 	Address netip.Addr
 	// Network is the container's network with egress, if any.
@@ -31,7 +30,7 @@ func Links(config *Config) (map[string]Link, error) {
 			return nil, fmt.Errorf("container %s: %s holds no /%d link %d", container.Name, containernet.LinkCIDR, linkBits, index)
 		}
 		portal := nth(within, uint32(index)<<(within.Addr().BitLen()-linkBits)+1)
-		link := Link{Index: index, Portal: portal, Address: portal.Next(), Egress: "closed"}
+		link := Link{Portal: portal, Address: portal.Next(), Egress: "closed"}
 		for _, name := range container.Networks {
 			if egress := config.Networks[name].Egress; egress != "closed" {
 				link.Network, link.Egress = name, egress

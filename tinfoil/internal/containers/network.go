@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/moby/moby/api/types/container"
@@ -23,8 +22,6 @@ const (
 	netnsMountPath     = "/tinfoil-netns"
 	netnsSuffix        = ".netns"
 	holderPollInterval = 50 * time.Millisecond
-	// A holder runs as user 0 in a group of its own, holderGroupBase plus its link's index, which names it to the peers it connects to.
-	holderGroupBase = 1 << 16
 	// Every user of a holder's directories is their owner, user 0, without CAP_DAC_OVERRIDE.
 	holderDirMode = 0o700
 	holderUser    = "0"
@@ -74,9 +71,7 @@ func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Conf
 		if err := os.MkdirAll(listeners, holderDirMode); err != nil {
 			return err
 		}
-		address := links[peer].Address.String()
-		hostConfig.Binds = append(hostConfig.Binds, listeners+":"+containernet.PeersMount+"/"+address+":ro")
-		entrypoint = append(entrypoint, holderGroup(links[peer])+"="+address)
+		hostConfig.Binds = append(hostConfig.Binds, listeners+":"+containernet.PeersMount+"/"+links[peer].Address.String()+":ro")
 	}
 	if link.Egress != "closed" {
 		egress := containernet.EgressDir(c.Name)
@@ -86,7 +81,7 @@ func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Conf
 		hostConfig.Binds = append(hostConfig.Binds, egress+":"+containernet.EgressMount+":ro")
 	}
 	holder, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config:     &container.Config{Image: c.Image, User: holderUser + ":" + holderGroup(link), Entrypoint: entrypoint, Healthcheck: holderHealth},
+		Config:     &container.Config{Image: c.Image, User: holderUser, Entrypoint: entrypoint, Healthcheck: holderHealth},
 		HostConfig: hostConfig,
 		Name:       c.Name + netnsSuffix,
 	})
@@ -97,10 +92,6 @@ func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Conf
 		return err
 	}
 	return waitForHolder(ctx, cli, holder.ID, dir)
-}
-
-func holderGroup(link runtimeconfig.Link) string {
-	return strconv.Itoa(holderGroupBase + link.Index)
 }
 
 // emptyHolderDir removes what an earlier holder left in dir. Peers keep its ListenersDir mounted, so that directory itself stays.

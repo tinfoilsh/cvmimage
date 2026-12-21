@@ -41,10 +41,12 @@ func run(args []string) error {
 		return hold(args[1], args[2])
 	case len(args) >= 2 && args[0] == containernet.WrapCommand:
 		return wrap(args[1:])
+	case len(args) >= 2 && args[0] == containernet.JoinCommand:
+		return join(args[1:])
 	case len(args) == 1 && args[0] == serveCommand:
 		return serve()
 	default:
-		return fmt.Errorf("usage: hold ADDRESS PORTAL | wrap COMMAND [ARG...]")
+		return fmt.Errorf("usage: hold ADDRESS PORTAL | wrap COMMAND [ARG...] | join COMMAND [ARG...]")
 	}
 }
 
@@ -97,16 +99,45 @@ func wrap(command []string) error {
 	if err := helper.Start(); err != nil {
 		return err
 	}
+	return become(command, pair[0])
+}
+
+func join(command []string) error {
+	holder, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	if err := unix.Connect(holder, &unix.SockaddrUnix{Name: filepath.Join(containernet.HolderMount, containernet.NotifySocket)}); err != nil {
+		return err
+	}
+	return become(command, holder)
+}
+
+// become has the caller notified of its socket calls, passes the descriptor that answers them over to, and executes command.
+func become(command []string, to int) error {
+	path, err := exec.LookPath(command[0])
+	if err != nil {
+		return err
+	}
+	// The filter would hold the send that passes its own descriptor on, so a thread that started before it sends.
+	started, listeners, passed := make(chan struct{}), make(chan int), make(chan error)
+	go func() {
+		runtime.LockOSThread()
+		close(started)
+		passed <- unix.Sendmsg(to, []byte{0}, unix.UnixRights(<-listeners), nil, 0)
+	}()
+	<-started
 	// The filter belongs to the thread that installs it, and stays with what that thread executes.
 	runtime.LockOSThread()
 	listener, err := inet.Filter()
 	if err != nil {
 		return err
 	}
-	if err := unix.Sendmsg(pair[0], []byte{0}, unix.UnixRights(listener), nil, 0); err != nil {
+	listeners <- listener
+	if err := <-passed; err != nil {
 		return err
 	}
-	return syscall.Exec(command[0], command, os.Environ())
+	return syscall.Exec(path, command, os.Environ())
 }
 
 func serve() error {

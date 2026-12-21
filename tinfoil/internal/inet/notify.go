@@ -12,11 +12,14 @@ const (
 	// maxVectors is UIO_MAXIOV.
 	maxVectors = 1024
 
-	// Offsets into struct seccomp_data.
+	// Offsets into struct seccomp_data, and from an argument to its high half.
 	numberOffset = 0
 	archOffset   = 4
 	arg0Offset   = 16
 	arg1Offset   = 24
+	arg2Offset   = 32
+	arg4Offset   = 48
+	argHighHalf  = 4
 )
 
 // The kernel's struct seccomp_notif, seccomp_notif_resp, seccomp_notif_addfd, msghdr, mmsghdr, iovec and sockaddr_in.
@@ -96,36 +99,42 @@ func hungUp(fd int) bool {
 	return poll[0].Revents&unix.POLLHUP != 0
 }
 
-// Filter has the calling thread, and what it executes, notified for the calls of connecting sockets, and returns the descriptor to Serve.
+// Filter has the calling thread, and what it executes, notified of the socket calls a supervisor carries out, as a container's seccomp profile has it, and returns the descriptor to Serve.
 func Filter() (int, error) {
 	const (
 		load   = unix.BPF_LD | unix.BPF_W | unix.BPF_ABS
 		equal  = unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K
 		result = unix.BPF_RET | unix.BPF_K
 	)
+	allow, notify := unix.SockFilter{Code: result, K: unix.SECCOMP_RET_ALLOW}, unix.SockFilter{Code: result, K: unix.SECCOMP_RET_USER_NOTIF}
+	// on has block, which ends every way it is run, decide one call and no other.
+	on := func(number uint32, block ...unix.SockFilter) []unix.SockFilter {
+		return append([]unix.SockFilter{{Code: equal, Jf: uint8(len(block)), K: number}}, block...)
+	}
+	// address notifies of a call that passes an address: either half of the pointer may be the one that is set.
+	address := func(offset uint32) []unix.SockFilter {
+		return []unix.SockFilter{{Code: load, K: offset}, {Code: equal, Jf: 2}, {Code: load, K: offset + argHighHalf}, {Code: equal, Jt: 1}, notify, allow}
+	}
 	filter := []unix.SockFilter{
 		{Code: load, K: archOffset},
 		{Code: equal, Jt: 1, K: unix.AUDIT_ARCH_X86_64},
-		{Code: result, K: unix.SECCOMP_RET_ALLOW},
+		allow,
 		{Code: load, K: numberOffset},
-		{Code: equal, Jf: 4, K: unix.SYS_SOCKET},
-		{Code: load, K: arg0Offset},
-		{Code: equal, Jf: 1, K: unix.AF_INET},
-		{Code: result, K: unix.SECCOMP_RET_USER_NOTIF},
-		{Code: result, K: unix.SECCOMP_RET_ALLOW},
-		{Code: equal, Jf: 4, K: unix.SYS_SETSOCKOPT},
-		{Code: load, K: arg1Offset},
-		{Code: equal, Jf: 1, K: unix.SOL_SOCKET},
-		{Code: result, K: unix.SECCOMP_RET_ALLOW},
-		{Code: result, K: unix.SECCOMP_RET_USER_NOTIF},
 	}
-	for _, number := range []uint32{unix.SYS_CONNECT, unix.SYS_GETSOCKNAME, unix.SYS_GETPEERNAME, unix.SYS_GETSOCKOPT} {
-		filter = append(filter,
-			unix.SockFilter{Code: equal, Jf: 1, K: number},
-			unix.SockFilter{Code: result, K: unix.SECCOMP_RET_USER_NOTIF},
-		)
+	filter = append(filter, on(unix.SYS_SOCKET, unix.SockFilter{Code: load, K: arg0Offset}, unix.SockFilter{Code: equal, Jf: 1, K: unix.AF_INET}, notify, allow)...)
+	filter = append(filter, on(unix.SYS_SETSOCKOPT,
+		unix.SockFilter{Code: load, K: arg1Offset}, unix.SockFilter{Code: equal, Jf: 2, K: unix.SOL_SOCKET},
+		unix.SockFilter{Code: load, K: arg2Offset}, unix.SockFilter{Code: equal, Jf: 1, K: unix.SO_REUSEPORT}, notify, allow)...)
+	for _, number := range []uint32{unix.SYS_ACCEPT, unix.SYS_ACCEPT4} {
+		filter = append(filter, on(number, address(arg1Offset)...)...)
 	}
-	filter = append(filter, unix.SockFilter{Code: result, K: unix.SECCOMP_RET_ALLOW})
+	for _, number := range []uint32{unix.SYS_SENDTO, unix.SYS_RECVFROM} {
+		filter = append(filter, on(number, address(arg4Offset)...)...)
+	}
+	for _, number := range []uint32{unix.SYS_BIND, unix.SYS_CONNECT, unix.SYS_GETSOCKNAME, unix.SYS_GETPEERNAME, unix.SYS_GETSOCKOPT, unix.SYS_SENDMSG, unix.SYS_RECVMSG, unix.SYS_SENDMMSG, unix.SYS_RECVMMSG} {
+		filter = append(filter, on(number, notify)...)
+	}
+	filter = append(filter, allow)
 	program := unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
 	listener, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, unix.SECCOMP_FILTER_FLAG_NEW_LISTENER, uintptr(unsafe.Pointer(&program)))
 	if errno != 0 {

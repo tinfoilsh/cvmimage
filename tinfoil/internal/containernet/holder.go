@@ -46,6 +46,8 @@ const (
 
 	// WrapCommand is the tinfoil-netns subcommand that runs a CVM service with boot.EgressProxyAddress leading to boot.EgressPullSocket.
 	WrapCommand = "wrap"
+	// JoinCommand is the tinfoil-netns subcommand that runs a command Docker gives no seccomp profile, served by the holder whose NotifyDir it sees.
+	JoinCommand = "join"
 
 	listenerRetry = 10 * time.Millisecond
 )

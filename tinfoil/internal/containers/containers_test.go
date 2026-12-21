@@ -320,7 +320,7 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cc.User != "0:0" || !hc.Privileged || hc.PidMode != "" || hc.NetworkMode != container.NetworkMode("container:"+name+".netns") || hc.ReadonlyRootfs {
+			if cc.User != "0:0" || !hc.Privileged || hc.PidMode != container.PidMode("container:"+name+".netns") || hc.NetworkMode != container.NetworkMode("container:"+name+".netns") || hc.ReadonlyRootfs {
 				t.Fatalf("admin profile: user=%q host=%+v", cc.User, hc)
 			}
 			if len(hc.CapDrop) != 0 || len(hc.SecurityOpt) != 1 || hc.SecurityOpt[0] != "no-new-privileges:false" {
@@ -332,8 +332,8 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 			if len(cc.ExposedPorts) != 0 || len(hc.PortBindings) != 0 {
 				t.Fatalf("a published port must stay reachable over the container's link only: exposed=%v bindings=%v", cc.ExposedPorts, hc.PortBindings)
 			}
-			if want := []string{boot.PublicDir + ":/tinfoil:ro", boot.LifecycleSocketDir + ":" + boot.LifecycleSocketDir + ":ro", boot.VolumeDataDir + "/workspace:/workspace:rslave", boot.VolumeControlDir + "/workspace:" + boot.VolumeControlDir + "/workspace:ro"}; !slices.Equal(hc.Binds, want) {
-				t.Fatalf("admin must have only the lifecycle socket and declared mounts: got %v, want %v", hc.Binds, want)
+			if want := []string{boot.PublicDir + ":/tinfoil:ro", boot.LifecycleSocketDir + ":" + boot.LifecycleSocketDir + ":ro", boot.NetnsBinary + ":/tinfoil-netns:ro", boot.NetnsDir + "/" + name + "/notify:/run/tinfoil-netns/notify", boot.VolumeDataDir + "/workspace:/workspace:rslave", boot.VolumeControlDir + "/workspace:" + boot.VolumeControlDir + "/workspace:ro"}; !slices.Equal(hc.Binds, want) {
+				t.Fatalf("admin must have only the lifecycle socket, its way to the holder and declared mounts: got %v, want %v", hc.Binds, want)
 			}
 			readOnly := true
 			c.ReadOnly = &readOnly

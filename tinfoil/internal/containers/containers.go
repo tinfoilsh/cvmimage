@@ -24,6 +24,7 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
+	"tinfoil/internal/containernet"
 	"tinfoil/internal/ecrregistry"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/secretstore"
@@ -302,6 +303,22 @@ func createAndStartContainer(ctx context.Context, cli *client.Client, c Containe
 	if err := startHolder(ctx, cli, c, cfg, links, debug); err != nil {
 		return fmt.Errorf("starting network: %w", err)
 	}
+	if c.CVMAdmin {
+		// Docker gives a privileged container no seccomp profile, so its command asks the holder to serve it. Docker drops the image's command when the entrypoint is set, so both are set.
+		if containerConfig.Entrypoint == nil {
+			image, err := cli.ImageInspect(ctx, c.Image)
+			if err != nil {
+				return fmt.Errorf("inspecting image: %w", err)
+			}
+			if image.Config != nil {
+				containerConfig.Entrypoint = image.Config.Entrypoint
+				if containerConfig.Cmd == nil {
+					containerConfig.Cmd = image.Config.Cmd
+				}
+			}
+		}
+		containerConfig.Entrypoint = append([]string{netnsMountPath, containernet.JoinCommand}, containerConfig.Entrypoint...)
+	}
 
 	log.Printf("Creating container %s", c.Name)
 
@@ -388,7 +405,9 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.CapDrop = nil
 		// Explicitly override the daemon-wide NNP default for this profile only.
 		hostConfig.SecurityOpt = []string{"no-new-privileges:false"}
-		hostConfig.Binds = append(hostConfig.Binds, boot.LifecycleSocketDir+":"+boot.LifecycleSocketDir+":ro")
+		hostConfig.Binds = append(hostConfig.Binds, boot.LifecycleSocketDir+":"+boot.LifecycleSocketDir+":ro",
+			boot.NetnsBinary+":"+netnsMountPath+":ro",
+			filepath.Join(containernet.HolderDir(c.Name), containernet.NotifyDir)+":"+containernet.HolderMount+"/"+containernet.NotifyDir)
 	}
 	if c.Attestation {
 		hostConfig.Binds = append(hostConfig.Binds, boot.AttestationSocket+":"+boot.ContainerAttestationSocket+":ro")
@@ -463,9 +482,9 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		return nil, nil, nil, err
 	}
 
+	// The holder's supervisor serves only the processes it can see.
+	hostConfig.PidMode = container.PidMode(hostConfig.NetworkMode)
 	if !c.CVMAdmin {
-		// The holder's supervisor serves only the processes it can see.
-		hostConfig.PidMode = container.PidMode(hostConfig.NetworkMode)
 		profile, err := seccompProfile(c.Name)
 		if err != nil {
 			return nil, nil, nil, err

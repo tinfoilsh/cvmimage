@@ -86,7 +86,7 @@ func TestServiceSocketDomains(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if test.allowed && (test.domain == unix.AF_INET6 || test.domain == unix.AF_VSOCK) {
+			if test.domain == unix.AF_INET6 || test.domain == unix.AF_VSOCK {
 				fd, err := unix.Socket(test.domain, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 				if errors.Is(err, syscall.EAFNOSUPPORT) {
 					t.Skipf("host kernel does not support domain %d sockets", test.domain)

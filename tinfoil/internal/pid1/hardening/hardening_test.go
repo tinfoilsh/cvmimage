@@ -152,6 +152,9 @@ func TestContainerRuntimeLosesOnlyTheClockCapability(t *testing.T) {
 		if want := []string{fmt.Sprintf("drop:%d", clock), "restrict-syscalls"}; !reflect.DeepEqual(kernel.calls, want) {
 			t.Fatalf("%s policy made kernel calls %v, want %v", service, kernel.calls, want)
 		}
+		if want := []uint32{unix.AF_VSOCK}; !reflect.DeepEqual(kernel.deniedSocketDomains, want) {
+			t.Fatalf("%s policy denies socket domains %v, want %v", service, kernel.deniedSocketDomains, want)
+		}
 		refused := errors.New("operation not permitted")
 		kernel = &fakeServiceKernel{last: 63, dropFailureAt: &clock, dropCapabilityErr: refused}
 		if err := applyService(kernel, service); !errors.Is(err, refused) {
@@ -354,6 +357,7 @@ type fakeServiceKernel struct {
 	deniedSyscalls       []uint32
 	restrictNamespaceOps bool
 	socketDomains        []uint32
+	deniedSocketDomains  []uint32
 }
 
 func (kernel *fakeServiceKernel) restrictFilesystems(exposeAttestation bool) error {
@@ -391,12 +395,13 @@ func (kernel *fakeServiceKernel) restrictSyscalls(
 	denied []uint32,
 	restrictNamespaceOps bool,
 	domains []uint32,
-	_ []uint32,
+	deniedDomains []uint32,
 ) error {
 	kernel.calls = append(kernel.calls, "restrict-syscalls")
 	kernel.deniedSyscalls = append([]uint32(nil), denied...)
 	kernel.restrictNamespaceOps = restrictNamespaceOps
 	kernel.socketDomains = append([]uint32(nil), domains...)
+	kernel.deniedSocketDomains = append([]uint32(nil), deniedDomains...)
 	return kernel.restrictSyscallsErr
 }
 

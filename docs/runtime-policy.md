@@ -96,8 +96,8 @@ host and pass it to the container,
 without changing its user or privileges or needing a network. For example,
 `ports: ["22:2223"]` exposes a non-root SSH server on container port 2223.
 The debug toolbox keeps port 2222 and suppresses this exception. Images may run an inner Docker daemon with its own Unix socket,
-so `docker ps` does not show the SSH wrapper; the kernel has no bridge or
-netfilter, so its containers use host or no networking. Guest network rules are
+so `docker ps` does not show the SSH wrapper; the kernel has no network
+stack, so its containers have no IP sockets either. Guest network rules are
 not a security boundary against the CVM administrator.
 
 Persistence is unchanged: Docker's writable layers, downloaded images, and
@@ -110,29 +110,18 @@ With Docker-in-Docker, bind-mount sources are paths inside the admin container,
 so a volume mounted at `/workspace` can be used directly by its inner daemon.
 The image owns that daemon's lifecycle and can reset its RAM-backed state on
 container restart too. For example,
-the following fragment supplements the normal pinned-image, shim and SSH-key
-configuration (the image must serve SSH on port 22 with the granted host key):
+the following fragment supplements the normal pinned-image and shim
+configuration:
 
 ```yaml
-attested-keys:
-  - id: host-ssh
-    key: ecdsa-p256
-cvm-network:
-  inbound-ports: [22]
-networks:
-  dev:
-    egress: open
 volumes:
   - name: workspace
     owner: 0
     exec: true
 containers:
   - name: sandbox
-    image: <digest-pinned SSH image>
+    image: <digest-pinned image>
     cvm_admin: true
-    networks: [dev]
-    ports: ["22:22"]
-    keys: [host-ssh]
     working_dir: /workspace
     persistent_volumes: [workspace:/workspace]
 ```
@@ -141,7 +130,7 @@ Admin permission does not enable debug mode, its config-reload API, console, or
 host-supplied-secret exception. Existing debug-toolbox injection is unchanged.
 The hosting service must use a `tinfoil-config` version that accepts `cvm_admin`;
 older CVM images reject the field. Approve the new measured config before releasing
-keys to it, and bind SSH authorization to an owner-controlled source.
+keys to it.
 
 ## Ordinary workloads
 

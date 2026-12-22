@@ -34,8 +34,8 @@ one that there is no room for is dropped.
 
 SO_DOMAIN and SO_PROTOCOL answer for the family and protocol such a socket
 stands for; options of the IP, TCP and UDP levels are otherwise taken and
-have no effect, but for UDP_SEGMENT, which is refused: a program that has it
-sends several datagrams as one.
+have no effect, but for UDP_SEGMENT, which is refused as an option and as a
+control message: a program that has it sends several datagrams as one.
 
 Not done: AF_INET6; EINPROGRESS from a listener whose queue is full, which a
 non-blocking connect waits for as a blocking one does; a second connect of a
@@ -259,7 +259,7 @@ addresses a stream socket keeps.
  	if (msg->msg_name) {
  		unix_copy_addr(msg, skb->sk);
  
-@@ -3807,6 +3852,766 @@
+@@ -3807,6 +3852,773 @@
  	.owner	= THIS_MODULE,
  };
  
@@ -798,9 +798,16 @@ addresses a stream socket keeps.
 +	bool connected = !msg->msg_namelen, relayed;
 +	size_t most = UNIX_INET_MAX_DGRAM;
 +	struct sockaddr_un sun;
++	struct cmsghdr *cmsg;
 +	struct net *net;
 +	int err, namelen;
 +
++	for_each_cmsghdr(cmsg, msg) {
++		if (!CMSG_OK(msg, cmsg) ||
++		    (cmsg->cmsg_level == SOL_UDP &&
++		     cmsg->cmsg_type == UDP_SEGMENT))
++			return -EINVAL;
++	}
 +	if (msg->msg_namelen) {
 +		if (msg->msg_namelen < sizeof(*sin))
 +			return -EINVAL;
@@ -1026,7 +1033,7 @@ addresses a stream socket keeps.
  
  static int __net_init unix_net_init(struct net *net)
  {
-@@ -3961,6 +4766,9 @@
+@@ -3961,6 +4773,9 @@
  	}
  
  	sock_register(&unix_family_ops);

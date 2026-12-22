@@ -30,6 +30,8 @@ const (
 	ListenersDir = "tcp"
 	// LoopbackDir holds a socket per TCP port the container listens on at a loopback address only.
 	LoopbackDir = "loopback"
+	// DatagramName starts the name of the socket that either directory holds per bound UDP port; DatagramHeader bytes, the source, precede each datagram to it.
+	DatagramName = "udp"
 
 	// StreamSocket takes a container's outbound streams. Its holder asks with the line "tcp ADDRESS:PORT"; the relay answers one byte, StreamConnected or the errno the container's connect returns, and after StreamConnected is passed the descriptor of the stream's container end.
 	StreamSocket    = "stream.sock"

@@ -30,20 +30,21 @@ func (s *sockets) Socket() (int, error) {
 }
 
 func (s *sockets) Bind(fd int, local netip.AddrPort) error {
-	dir := containernet.ListenersDir
-	if local.Addr().IsLoopback() {
-		dir = containernet.LoopbackDir
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.bindPort(fd, dir, local.Port())
+	return s.bindFile(fd, local.Addr(), strconv.Itoa(int(local.Port())))
 }
 
-func (s *sockets) bindPort(fd int, dir string, port uint16) error {
+// bindFile binds fd to the file that stands for a port at an address of the container.
+func (s *sockets) bindFile(fd int, local netip.Addr, file string) error {
 	if s.Dir == "" {
 		return unix.EADDRNOTAVAIL
 	}
-	address := &unix.SockaddrUnix{Name: filepath.Join(s.Dir, dir, strconv.Itoa(int(port)))}
+	dir := containernet.ListenersDir
+	if local.IsLoopback() {
+		dir = containernet.LoopbackDir
+	}
+	address := &unix.SockaddrUnix{Name: filepath.Join(s.Dir, dir, file)}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	err := unix.Bind(fd, address)
 	if err != unix.EADDRINUSE {
 		return err
@@ -87,20 +88,31 @@ func nameOf(get func(int) (unix.Sockaddr, error), fd int) (string, error) {
 	return "", err
 }
 
+// dirs gives the directories whose sockets stand for the ports of an address that the container reaches inside the CVM, the first to try first.
+func (s *sockets) dirs(ip netip.Addr) []string {
+	switch {
+	case s.Dir != "" && (ip.IsLoopback() || ip.IsUnspecified()):
+		return []string{filepath.Join(s.Dir, containernet.LoopbackDir), filepath.Join(s.Dir, containernet.ListenersDir)}
+	case ip == s.Address:
+		return []string{filepath.Join(s.Dir, containernet.ListenersDir)}
+	case s.Peers != "" && unix.Access(filepath.Join(s.Peers, ip.String()), unix.F_OK) == nil:
+		return []string{filepath.Join(s.Peers, ip.String())}
+	}
+	return nil
+}
+
 func (s *sockets) Connect(fd int, to netip.AddrPort, waiting func() bool) error {
 	ip, port := to.Addr(), strconv.Itoa(int(to.Port()))
 	inside := ip.IsLoopback() || ip.IsUnspecified()
 	var paths []string
 	var outside bool
-	switch fixed := s.Fixed[to]; {
+	switch fixed, dirs := s.Fixed[to], s.dirs(ip); {
 	case fixed != "":
 		paths = []string{fixed}
-	case inside && s.Dir != "":
-		paths = []string{filepath.Join(s.Dir, containernet.LoopbackDir, port), filepath.Join(s.Dir, containernet.ListenersDir, port)}
-	case ip == s.Address:
-		paths = []string{filepath.Join(s.Dir, containernet.ListenersDir, port)}
-	case s.Peers != "" && unix.Access(filepath.Join(s.Peers, ip.String()), unix.F_OK) == nil:
-		paths = []string{filepath.Join(s.Peers, ip.String(), port)}
+	case dirs != nil:
+		for _, dir := range dirs {
+			paths = append(paths, filepath.Join(dir, port))
+		}
 	case inside || internal.Contains(ip) || s.Egress == "":
 		return unix.ENETUNREACH
 	default:

@@ -13,12 +13,12 @@ import (
 	"runtime"
 	"syscall"
 
-	inetshim "github.com/tinfoilsh/inet-shim"
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/boot"
 	"tinfoil/internal/containernet"
 	"tinfoil/internal/inet"
+	"tinfoil/internal/inetshim"
 )
 
 const (

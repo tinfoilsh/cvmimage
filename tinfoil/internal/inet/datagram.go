@@ -10,10 +10,10 @@ import (
 	"strconv"
 	"sync"
 
-	inetshim "github.com/tinfoilsh/inet-shim"
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/containernet"
+	"tinfoil/internal/inetshim"
 )
 
 // carrier takes the datagrams of a UDP socket to and from the CVM's other UDP sockets, and the egress relay. Each travels behind an address: its source between sockets, the one it is to or from at the relay.

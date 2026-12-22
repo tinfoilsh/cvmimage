@@ -7,10 +7,10 @@ import (
 	"sync"
 	"time"
 
-	inetshim "github.com/tinfoilsh/inet-shim"
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/containernet"
+	"tinfoil/internal/inetshim"
 )
 
 const (

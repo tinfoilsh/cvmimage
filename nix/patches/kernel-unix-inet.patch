@@ -34,7 +34,8 @@ one that there is no room for is dropped.
 
 SO_DOMAIN and SO_PROTOCOL answer for the family and protocol such a socket
 stands for; options of the IP, TCP and UDP levels are otherwise taken and
-have no effect.
+have no effect, but for UDP_SEGMENT, which is refused: a program that has it
+sends several datagrams as one.
 
 Not done: AF_INET6; EINPROGRESS from a listener whose queue is full, which a
 non-blocking connect waits for as a blocking one does; a lock for the
@@ -126,15 +127,16 @@ addresses a stream socket keeps.
  #include <linux/socket.h>
  #include <linux/splice.h>
  #include <linux/string.h>
-@@ -108,6 +111,7 @@
+@@ -108,6 +111,8 @@
  #include <net/scm.h>
  #include <net/tcp_states.h>
  #include <uapi/linux/sockios.h>
 +#include <uapi/linux/tcp.h>
++#include <uapi/linux/udp.h>
  #include <uapi/linux/termios.h>
  
  #include "af_unix.h"
-@@ -1457,6 +1461,15 @@
+@@ -1457,6 +1462,15 @@
  	return err;
  }
  
@@ -150,7 +152,7 @@ addresses a stream socket keeps.
  static int unix_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int addr_len)
  {
  	struct sockaddr_un *sunaddr = (struct sockaddr_un *)uaddr;
-@@ -1471,6 +1484,11 @@
+@@ -1471,6 +1485,11 @@
  	if (err)
  		return err;
  
@@ -162,7 +164,7 @@ addresses a stream socket keeps.
  	if (sunaddr->sun_path[0])
  		err = unix_bind_bsd(sk, sunaddr, addr_len);
  	else
-@@ -1622,8 +1640,9 @@
+@@ -1622,8 +1641,9 @@
  	return timeo;
  }
  
@@ -174,7 +176,7 @@ addresses a stream socket keeps.
  {
  	struct sockaddr_un *sunaddr = (struct sockaddr_un *)uaddr;
  	struct sock *sk = sock->sk, *newsk = NULL, *other = NULL;
-@@ -1671,7 +1690,7 @@
+@@ -1671,7 +1691,7 @@
  
  restart:
  	/*  Find listening sock. */
@@ -183,7 +185,7 @@ addresses a stream socket keeps.
  	if (IS_ERR(other)) {
  		err = PTR_ERR(other);
  		goto out_free_skb;
-@@ -1802,6 +1821,13 @@
+@@ -1802,6 +1822,13 @@
  	return err;
  }
  
@@ -197,7 +199,7 @@ addresses a stream socket keeps.
  static int unix_socketpair(struct socket *socka, struct socket *sockb)
  {
  	struct unix_peercred ska_peercred = {}, skb_peercred = {};
-@@ -2081,8 +2107,8 @@
+@@ -2081,8 +2108,8 @@
   *	Send AF_UNIX data.
   */
  
@@ -208,7 +210,7 @@ addresses a stream socket keeps.
  {
  	struct sock *sk = sock->sk, *other = NULL;
  	struct unix_sock *u = unix_sk(sk);
-@@ -2156,7 +2182,7 @@
+@@ -2156,7 +2183,7 @@
  
  	if (msg->msg_namelen) {
  lookup:
@@ -217,7 +219,7 @@ addresses a stream socket keeps.
  					msg->msg_namelen, sk->sk_type, 0);
  		if (IS_ERR(other)) {
  			err = PTR_ERR(other);
-@@ -2190,6 +2216,13 @@
+@@ -2190,6 +2217,13 @@
  		goto out_unlock;
  	}
  
@@ -231,7 +233,7 @@ addresses a stream socket keeps.
  	if (unlikely(sock_flag(other, SOCK_DEAD))) {
  		/* Check with 1003.1g - what should datagram error */
  
-@@ -2309,6 +2342,12 @@
+@@ -2309,6 +2343,12 @@
  	return err;
  }
  
@@ -244,7 +246,7 @@ addresses a stream socket keeps.
  /* We use paged skbs for stream sockets, and limit occupancy to 32768
   * bytes, and a minimum of a full page.
   */
-@@ -2610,6 +2649,11 @@
+@@ -2610,6 +2650,11 @@
  						EPOLLOUT | EPOLLWRNORM |
  						EPOLLWRBAND);
  
@@ -256,7 +258,7 @@ addresses a stream socket keeps.
  	if (msg->msg_name) {
  		unix_copy_addr(msg, skb->sk);
  
-@@ -3807,6 +3851,759 @@
+@@ -3807,6 +3852,762 @@
  	.owner	= THIS_MODULE,
  };
  
@@ -587,8 +589,11 @@ addresses a stream socket keeps.
 +	return sizeof(*sin);
 +}
 +
-+static bool unix_inet_level(int level)
++/* An option is taken and ignored unless a program acts on having it: one that sets UDP_SEGMENT sends several datagrams as one. */
++static bool unix_inet_option(int level, int optname)
 +{
++	if (level == SOL_UDP && optname == UDP_SEGMENT)
++		return false;
 +	return level == SOL_IP || level == SOL_TCP || level == SOL_UDP;
 +}
 +
@@ -609,7 +614,7 @@ addresses a stream socket keeps.
 +		WRITE_ONCE(unix_sk(sock->sk)->inet_transparent, !!val);
 +		return 0;
 +	}
-+	if (unix_inet_level(level) ||
++	if (unix_inet_option(level, optname) ||
 +	    (level == SOL_SOCKET && optname == SO_REUSEPORT))
 +		return 0;
 +	return unix_setsockopt(sock, level, optname, optval, optlen);
@@ -620,7 +625,7 @@ addresses a stream socket keeps.
 +{
 +	int len, room = sizeof(int);
 +
-+	if (!unix_inet_level(level))
++	if (!unix_inet_option(level, optname))
 +		return -EOPNOTSUPP;
 +	if (level == SOL_TCP && optname == TCP_INFO)
 +		room = sizeof(struct tcp_info);
@@ -1016,7 +1021,7 @@ addresses a stream socket keeps.
  
  static int __net_init unix_net_init(struct net *net)
  {
-@@ -3961,6 +4758,9 @@
+@@ -3961,6 +4762,9 @@
  	}
  
  	sock_register(&unix_family_ops);

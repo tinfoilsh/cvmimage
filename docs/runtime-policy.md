@@ -87,11 +87,7 @@ the ASCII byte `s` shuts the CVM down the way the host's shutdown request does.
 The response is plain `ok`, `rejected`, or `failed`.
 
 Admin containers use declared `networks` and `ports` like ordinary
-workloads. Docker gives a privileged container no seccomp profile, so the
-container's command is started by `/tinfoil-netns join`, which has the
-placeholder serve its socket calls and those of every process it starts. A
-process started another way, by `docker exec` or a health check, has no IP
-sockets unless it is run through `/tinfoil-netns join` as well. An
+workloads. An
 `egress: open` network provides Internet access; published ports
 are reachable only through the shim's authenticated, attested CONNECT tunnel.
 The one exception is direct SSH: publishing guest port 22 and setting
@@ -101,8 +97,9 @@ without changing their user or privileges or needing a network. For example,
 `ports: ["22:2223"]` exposes a non-root SSH server on container port 2223.
 The debug toolbox keeps port 2222 and suppresses this exception. Images may run an inner Docker daemon with its own Unix socket,
 so `docker ps` does not show the SSH wrapper; the kernel has no network
-stack, so its containers have no network of their own: their socket calls
-reach the admin container's placeholder, and they share its address and ports.
+stack, so its containers have no network of their own: one that shares the
+admin container's network namespace shares its address and ports, and any
+other reaches nothing.
 Guest network rules are
 not a security boundary against the CVM administrator.
 
@@ -151,46 +148,39 @@ keys to it, and bind SSH authorization to an owner-controlled source.
 
 ## Ordinary workloads
 
-The CVM has no network device and its kernel has no TCP/IP stack: nothing in
-it can create an `AF_INET` or `AF_INET6` socket. Its vsock transport is the
-only path to the host. Only `tinfoil-egress`, the relay, connects to the host
+The CVM has no network device and its kernel has no TCP/IP stack. Its vsock
+transport is the only path to the host. Only `tinfoil-egress`, the relay, connects to the host
 over it, and the only other vsock socket is the shim's listener for port 443,
 which PID 1 opens and hands over: Docker's own seccomp
 profile and the policy of `containerd` and `dockerd` refuse `AF_VSOCK`, and
 every network namespace created after boot has no vsock transport
 (`net/vsock/child_ns_mode=local`). The CVM's own services reach their fixed
-endpoints through the relay's Unix socket. `dockerd` pulls images through a
-second one, which also admits any name on port 443; a wrapper turns its
-connections to its proxy address, and no others, into connections to that
-socket.
+endpoints through the relay's Unix socket. `dockerd` pulls images through the
+relay's proxy at `127.0.0.1:3128` in the CVM's own network namespace, which
+also admits any name on port 443.
 
-Every container has a placeholder container, `<name>.netns`, that runs
-`tinfoil-netns` with `CAP_SYS_PTRACE` as its only capability. An ordinary
-container shares the placeholder's network and PID namespaces, and its seccomp
-profile, otherwise Docker's default, hands its IPv4 socket calls to the
-placeholder, which carries them out on Unix sockets: a TCP port the container
-listens on, or a UDP port it binds, is a socket file in a directory of the
-placeholder's. IPv6 sockets are refused. A `cvm_admin`
-container, which Docker runs without a seccomp profile, shares both namespaces
-too, and its command hands its socket calls to the placeholder itself. Each
-container has
-an address and a portal address from a fixed `/30` in `172.16.0.0/16`, as
-names only: its hostname is its name, the hosts file gives its own and its
-peers' addresses, and it sees its peers, the shim and the relay connect from
-its portal address. A datagram comes from its sender's own address, as the
-sender's placeholder states it: a placeholder drops one from another that
-claims its own container's addresses or one outside `172.16.0.0/12`.
-A container reaches the
-containers it shares a declared network with because their listener
-directories, and no others, are mounted read-only into its placeholder. The
-shim and the relay connect to a container's listener socket directly.
+The kernel itself gives a process IPv4 TCP and UDP sockets, as Unix sockets
+under other addresses and without packets
+(`nix/patches/kernel-unix-inet.patch`). IPv6 sockets do not exist. A
+container runs in a network namespace of its own with no Docker network, and
+the kernel takes three settings of that namespace, which only the CVM's own
+root writes: its address, from `172.16.0.0/16`; the declared networks it is
+on; and whether it has a relay. Its hostname is its name, and the hosts file
+gives its own and its peers' addresses. A socket binds to its namespace's
+address or a loopback one and no other, and whoever takes a connection or a
+datagram sees the address of the namespace it came from, which the kernel
+states. A container reaches the containers it shares a declared network with
+and no others. The CVM's own services, the shim and the relay among them,
+reach every container from `172.16.0.1`, and no container reaches a listener
+of theirs. A network namespace a workload makes for itself has no address and
+reaches nothing.
 
 A container whose networks are all closed reaches its peers and nothing else.
 On an `egress: allowlist` network the hosts file maps each listed host to an
-address in `198.18.0.0/15`, and no resolver answers. The placeholder hands
-each stream or datagram for an address outside `127.0.0.0/8` and
-`172.16.0.0/12` to the relay, with its destination, over sockets the relay
-serves for that container alone; the relay refuses any destination not listed.
+address in `198.18.0.0/15`, and no resolver answers. The kernel hands
+each stream or datagram for an address that is no reachable container's to the
+relay, with the container's address and the destination; the relay refuses any
+destination not listed.
 A `connect` to such an address returns once the relay has reached it or
 refused it, on a non-blocking socket too.
 For a bare host or `tls://host:port` entry, the relay makes the TLS 1.3
@@ -207,8 +197,8 @@ address, and DNS is an ordinary UDP flow to `1.1.1.1` and `1.0.0.1`.
 A container may publish TCP ports with `ports: ["<host>:<container>"]`, which
 requires a host port no other container claims and one the CVM does not listen
 on itself (443, 80, and the debug toolbox's 2222). `cvm-network.inbound-ports`
-lists the ports the host forwards; the relay passes each stream to the
-publishing container's listener socket. The measurement says nothing about the published
+lists the ports the host forwards; the relay connects each stream to the
+port at the publishing container's address. The measurement says nothing about the published
 service's own integrity or confidentiality; keeping it free of runtime
 vulnerabilities is the deployer's job.
 

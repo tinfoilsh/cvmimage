@@ -28,11 +28,11 @@ func TestServicePoliciesAreExact(t *testing.T) {
 		},
 		ServiceEgress: {
 			noNewPrivileges:      true,
-			boundCapabilities:    []int{unix.CAP_NET_BIND_SERVICE},
+			boundCapabilities:    []int{unix.CAP_NET_BIND_SERVICE, unix.CAP_NET_RAW},
 			restrictFilesystems:  true,
 			deniedSyscalls:       restrictedServiceSyscalls,
 			restrictNamespaceOps: true,
-			allowedSocketDomains: []uint32{unix.AF_UNIX, unix.AF_VSOCK},
+			allowedSocketDomains: []uint32{unix.AF_UNIX, unix.AF_VSOCK, unix.AF_INET},
 		},
 		ServiceShim: {
 			noNewPrivileges:          true,
@@ -41,7 +41,7 @@ func TestServicePoliciesAreExact(t *testing.T) {
 			exposeAttestationDevices: true,
 			deniedSyscalls:           restrictedServiceSyscalls,
 			restrictNamespaceOps:     true,
-			allowedSocketDomains:     []uint32{unix.AF_UNIX},
+			allowedSocketDomains:     []uint32{unix.AF_UNIX, unix.AF_INET},
 		},
 		ServiceTime: {
 			noNewPrivileges:      true,
@@ -117,11 +117,11 @@ func TestApplyServiceAppliesFilesystemsCapabilitiesAndSeccompInOrder(t *testing.
 		t.Fatalf("applyService: %v", err)
 	}
 
-	wantDropped := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13}
+	wantDropped := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12}
 	if !reflect.DeepEqual(kernel.dropped, wantDropped) {
 		t.Fatalf("dropped capabilities = %v, want %v", kernel.dropped, wantDropped)
 	}
-	wantData, err := packCapabilities([]int{unix.CAP_NET_BIND_SERVICE})
+	wantData, err := packCapabilities([]int{unix.CAP_NET_BIND_SERVICE, unix.CAP_NET_RAW})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestApplyServiceAppliesFilesystemsCapabilitiesAndSeccompInOrder(t *testing.
 	if got := kernel.calls[len(kernel.calls)-1]; got != "restrict-syscalls" {
 		t.Fatalf("last call = %q, want restrict-syscalls; all calls: %v", got, kernel.calls)
 	}
-	if want := []uint32{unix.AF_UNIX, unix.AF_VSOCK}; !reflect.DeepEqual(kernel.socketDomains, want) {
+	if want := []uint32{unix.AF_UNIX, unix.AF_VSOCK, unix.AF_INET}; !reflect.DeepEqual(kernel.socketDomains, want) {
 		t.Fatalf("socket domains = %v, want %v", kernel.socketDomains, want)
 	}
 	if !reflect.DeepEqual(kernel.deniedSyscalls, restrictedServiceSyscalls) || !kernel.restrictNamespaceOps {

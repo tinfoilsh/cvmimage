@@ -1,149 +1,26 @@
 package containers
 
 import (
-	"context"
-	"fmt"
-	"io/fs"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"slices"
-	"time"
+	"strconv"
 
-	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/client"
-
-	"tinfoil/internal/boot"
 	"tinfoil/internal/containernet"
 	"tinfoil/internal/runtimeconfig"
 )
 
-const (
-	netnsMountPath     = "/tinfoil-netns"
-	netnsSuffix        = ".netns"
-	holderPollInterval = 50 * time.Millisecond
-	// Every user of a holder's directories is their owner, user 0, without CAP_DAC_OVERRIDE.
-	holderDirMode = 0o700
-	holderUser    = "0"
-	// The supervisor reads its container's memory and descriptors, and needs no other privilege.
-	holderCapability = "SYS_PTRACE"
-	// A holder ignores every signal it can, so Docker stops it by killing it.
-	holderStopSignal = "SIGKILL"
-)
-
-// holderHealth keeps Docker from running the image's health check inside the holder.
-var holderHealth = &container.HealthConfig{Test: []string{"NONE"}}
-
 var noResolver = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
 
-// holderDirs are mounted into a holder one by one: it cannot replace the root of a mount, and peers mount its ListenersDir.
-var holderDirs = []string{containernet.NotifyDir, containernet.ListenersDir, containernet.LoopbackDir}
-
-func startHolder(ctx context.Context, cli *client.Client, c Container, cfg *Config, links map[string]runtimeconfig.Link, debug bool) error {
-	link := links[c.Name]
-	dir := containernet.HolderDir(c.Name)
-	if err := emptyHolderDir(dir); err != nil {
-		return err
-	}
-	hosts, resolvers, err := namespaceNames(c, cfg, links)
-	if err != nil {
-		return err
-	}
-	hostConfig := &container.HostConfig{
-		NetworkMode:    "none",
-		DNS:            resolvers,
-		ExtraHosts:     hosts,
-		CapAdd:         []string{holderCapability},
-		CapDrop:        []string{"ALL"},
-		SecurityOpt:    []string{"no-new-privileges:true"},
-		ReadonlyRootfs: true,
-		Binds:          []string{boot.NetnsBinary + ":" + netnsMountPath + ":ro"},
-	}
-	pidsLimit := defaultPidsLimit
-	hostConfig.Resources.PidsLimit = &pidsLimit
-	for _, shared := range holderDirs {
-		hostConfig.Binds = append(hostConfig.Binds, filepath.Join(dir, shared)+":"+containernet.HolderMount+"/"+shared)
-	}
-	if !debug {
-		hostConfig.LogConfig = containerLogsOff
-	}
-	entrypoint := []string{netnsMountPath, "hold", link.Address.String(), link.Portal.String()}
-	for _, peer := range runtimeconfig.Peers(cfg)[c.Name] {
-		listeners := filepath.Join(containernet.HolderDir(peer), containernet.ListenersDir)
-		if err := os.MkdirAll(listeners, holderDirMode); err != nil {
-			return err
-		}
-		hostConfig.Binds = append(hostConfig.Binds, listeners+":"+containernet.PeersMount+"/"+links[peer].Address.String()+":ro")
-	}
+// namespaceSettings are what the kernel takes a container's address, peers and way out of the CVM from.
+func namespaceSettings(link runtimeconfig.Link) map[string]string {
+	relay := containernet.NoRelay
 	if link.Egress != "closed" {
-		egress := containernet.EgressDir(c.Name)
-		if err := os.MkdirAll(egress, holderDirMode); err != nil {
-			return err
-		}
-		hostConfig.Binds = append(hostConfig.Binds, egress+":"+containernet.EgressMount+":ro")
+		relay = containernet.RelayPort
 	}
-	holder, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config:     &container.Config{Image: c.Image, Hostname: c.Name, User: holderUser, Entrypoint: entrypoint, Healthcheck: holderHealth, StopSignal: holderStopSignal},
-		HostConfig: hostConfig,
-		Name:       c.Name + netnsSuffix,
-	})
-	if err != nil {
-		return err
-	}
-	if _, err := cli.ContainerStart(ctx, holder.ID, client.ContainerStartOptions{}); err != nil {
-		return err
-	}
-	return waitForHolder(ctx, cli, holder.ID, dir)
-}
-
-// emptyHolderDir removes what an earlier holder left in dir. Peers keep its ListenersDir mounted, so that directory itself stays.
-func emptyHolderDir(dir string) error {
-	if err := os.MkdirAll(dir, holderDirMode); err != nil {
-		return err
-	}
-	// The earlier holder owned dir, so a symbolic link out of it is refused.
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	for _, sockets := range holderDirs {
-		if err := root.MkdirAll(sockets, holderDirMode); err != nil {
-			return err
-		}
-		entries, err := fs.ReadDir(root.FS(), sockets)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if err := root.RemoveAll(filepath.Join(sockets, entry.Name())); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// waitForHolder returns once the holder listens on its NotifySocket, without which the runtime cannot start the container.
-func waitForHolder(ctx context.Context, cli *client.Client, holder, dir string) error {
-	ticker := time.NewTicker(holderPollInterval)
-	defer ticker.Stop()
-	for {
-		if _, err := os.Stat(filepath.Join(dir, containernet.NotifySocket)); err == nil {
-			return nil
-		}
-		inspected, err := cli.ContainerInspect(ctx, holder, client.ContainerInspectOptions{})
-		if err != nil {
-			return err
-		}
-		if state := inspected.Container.State; state != nil && !state.Running {
-			return fmt.Errorf("holder exited with %d before listening on %s", state.ExitCode, containernet.NotifySocket)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
+	return map[string]string{
+		containernet.AddressSysctl:  link.Address.String(),
+		containernet.NetworksSysctl: strconv.FormatUint(uint64(link.Networks), 10),
+		containernet.RelaySysctl:    strconv.Itoa(relay),
 	}
 }
 

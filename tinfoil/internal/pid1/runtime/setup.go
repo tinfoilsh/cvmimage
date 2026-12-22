@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/boot"
+	"tinfoil/internal/containernet"
 )
 
 const (
@@ -57,6 +58,7 @@ var runtimeMounts = []runtimeMount{
 // sysctlPolicy is compiled into the measured PID 1 binary. Keeping the exact
 // procfs paths here avoids shipping a configuration-language parser.
 var sysctlPolicy = []sysctlSetting{
+	{path: "net/unix/inet_address", value: containernet.CVMAddress},
 	{path: "fs/protected_hardlinks", value: "1"},
 	{path: "fs/protected_symlinks", value: "1"},
 	{path: "fs/protected_regular", value: "2"},

@@ -4,21 +4,22 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
 
-	"tinfoil/internal/containernet"
+	"tinfoil/internal/runtimeconfig"
 )
 
 const upstreamDialTimeout = 30 * time.Second
 
-// portal is where the shim dials one port of a container: the listener at port under address, its holder's directory.
+// portal is where the shim dials one port of a container: port at address, the container's own.
 type portal struct {
 	address string
 	port    int
 }
 
-func portalTo(container string, port int) portal {
-	return portal{address: containernet.HolderDir(container), port: port}
+func portalTo(links map[string]runtimeconfig.Link, container string, port int) portal {
+	return portal{address: links[container].Address.String(), port: port}
 }
 
 func upstreamTransport(upstream portal) *http.Transport {
@@ -32,5 +33,6 @@ func upstreamTransport(upstream portal) *http.Transport {
 }
 
 func (p portal) dial(ctx context.Context) (net.Conn, error) {
-	return containernet.DialListener(ctx, p.address, p.port)
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(p.address, strconv.Itoa(p.port)))
 }

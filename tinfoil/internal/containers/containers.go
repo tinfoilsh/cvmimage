@@ -24,7 +24,6 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
-	"tinfoil/internal/containernet"
 	"tinfoil/internal/ecrregistry"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/secretstore"
@@ -33,6 +32,8 @@ import (
 const (
 	healthPollInterval       = time.Second
 	defaultPidsLimit   int64 = 65536
+	// networkNone leaves a container no Docker network: the kernel gives its namespace sockets by its settings.
+	networkNone = "none"
 )
 
 // trustStoreVariables point the usual TLS libraries at the egress bundle.
@@ -157,11 +158,9 @@ func RemoveManagedExcept(ctx context.Context, config *Config, preserved map[stri
 		if preserved[declared.Name] {
 			continue
 		}
-		for _, name := range []string{declared.Name, declared.Name + netnsSuffix} {
-			_, err := cli.ContainerRemove(ctx, name, client.ContainerRemoveOptions{Force: true})
-			if err != nil && !cerrdefs.IsNotFound(err) {
-				errs = append(errs, fmt.Errorf("removing %s: %w", name, err))
-			}
+		_, err := cli.ContainerRemove(ctx, declared.Name, client.ContainerRemoveOptions{Force: true})
+		if err != nil && !cerrdefs.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("removing %s: %w", declared.Name, err))
 		}
 	}
 	return errors.Join(errs...)
@@ -296,30 +295,9 @@ func lastHealthLog(h *container.Health) string {
 }
 
 func createAndStartContainer(ctx context.Context, cli *client.Client, c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) error {
-	containerConfig, hostConfig, links, err := buildContainerCreateSpec(c, cfg, extConfig, secrets, debug)
+	containerConfig, hostConfig, err := buildContainerCreateSpec(c, cfg, extConfig, secrets, debug)
 	if err != nil {
 		return err
-	}
-	if err := startHolder(ctx, cli, c, cfg, links, debug); err != nil {
-		return fmt.Errorf("starting network: %w", err)
-	}
-	if c.CVMAdmin {
-		// Docker gives a privileged container no seccomp profile, so its command asks the holder to serve it. With an entrypoint set Docker fills in nothing from the image, so that is done here by Docker's own rule.
-		if len(containerConfig.Entrypoint) == 0 {
-			image, err := cli.ImageInspect(ctx, c.Image)
-			if err != nil {
-				return fmt.Errorf("inspecting image: %w", err)
-			}
-			if image.Config != nil {
-				if len(containerConfig.Cmd) == 0 {
-					containerConfig.Cmd = image.Config.Cmd
-				}
-				if containerConfig.Entrypoint == nil {
-					containerConfig.Entrypoint = image.Config.Entrypoint
-				}
-			}
-		}
-		containerConfig.Entrypoint = append([]string{netnsMountPath, containernet.JoinCommand}, containerConfig.Entrypoint...)
 	}
 
 	log.Printf("Creating container %s", c.Name)
@@ -341,9 +319,9 @@ func createAndStartContainer(ctx context.Context, cli *client.Client, c Containe
 	return nil
 }
 
-func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) (*container.Config, *container.HostConfig, map[string]runtimeconfig.Link, error) {
+func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) (*container.Config, *container.HostConfig, error) {
 	if c.Image == "" {
-		return nil, nil, nil, fmt.Errorf("no image specified for container %s", c.Name)
+		return nil, nil, fmt.Errorf("no image specified for container %s", c.Name)
 	}
 
 	// Build environment variables
@@ -352,6 +330,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 	// Container configuration
 	containerConfig := &container.Config{
 		Image:       c.Image,
+		Hostname:    c.Name,
 		Env:         env,
 		Cmd:         c.Command,
 		Entrypoint:  c.Entrypoint,
@@ -382,15 +361,23 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 
 	links, err := runtimeconfig.Links(cfg)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	link := links[c.Name]
+	hosts, resolvers, err := namespaceNames(c, cfg, links)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// Host configuration
 	hostConfig := &container.HostConfig{
 		Runtime:        c.Runtime,
 		IpcMode:        container.IpcMode(c.IPC),
 		PidMode:        container.PidMode(c.PidMode),
+		NetworkMode:    networkNone,
+		Sysctls:        namespaceSettings(link),
+		DNS:            resolvers,
+		ExtraHosts:     hosts,
 		CapAdd:         c.CapAdd,
 		CapDrop:        []string{"ALL"},
 		SecurityOpt:    []string{"no-new-privileges:true"},
@@ -407,9 +394,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.CapDrop = nil
 		// Explicitly override the daemon-wide NNP default for this profile only.
 		hostConfig.SecurityOpt = []string{"no-new-privileges:false"}
-		hostConfig.Binds = append(hostConfig.Binds, boot.LifecycleSocketDir+":"+boot.LifecycleSocketDir+":ro",
-			boot.NetnsBinary+":"+netnsMountPath+":ro",
-			filepath.Join(containernet.HolderDir(c.Name), containernet.NotifyDir)+":"+containernet.HolderMount+"/"+containernet.NotifyDir)
+		hostConfig.Binds = append(hostConfig.Binds, boot.LifecycleSocketDir+":"+boot.LifecycleSocketDir+":ro")
 	}
 	if c.Attestation {
 		hostConfig.Binds = append(hostConfig.Binds, boot.AttestationSocket+":"+boot.ContainerAttestationSocket+":ro")
@@ -423,11 +408,10 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.Binds = append(hostConfig.Binds, boot.AttestedKeysDir+"/"+id+":"+runtimeconfig.AttestedKeysContainerDir+"/"+id+":ro")
 	}
 	hostConfig.Resources.PidsLimit = pidsLimit
-	hostConfig.NetworkMode = container.NetworkMode("container:" + c.Name + netnsSuffix)
 	if link.Egress == "allowlist" {
 		allowed, err := runtimeconfig.Allowlist(cfg.Networks[link.Network])
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		// The relay publishes its bundle only when it answers some entry with its own certificate.
 		if slices.ContainsFunc(allowed, func(entry runtimeconfig.Allowed) bool { return entry.Scheme == runtimeconfig.AllowTLS }) {
@@ -481,19 +465,10 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 
 	// GPU configuration
 	if err := configureGPUs(c.GPUs, hostConfig); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
-	// The holder's supervisor serves only the processes it can see.
-	hostConfig.PidMode = container.PidMode(hostConfig.NetworkMode)
-	if !c.CVMAdmin {
-		profile, err := seccompProfile(c.Name)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		hostConfig.SecurityOpt = append(hostConfig.SecurityOpt, "seccomp="+profile)
-	}
-	return containerConfig, hostConfig, links, nil
+	return containerConfig, hostConfig, nil
 }
 
 func volumeBinds(vol string) []string {

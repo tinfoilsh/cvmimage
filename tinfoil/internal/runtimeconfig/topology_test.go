@@ -23,10 +23,10 @@ func TestLinks(t *testing.T) {
 	}
 	prefix, addr := netip.MustParsePrefix, netip.MustParseAddr
 	want := map[string]Link{
-		"api":     {Portal: addr("172.16.0.1"), Address: addr("172.16.0.2"), Network: "web", Egress: "open"},
-		"worker":  {Portal: addr("172.16.0.5"), Address: addr("172.16.0.6"), Egress: "closed"},
-		"offline": {Portal: addr("172.16.0.9"), Address: addr("172.16.0.10"), Egress: "closed"},
-		"sandbox": {Portal: addr("172.16.0.13"), Address: addr("172.16.0.14"), Network: "web", Egress: "open"},
+		"api":     {Address: addr("172.16.0.2"), Networks: 3, Network: "web", Egress: "open"},
+		"worker":  {Address: addr("172.16.0.3"), Networks: 1, Egress: "closed"},
+		"offline": {Address: addr("172.16.0.4"), Egress: "closed"},
+		"sandbox": {Address: addr("172.16.0.5"), Networks: 2, Network: "web", Egress: "open"},
 	}
 	got, err := Links(config)
 	if err != nil || !reflect.DeepEqual(got, want) {
@@ -37,7 +37,7 @@ func TestLinks(t *testing.T) {
 		t.Fatalf("Peers() = %v, want %v", peers, wantPeers)
 	}
 
-	for len(config.Containers) <= 1<<(linkBits-prefix(containernet.LinkCIDR).Bits()) {
+	for len(config.Containers) < 1<<(addr(containernet.CVMAddress).BitLen()-prefix(containernet.LinkCIDR).Bits()) {
 		config.Containers = append(config.Containers, Container{Name: fmt.Sprint("extra-", len(config.Containers)), Ports: []string{"1:1"}})
 	}
 	if _, err := Links(config); err == nil {

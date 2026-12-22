@@ -279,11 +279,11 @@ func upgradeWhenReady(ctx context.Context, handler *atomic.Value, cert *atomic.P
 			rateLimiter = NewRateLimiter(rate.Limit(config.RateLimit), config.RateBurst)
 		}
 
-		targets, err := publishedPorts(boot.RuntimeConfigPath)
+		targets, links, err := publishedPorts(boot.RuntimeConfigPath)
 		if err != nil {
 			return fmt.Errorf("loading published ports: %w", err)
 		}
-		upstream := portalTo(config.UpstreamContainer, config.UpstreamPort)
+		upstream := portalTo(links, config.UpstreamContainer, config.UpstreamPort)
 		log.Printf("Shim upstream resolved: %s → %s", config.UpstreamContainer, upstream.address)
 
 		fullHandler := NewShimServer(validator, rateLimiter, identityBody, expectedGPUs, serverIdentity, realCertParsed, collateralCache, config, externalConfig, upstream, targets)

@@ -145,13 +145,13 @@ func policyFor(service Service) (servicePolicy, bool) {
 	case ServiceContainers:
 		return restrictedServicePolicy([]int{}, []uint32{unix.AF_UNIX}), true
 	case ServiceEgress:
-		// Without NET_BIND_SERVICE no vsock port below 1024 can be bound.
+		// Without NET_BIND_SERVICE no vsock port below 1024 can be bound, and without NET_RAW no socket is the relay's.
 		return restrictedServicePolicy(
-			[]int{unix.CAP_NET_BIND_SERVICE},
-			[]uint32{unix.AF_UNIX, unix.AF_VSOCK},
+			[]int{unix.CAP_NET_BIND_SERVICE, unix.CAP_NET_RAW},
+			[]uint32{unix.AF_UNIX, unix.AF_VSOCK, unix.AF_INET},
 		), true
 	case ServiceShim:
-		policy := restrictedServicePolicy([]int{}, []uint32{unix.AF_UNIX})
+		policy := restrictedServicePolicy([]int{}, []uint32{unix.AF_UNIX, unix.AF_INET})
 		policy.exposeAttestationDevices = true
 		return policy, true
 	case ServiceTime:

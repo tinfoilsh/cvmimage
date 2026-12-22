@@ -48,29 +48,28 @@ func run() error {
 	if err := os.MkdirAll(boot.EgressDir, egressDirMode); err != nil {
 		return err
 	}
+	// Whoever finds EgressSocket taking connections may count on the listeners opened before it.
+	pulls, err := net.Listen("tcp4", boot.EgressProxyAddress)
+	if err != nil {
+		return err
+	}
+	defer pulls.Close()
+	go serveConnect(pulls, pullEndpoint)
+	if err := r.serveContainers(ctx, loaded.namespaces); err != nil {
+		return err
+	}
 	cvm, err := listenUnix("unix", boot.EgressSocket)
 	if err != nil {
 		return err
 	}
 	defer cvm.Close()
 	go serveConnect(cvm, fixedEndpoint)
-	pulls, err := listenUnix("unix", boot.EgressPullSocket)
-	if err != nil {
-		return err
-	}
-	defer pulls.Close()
-	go serveConnect(pulls, pullEndpoint)
-	for _, n := range loaded.namespaces {
-		if err := n.serve(r); err != nil {
-			return err
-		}
-	}
 	challenge := func() (net.Conn, error) { return net.Dial("unix", boot.HTTPChallengeSocket) }
 	if err := serveInboundStreams(boot.HTTPChallengePort, challenge); err != nil {
 		return err
 	}
 	for port, target := range loaded.inboundTCP {
-		if err := serveInboundStreams(uint32(port), target.dial); err != nil {
+		if err := serveInboundStreams(uint32(port), func() (net.Conn, error) { return dialContainer(target) }); err != nil {
 			return err
 		}
 	}

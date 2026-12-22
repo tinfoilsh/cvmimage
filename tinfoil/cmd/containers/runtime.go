@@ -150,14 +150,14 @@ func waitForRelay(ctx context.Context) error {
 	ticker := time.NewTicker(restartPollInterval)
 	defer ticker.Stop()
 	for {
-		if conn, err := net.Dial("unix", boot.EgressPullSocket); err == nil {
+		if conn, err := net.Dial("unix", boot.EgressSocket); err == nil {
 			return conn.Close()
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-deadline.C:
-			return fmt.Errorf("waiting for the relay at %s", boot.EgressPullSocket)
+			return fmt.Errorf("waiting for the relay at %s", boot.EgressSocket)
 		case <-ticker.C:
 		}
 	}

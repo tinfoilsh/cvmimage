@@ -19,7 +19,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/boot"
-	"tinfoil/internal/containernet"
 	"tinfoil/internal/pid1/hardening"
 	pidruntime "tinfoil/internal/pid1/runtime"
 	"tinfoil/internal/pid1/supervisor"
@@ -290,7 +289,7 @@ func runLifecycle(parent context.Context, deps lifecycleDeps, readiness *readine
 	}
 	if err := deps.services.Start(bootCtx, supervisor.Service{
 		Name: dockerName, Required: true, Restart: true,
-		Command: withEgressProxy(hardenedCommand(hardening.ServiceDocker, boot.NetnsBinary, containernet.WrapCommand, "/usr/bin/dockerd",
+		Command: withEgressProxy(hardenedCommand(hardening.ServiceDocker, "/usr/bin/dockerd",
 			"-H", "unix://"+dockerSocket, "--containerd="+containerdSocket)),
 		Ready: endpointReady("unix", dockerSocket, dockerReadyLimit),
 	}); err != nil {

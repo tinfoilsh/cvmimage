@@ -3,6 +3,7 @@ package runtimeconfig
 import (
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -10,28 +11,38 @@ import (
 	"tinfoil/internal/containernet"
 )
 
-const linkBits = 30
+// maxNetworks is how many networks a container's Networks has bits for.
+const maxNetworks = 32
 
-// Link is a container's place among the others: its own address, and the portal address it sees the CVM connect from.
+// Link is a container's place among the others: its address and the networks it is on.
 type Link struct {
-	Portal  netip.Addr
 	Address netip.Addr
+	// Networks has one bit per declared network the container is on; two containers reach each other when they share one.
+	Networks uint32
 	// Network is the container's network with egress, if any.
 	Network string
 	Egress  string
 }
 
-// Links alone decides container addresses; the holders only report them.
+// Links alone decides container addresses and which network has which bit.
 func Links(config *Config) (map[string]Link, error) {
 	within := netip.MustParsePrefix(containernet.LinkCIDR)
+	networks := slices.Sorted(maps.Keys(config.Networks))
+	if len(networks) > maxNetworks {
+		return nil, fmt.Errorf("%d networks declared, more than the %d a CVM has", len(networks), maxNetworks)
+	}
 	links := map[string]Link{}
-	for index, container := range config.Containers {
-		if index >= 1<<(linkBits-within.Bits()) {
-			return nil, fmt.Errorf("container %s: %s holds no /%d link %d", container.Name, containernet.LinkCIDR, linkBits, index)
+	address := netip.MustParseAddr(containernet.CVMAddress)
+	for _, container := range config.Containers {
+		// The last address of the range is its broadcast address.
+		if address = address.Next(); !within.Contains(address.Next()) {
+			return nil, fmt.Errorf("container %s: %s holds no more addresses", container.Name, containernet.LinkCIDR)
 		}
-		portal := nth(within, uint32(index)<<(within.Addr().BitLen()-linkBits)+1)
-		link := Link{Portal: portal, Address: portal.Next(), Egress: "closed"}
+		link := Link{Address: address, Egress: "closed"}
 		for _, name := range container.Networks {
+			if index := slices.Index(networks, name); index >= 0 {
+				link.Networks |= 1 << index
+			}
 			if egress := config.Networks[name].Egress; egress != "closed" {
 				link.Network, link.Egress = name, egress
 			}

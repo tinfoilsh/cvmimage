@@ -39,7 +39,7 @@ func TestShimInheritedUnixListener(t *testing.T) {
 		); err != nil {
 			t.Fatal(err)
 		}
-		for _, domain := range []int{unix.AF_INET, unix.AF_VSOCK} {
+		for _, domain := range []int{unix.AF_INET6, unix.AF_VSOCK} {
 			fd, err := unix.Socket(domain, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 			if fd >= 0 {
 				unix.Close(fd)

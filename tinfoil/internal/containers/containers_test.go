@@ -3,17 +3,18 @@ package containers
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/moby/moby/api/types/container"
-
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
 	"tinfoil/internal/configtest"
+	"tinfoil/internal/containernet"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/secretstore"
 )
@@ -27,7 +28,7 @@ func TestAttestedKeyMountsAreExclusiveReadOnly(t *testing.T) {
 		{Name: "ungranted", Image: "app"},
 	}}
 	for _, c := range cfg.Containers {
-		_, host, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+		_, host, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -70,7 +71,7 @@ containers:
 	}
 	for _, c := range config.Containers {
 		t.Run(c.Name, func(t *testing.T) {
-			_, host, _, err := buildContainerCreateSpec(c, config, &shimconfig.ExternalConfig{}, nil, false)
+			_, host, err := buildContainerCreateSpec(c, config, &shimconfig.ExternalConfig{}, nil, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -199,7 +200,7 @@ func TestBuildContainerCreateSpec_KeepsContainerLogsOnlyInDebugMode(t *testing.T
 		{Name: "model", Image: "example.invalid/app"},
 		{Name: "admin", Image: "example.invalid/admin", CVMAdmin: true},
 	} {
-		_, host, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+		_, host, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 		if err != nil {
 			t.Fatalf("%s: buildContainerCreateSpec: %v", c.Name, err)
 		}
@@ -207,7 +208,7 @@ func TestBuildContainerCreateSpec_KeepsContainerLogsOnlyInDebugMode(t *testing.T
 			t.Errorf("%s: log driver = %q, want none outside debug mode", c.Name, host.LogConfig.Type)
 		}
 
-		_, host, _, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, true)
+		_, host, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, true)
 		if err != nil {
 			t.Fatalf("%s: buildContainerCreateSpec in debug mode: %v", c.Name, err)
 		}
@@ -226,23 +227,25 @@ func TestBuildContainerCreateSpec_JoinsItsLink(t *testing.T) {
 		name      string
 		container string
 		networks  []string
-		mode      container.NetworkMode
+		bits      string
+		relay     string
 	}{
-		{"shim upstream only", "model", nil, "container:model.netns"},
-		{"closed network", "worker", []string{"ipc"}, "container:worker.netns"},
-		{"open network", "worker", []string{"web"}, "container:worker.netns"},
-		{"no network", "worker", nil, "container:worker.netns"},
+		{"shim upstream only", "model", nil, "0", "0"},
+		{"closed network", "worker", []string{"ipc"}, "1", "0"},
+		{"open network", "worker", []string{"web"}, "2", "1"},
+		{"both networks", "worker", []string{"ipc", "web"}, "3", "1"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			c := Container{Name: test.container, Image: "example.invalid/app", Networks: test.networks}
 			cfg.Containers = []Container{c}
-			_, host, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+			_, host, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 			if err != nil {
 				t.Fatalf("buildContainerCreateSpec: %v", err)
 			}
-			if host.NetworkMode != test.mode || len(host.DNS) != 0 {
-				t.Fatalf("NetworkMode = %q, DNS = %v", host.NetworkMode, host.DNS)
+			want := map[string]string{containernet.AddressSysctl: "172.16.0.2", containernet.NetworksSysctl: test.bits, containernet.RelaySysctl: test.relay}
+			if host.NetworkMode != networkNone || !maps.Equal(host.Sysctls, want) {
+				t.Fatalf("NetworkMode = %q, Sysctls = %v, want %v", host.NetworkMode, host.Sysctls, want)
 			}
 		})
 	}
@@ -256,7 +259,7 @@ func TestBuildContainerCreateSpec_DebugInstallerGetsFixedRuntime(t *testing.T) {
 		Volumes: []string{debugDockerSocketBind},
 	}
 
-	containerConfig, hostConfig, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, true)
+	containerConfig, hostConfig, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, true)
 	if err != nil {
 		t.Fatalf("buildContainerCreateSpec: %v", err)
 	}
@@ -274,7 +277,7 @@ func TestBuildContainerCreateSpec_DebugInstallerGetsFixedRuntime(t *testing.T) {
 	}
 
 	if len(containerConfig.ExposedPorts) != 0 || len(hostConfig.PortBindings) != 0 {
-		t.Fatalf("the relay reaches the toolbox through its holder, not through Docker: exposed=%v bindings=%v", containerConfig.ExposedPorts, hostConfig.PortBindings)
+		t.Fatalf("the relay reaches the toolbox at its address, not through Docker: exposed=%v bindings=%v", containerConfig.ExposedPorts, hostConfig.PortBindings)
 	}
 	if len(hostConfig.Devices) != 0 {
 		t.Fatalf("Devices = %v, want no synthesized device mappings", hostConfig.Devices)
@@ -288,7 +291,7 @@ func TestBuildContainerCreateSpec_ProductionInstallerKeepsRuntimeClosed(t *testi
 		Image: "example.invalid/installer",
 	}
 
-	containerConfig, hostConfig, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	containerConfig, hostConfig, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatalf("buildContainerCreateSpec: %v", err)
 	}
@@ -316,36 +319,36 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 				Networks: map[string]*NetworkSpec{"dev": {Egress: "open"}},
 				Volumes:  []runtimeconfig.VolumeSpec{{Name: "workspace"}},
 			}
-			cc, hc, links, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
+			cc, hc, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cc.User != "0:0" || !hc.Privileged || hc.PidMode != container.PidMode("container:"+name+".netns") || hc.NetworkMode != container.NetworkMode("container:"+name+".netns") || hc.ReadonlyRootfs {
+			if cc.User != "0:0" || !hc.Privileged || hc.PidMode != "" || hc.NetworkMode != networkNone || hc.ReadonlyRootfs {
 				t.Fatalf("admin profile: user=%q host=%+v", cc.User, hc)
 			}
 			if len(hc.CapDrop) != 0 || len(hc.SecurityOpt) != 1 || hc.SecurityOpt[0] != "no-new-privileges:false" {
 				t.Fatalf("admin privilege restrictions: caps=%v security=%v", hc.CapDrop, hc.SecurityOpt)
 			}
-			if links[name].Egress != "open" {
-				t.Fatalf("admin lost declared egress: link=%+v", links[name])
+			if hc.Sysctls[containernet.RelaySysctl] != strconv.Itoa(containernet.RelayPort) {
+				t.Fatalf("admin lost declared egress: settings=%v", hc.Sysctls)
 			}
 			if len(cc.ExposedPorts) != 0 || len(hc.PortBindings) != 0 {
 				t.Fatalf("a published port must stay reachable over the container's link only: exposed=%v bindings=%v", cc.ExposedPorts, hc.PortBindings)
 			}
-			if want := []string{boot.PublicDir + ":/tinfoil:ro", boot.LifecycleSocketDir + ":" + boot.LifecycleSocketDir + ":ro", boot.NetnsBinary + ":/tinfoil-netns:ro", boot.NetnsDir + "/" + name + "/notify:/run/tinfoil-netns/notify", boot.VolumeDataDir + "/workspace:/workspace:rslave", boot.VolumeControlDir + "/workspace:" + boot.VolumeControlDir + "/workspace:ro"}; !slices.Equal(hc.Binds, want) {
-				t.Fatalf("admin must have only the lifecycle socket, its way to the holder and declared mounts: got %v, want %v", hc.Binds, want)
+			if want := []string{boot.PublicDir + ":/tinfoil:ro", boot.LifecycleSocketDir + ":" + boot.LifecycleSocketDir + ":ro", boot.VolumeDataDir + "/workspace:/workspace:rslave", boot.VolumeControlDir + "/workspace:" + boot.VolumeControlDir + "/workspace:ro"}; !slices.Equal(hc.Binds, want) {
+				t.Fatalf("admin must have only the lifecycle socket and declared mounts: got %v, want %v", hc.Binds, want)
 			}
 			readOnly := true
 			c.ReadOnly = &readOnly
-			_, hc, _, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
+			_, hc, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
 			if err != nil || !hc.ReadonlyRootfs {
 				t.Fatalf("explicit read_only lost: host=%+v err=%v", hc, err)
 			}
 			c.Networks, c.Ports, cfg.ShimCfg = nil, nil, nil
 			cfg.Containers = []Container{c}
-			_, hc, links, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
-			if err != nil || links[name].Egress != "closed" || len(hc.PortBindings) != 0 {
-				t.Fatalf("admin without networks must remain disconnected: host=%+v link=%+v err=%v", hc, links[name], err)
+			_, hc, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
+			if err != nil || hc.Sysctls[containernet.RelaySysctl] != strconv.Itoa(containernet.NoRelay) || len(hc.PortBindings) != 0 {
+				t.Fatalf("admin without networks must remain disconnected: host=%+v err=%v", hc, err)
 			}
 		}
 	}
@@ -357,15 +360,15 @@ func TestCVMAdminDoesNotChangeOtherContainers(t *testing.T) {
 		ShimCfg:    &shimconfig.Config{UpstreamContainer: "app"},
 		Containers: []Container{c, {Name: "admin", CVMAdmin: true}},
 	}
-	cc, hc, links, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	cc, hc, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if hc.Privileged || hc.PidMode == "host" || !hc.ReadonlyRootfs || cc.User != "" || !slices.Contains(hc.CapDrop, "ALL") || !slices.Contains(hc.SecurityOpt, "no-new-privileges:true") {
 		t.Fatalf("ordinary container privileges changed: user=%q host=%+v", cc.User, hc)
 	}
-	if hc.NetworkMode != "container:app.netns" {
-		t.Fatalf("ordinary upstream lost its link: host=%+v link=%+v", hc, links[c.Name])
+	if hc.NetworkMode != networkNone || hc.Sysctls[containernet.AddressSysctl] == "" {
+		t.Fatalf("ordinary upstream lost its link: host=%+v", hc)
 	}
 	if slices.Contains(hc.Binds, debugDockerSocketBind) || slices.Contains(hc.Binds, "/:/host") {
 		t.Fatalf("ordinary container received admin binds: %v", hc.Binds)
@@ -380,7 +383,7 @@ func TestBuildContainerCreateSpec_BindsOnlyGrantedModels(t *testing.T) {
 		Models: []string{"private-model"},
 	}
 
-	_, hostConfig, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	_, hostConfig, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatalf("buildContainerCreateSpec: %v", err)
 	}
@@ -389,7 +392,7 @@ func TestBuildContainerCreateSpec_BindsOnlyGrantedModels(t *testing.T) {
 		t.Fatalf("Binds = %v, want %q", hostConfig.Binds, want)
 	}
 
-	_, ungrantedHostConfig, _, err := buildContainerCreateSpec(Container{
+	_, ungrantedHostConfig, err := buildContainerCreateSpec(Container{
 		Name:  "sidecar",
 		Image: "example.invalid/sidecar",
 	}, cfg, &shimconfig.ExternalConfig{}, nil, false)
@@ -407,7 +410,7 @@ func TestBuildContainerCreateSpec_DeclaredPortsUseLink(t *testing.T) {
 	c := Container{Name: "sandbox", Image: "example.invalid/sandbox", Networks: []string{"app"}, Ports: []string{"2022:22"}}
 	cfg := &Config{Networks: map[string]*NetworkSpec{"app": {Egress: "closed"}}, Containers: []Container{c}}
 
-	_, hostConfig, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	_, hostConfig, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatalf("buildContainerCreateSpec: %v", err)
 	}
@@ -428,7 +431,7 @@ func TestBuildContainerCreateSpec_DeclaredVolumeBecomesPropagatedBind(t *testing
 		PersistentVolumes: []string{"workspace:/workspace"},
 	}
 
-	_, hostConfig, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	_, hostConfig, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatalf("buildContainerCreateSpec: %v", err)
 	}
@@ -449,7 +452,7 @@ func TestBuildContainerCreateSpec_DeclaredVolumeBecomesPropagatedBind(t *testing
 func TestNonAdminSSHServiceGetsOnlyDeclaredExposure(t *testing.T) {
 	c := Container{Name: "monitor", Image: "app", User: "65532:65532", Networks: []string{"upstream"}, Ports: []string{"22:2223", "8080:8080"}}
 	cfg := &Config{Containers: []Container{c}, CVMNetwork: runtimeconfig.CVMNetworkConfig{InboundPorts: []any{443, 22}}, Networks: map[string]*runtimeconfig.NetworkSpec{"upstream": {Egress: "open"}}}
-	_, host, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	_, host, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

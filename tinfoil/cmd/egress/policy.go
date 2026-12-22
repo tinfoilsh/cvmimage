@@ -95,25 +95,23 @@ func pullEndpoint(target string) bool {
 }
 
 type policy struct {
-	namespaces []*namespace
-	inboundTCP map[int]inboundTarget
+	// namespaces holds each container with egress, by its address.
+	namespaces map[netip.Addr]*namespace
+	inboundTCP map[int]netip.AddrPort
 	// authenticated holds every host an allowlist reaches over TLS.
 	authenticated []string
 }
 
-type inboundTarget struct {
-	container string
-	port      int
-}
-
-func (t inboundTarget) dial() (net.Conn, error) {
+// dialContainer connects to a port a container listens on.
+func dialContainer(target netip.AddrPort) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
 	defer cancel()
-	return containernet.DialListener(ctx, containernet.HolderDir(t.container), t.port)
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, "tcp4", target.String())
 }
 
 func loadPolicy() (*policy, error) {
-	result := &policy{inboundTCP: map[int]inboundTarget{}}
+	result := &policy{namespaces: map[netip.Addr]*namespace{}, inboundTCP: map[int]netip.AddrPort{}}
 	_, debug, err := measuredConfig()
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
@@ -140,12 +138,12 @@ func loadPolicy() (*policy, error) {
 	if err != nil {
 		return nil, err
 	}
-	sessions := map[string]chan struct{}{}
+	sessions := map[string]*sessionTable{}
 	for _, container := range config.Containers {
 		link := links[container.Name]
 		if link.Egress != "closed" {
 			if sessions[link.Network] == nil {
-				sessions[link.Network] = make(chan struct{}, maxDatagramSessions)
+				sessions[link.Network] = &sessionTable{open: map[session]*hostChannel{}}
 			}
 			n := &namespace{name: container.Name, link: link, allowed: map[string]runtimeconfig.Allowed{}, sessions: sessions[link.Network]}
 			if link.Egress == "allowlist" {
@@ -160,7 +158,7 @@ func loadPolicy() (*policy, error) {
 					}
 				}
 			}
-			result.namespaces = append(result.namespaces, n)
+			result.namespaces[link.Address] = n
 		}
 		mappings, err := runtimeconfig.ParsePorts(container.Ports)
 		if err != nil {
@@ -170,7 +168,7 @@ func loadPolicy() (*policy, error) {
 			if mapping.UDP || !slices.Contains(inbound, runtimeconfig.InboundPort{Port: mapping.Host}) {
 				continue
 			}
-			result.inboundTCP[mapping.Host] = inboundTarget{container: container.Name, port: mapping.Container}
+			result.inboundTCP[mapping.Host] = netip.AddrPortFrom(link.Address, uint16(mapping.Container))
 		}
 	}
 	if debug && runtimeconfig.HasReservedDebugContainer(config) {
@@ -178,7 +176,7 @@ func loadPolicy() (*policy, error) {
 		if _, err := fmt.Sscanf(runtimeconfig.ReservedDebugPort, debugPortFormat, &port); err != nil {
 			return nil, err
 		}
-		result.inboundTCP[runtimeconfig.ReservedDebugHostPort] = inboundTarget{container: runtimeconfig.ReservedDebugContainerName, port: port}
+		result.inboundTCP[runtimeconfig.ReservedDebugHostPort] = netip.AddrPortFrom(links[runtimeconfig.ReservedDebugContainerName].Address, uint16(port))
 	}
 	return result, nil
 }

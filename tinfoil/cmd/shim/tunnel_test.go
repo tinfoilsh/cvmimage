@@ -37,14 +37,14 @@ func writeRuntimeConfig(t *testing.T, body string) string {
 }
 
 func TestPublishedPortsReadsJSONConfig(t *testing.T) {
-	targets, err := publishedPorts(writeRuntimeConfig(t, string(configtest.JSON(t, configtest.Workload))))
+	targets, links, err := publishedPorts(writeRuntimeConfig(t, string(configtest.JSON(t, configtest.Workload))))
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if want := map[string]portal{"2300": portalTo("app", 25565), "2301": portalTo("app", 8080)}; !maps.Equal(targets, want) {
-		t.Fatalf("targets = %v", targets)
+	if want := map[string]portal{"2300": portalTo(links, "app", 25565), "2301": portalTo(links, "app", 8080)}; !maps.Equal(targets, want) || !links["app"].Address.IsValid() {
+		t.Fatalf("targets = %v, links = %v", targets, links)
 	}
-	if _, err := publishedPorts(writeRuntimeConfig(t, configtest.Workload)); err == nil {
+	if _, _, err := publishedPorts(writeRuntimeConfig(t, configtest.Workload)); err == nil {
 		t.Fatal("YAML config accepted")
 	}
 }

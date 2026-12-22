@@ -34,12 +34,18 @@ func accept(listener net.Listener, handle func(net.Conn)) {
 	}
 }
 
-// serveConnect relays the CVM's own HTTP CONNECT requests to the targets allowed admits.
-func serveConnect(listener net.Listener, allowed func(string) bool) {
-	accept(listener, func(conn net.Conn) { handleConnect(conn.(*net.UnixConn), allowed) })
+// halfCloser is a stream connection, of either kind the CVM's services reach the relay over.
+type halfCloser interface {
+	net.Conn
+	CloseWrite() error
 }
 
-func handleConnect(conn *net.UnixConn, allowed func(string) bool) {
+// serveConnect relays the CVM's own HTTP CONNECT requests to the targets allowed admits.
+func serveConnect(listener net.Listener, allowed func(string) bool) {
+	accept(listener, func(conn net.Conn) { handleConnect(conn.(halfCloser), allowed) })
+}
+
+func handleConnect(conn halfCloser, allowed func(string) bool) {
 	conn.SetReadDeadline(time.Now().Add(connectHeaderTimeout))
 	reader := bufio.NewReader(conn)
 	request, err := http.ReadRequest(reader)
@@ -71,12 +77,12 @@ func handleConnect(conn *net.UnixConn, allowed func(string) bool) {
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
-	containernet.Splice(&bufferedConn{UnixConn: conn, reader: reader}, upstream)
+	containernet.Splice(&bufferedConn{halfCloser: conn, reader: reader}, upstream)
 }
 
 // bufferedConn reads what the request reader already holds before the rest of the connection.
 type bufferedConn struct {
-	*net.UnixConn
+	halfCloser
 	reader *bufio.Reader
 }
 

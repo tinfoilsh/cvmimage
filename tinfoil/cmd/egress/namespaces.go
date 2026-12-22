@@ -1,17 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"log"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/mdlayher/socket"
@@ -26,6 +25,8 @@ const (
 	hostDialTimeout = 30 * time.Second
 	// maxDatagramSessions bounds the host channels one network's containers hold open for datagrams.
 	maxDatagramSessions = 256
+	// maxWaitingDatagrams bounds what one session keeps for a host channel that is still opening.
+	maxWaitingDatagrams = 16
 )
 
 type namespace struct {
@@ -33,40 +34,102 @@ type namespace struct {
 	link    runtimeconfig.Link
 	allowed map[string]runtimeconfig.Allowed
 	// sessions is shared by the containers of the network.
-	sessions chan struct{}
+	sessions *sessionTable
 }
 
-// serve listens in the directory n's holder mounts, replacing only the sockets a previous relay left in it.
-func (n *namespace) serve(r *relay) error {
-	dir := containernet.EgressDir(n.name)
-	if err := os.MkdirAll(dir, egressDirMode); err != nil {
-		return err
+// session names one container UDP socket's exchange with one destination.
+type session struct {
+	container netip.AddrPort
+	remote    [containernet.DatagramHeader]byte
+}
+
+// hostChannel is a session's way to the host. Until conn is open, datagrams for it wait in order.
+type hostChannel struct {
+	mu      sync.Mutex
+	conn    *socket.Conn
+	waiting [][]byte
+	used    time.Time
+	end     context.CancelFunc
+}
+
+// sessionTable holds a network's sessions. A full one ends the session whose container has been silent longest: a container's closed socket leaves nothing else to tell its sessions by.
+type sessionTable struct {
+	mu   sync.Mutex
+	open map[session]*hostChannel
+}
+
+func (t *sessionTable) use(key session) (channel *hostChannel, ctx context.Context) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if channel = t.open[key]; channel == nil {
+		if len(t.open) >= maxDatagramSessions {
+			var silent session
+			for candidate, other := range t.open {
+				if t.open[silent] == nil || other.used.Before(t.open[silent].used) {
+					silent = candidate
+				}
+			}
+			t.open[silent].end()
+			delete(t.open, silent)
+		}
+		channel = &hostChannel{}
+		ctx, channel.end = context.WithCancel(context.Background())
+		t.open[key] = channel
 	}
-	streams, err := listenUnix("unix", filepath.Join(dir, containernet.StreamSocket))
+	channel.used = time.Now()
+	return channel, ctx
+}
+
+func (t *sessionTable) remove(key session, channel *hostChannel) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.open[key] == channel {
+		delete(t.open, key)
+	}
+}
+
+// transparent makes a socket the relay's: the kernel sends it what containers address outside the CVM, and takes its word for where a datagram is from.
+func transparent(_, _ string, conn syscall.RawConn) error {
+	var err error
+	if controlErr := conn.Control(func(fd uintptr) {
+		err = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1)
+	}); controlErr != nil {
+		return controlErr
+	}
+	return err
+}
+
+// serveContainers relays what the containers of namespaces, by address, send outside the CVM. The kernel says which container each stream and datagram is from.
+func (r *relay) serveContainers(ctx context.Context, namespaces map[netip.Addr]*namespace) error {
+	config := net.ListenConfig{Control: transparent}
+	address := net.JoinHostPort("", strconv.Itoa(containernet.RelayPort))
+	streams, err := config.Listen(ctx, "tcp4", address)
 	if err != nil {
 		return err
 	}
-	datagrams, err := listenUnix("unixpacket", filepath.Join(dir, containernet.DatagramSocket))
+	datagrams, err := config.ListenPacket(ctx, "udp4", address)
 	if err != nil {
 		return err
 	}
-	log.Printf("%s: relaying %s egress", n.name, n.link.Egress)
-	go accept(streams, func(conn net.Conn) { n.stream(r, conn.(*net.UnixConn)) })
-	go accept(datagrams, func(conn net.Conn) { n.datagrams(conn.(*net.UnixConn)) })
+	go accept(streams, func(conn net.Conn) {
+		if n := namespaces[addrPort(conn.RemoteAddr()).Addr()]; n != nil {
+			n.stream(r, conn.(*net.TCPConn))
+		} else {
+			refuse(conn, unix.ENETUNREACH)
+		}
+	})
+	go serveDatagrams(datagrams.(*net.UDPConn), namespaces)
 	return nil
 }
 
-// stream relays one TCP stream. Its destination is only ever the one its request line names, and the container's socket is connected only once that is reached.
-func (n *namespace) stream(r *relay, conn *net.UnixConn) {
-	conn.SetReadDeadline(time.Now().Add(connectHeaderTimeout))
-	line, err := readLine(conn)
-	address, requested := strings.CutPrefix(line, containernet.StreamRequest+" ")
-	destination, parseErr := netip.ParseAddrPort(address)
-	if err != nil || !requested || parseErr != nil {
-		conn.Close()
-		return
-	}
-	conn.SetReadDeadline(time.Time{})
+func addrPort(address net.Addr) netip.AddrPort {
+	full := address.(*net.TCPAddr).AddrPort()
+	return netip.AddrPortFrom(full.Addr().Unmap(), full.Port())
+}
+
+// stream relays one TCP stream to the address its container connected to, which the kernel gives as the stream's own. The container's connect returns only once that is reached.
+func (n *namespace) stream(r *relay, conn *net.TCPConn) {
+	destination := addrPort(conn.LocalAddr())
 	ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
 	defer cancel()
 	var target, intercepted string
@@ -98,25 +161,12 @@ func (n *namespace) stream(r *relay, conn *net.UnixConn) {
 		return
 	}
 	conn.Write([]byte{containernet.StreamConnected})
-	conn.SetReadDeadline(time.Now().Add(connectHeaderTimeout))
-	fd, err := containernet.ReceiveDescriptor(conn)
-	if err != nil {
-		upstream.Close()
-		return
-	}
-	file := os.NewFile(uintptr(fd), containernet.StreamSocket)
-	stream, err := net.FileConn(file)
-	file.Close()
-	if err != nil {
-		upstream.Close()
-		return
-	}
 	if intercepted != "" {
-		r.intercept(ctx, n.name, stream, upstream, intercepted)
+		r.intercept(ctx, n.name, conn, upstream, intercepted)
 		return
 	}
 	cancel()
-	containernet.Splice(stream, upstream)
+	containernet.Splice(conn, upstream)
 }
 
 func refuse(conn net.Conn, reason unix.Errno) {
@@ -153,52 +203,69 @@ func (r *relay) intercept(ctx context.Context, name string, conn, raw net.Conn, 
 	containernet.Splice(server, upstream)
 }
 
-// datagrams relays one container UDP socket. Each destination it may reach gets a host channel of its own.
-func (n *namespace) datagrams(container *net.UnixConn) {
-	var sessions sync.Map
+// serveDatagrams relays every container's UDP sockets. Each datagram comes behind the address it is for, and each destination a socket may reach gets a host channel of its own.
+func serveDatagrams(containers *net.UDPConn, namespaces map[netip.Addr]*namespace) {
 	message := make([]byte, containernet.DatagramHeader+containernet.MaxDatagram)
 	for {
-		size, err := container.Read(message)
-		if err != nil || size < containernet.DatagramHeader {
-			break
+		size, from, err := containers.ReadFromUDPAddrPort(message)
+		if err != nil {
+			log.Printf("container datagrams: %v", err)
+			return
 		}
-		remote, payload := [containernet.DatagramHeader]byte(message), message[containernet.DatagramHeader:size]
-		if known, ok := sessions.Load(remote); ok {
-			host := known.(*socket.Conn)
-			host.SetReadDeadline(time.Now().Add(datagramIdle))
-			containernet.SendOrDrop(host, payload, nil)
+		n := namespaces[from.Addr().Unmap()]
+		if n == nil || size < containernet.DatagramHeader {
 			continue
 		}
-		destination := netip.AddrPortFrom(netip.AddrFrom4([net.IPv4len]byte(remote[:])), binary.BigEndian.Uint16(remote[net.IPv4len:]))
+		key := session{container: from, remote: [containernet.DatagramHeader]byte(message)}
+		destination := netip.AddrPortFrom(netip.AddrFrom4([net.IPv4len]byte(key.remote[:])), binary.BigEndian.Uint16(key.remote[net.IPv4len:]))
 		target, allowed := n.datagramTarget(destination)
 		if !allowed {
 			continue
 		}
-		select {
-		case n.sessions <- struct{}{}:
-		default:
+		channel, opening := n.sessions.use(key)
+		channel.send(message[containernet.DatagramHeader:size])
+		if opening == nil {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
-		host, err := dialDatagrams(ctx, target)
-		cancel()
-		if err != nil {
-			<-n.sessions
-			continue
-		}
-		containernet.SendOrDrop(host, payload, nil)
-		sessions.Store(remote, host)
+		// The host is asked for the channel aside, so no other socket's datagrams wait for it.
 		go func() {
-			copyReplies(container, host, remote)
-			sessions.Delete(remote)
-			<-n.sessions
+			defer n.sessions.remove(key, channel)
+			defer channel.end()
+			dialing, cancel := context.WithTimeout(opening, hostDialTimeout)
+			host, err := dialDatagrams(dialing, target)
+			cancel()
+			if err != nil {
+				return
+			}
+			defer context.AfterFunc(opening, func() { host.Close() })()
+			channel.open(host)
+			copyReplies(containers, host, key)
 		}()
 	}
-	container.Close()
-	sessions.Range(func(_, host any) bool {
-		host.(*socket.Conn).Close()
-		return true
-	})
+}
+
+// send passes a datagram to the host, or keeps it for the channel that is still opening.
+func (c *hostChannel) send(payload []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case c.conn != nil:
+		c.conn.SetReadDeadline(time.Now().Add(datagramIdle))
+		containernet.SendOrDrop(c.conn, payload, nil)
+	case len(c.waiting) < maxWaitingDatagrams:
+		c.waiting = append(c.waiting, bytes.Clone(payload))
+	}
+}
+
+// open sends the host what waited for its channel.
+func (c *hostChannel) open(host *socket.Conn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.conn = host
+	for _, payload := range c.waiting {
+		containernet.SendOrDrop(host, payload, nil)
+	}
+	c.waiting = nil
 }
 
 func (n *namespace) datagramTarget(destination netip.AddrPort) (string, bool) {
@@ -215,16 +282,16 @@ func (n *namespace) datagramTarget(destination netip.AddrPort) (string, bool) {
 	return "", false
 }
 
-// copyReplies returns a session's datagrams to the container, each behind remote's address, until the session is idle.
-func copyReplies(container *net.UnixConn, host *socket.Conn, remote [containernet.DatagramHeader]byte) {
-	message := append(remote[:], make([]byte, containernet.MaxDatagram)...)
+// copyReplies returns a session's datagrams to its container socket, each behind the remote address, until the session is idle or ended.
+func copyReplies(containers *net.UDPConn, host *socket.Conn, key session) {
+	message := append(key.remote[:], make([]byte, containernet.MaxDatagram)...)
 	for {
 		host.SetReadDeadline(time.Now().Add(datagramIdle))
-		size, err := host.Read(message[len(remote):])
+		size, err := host.Read(message[len(key.remote):])
 		if err != nil {
 			break
 		}
-		containernet.SendOrDrop(container, message[:len(remote)+size], nil)
+		containers.WriteToUDPAddrPort(message[:len(key.remote)+size], key.container)
 	}
 	host.Close()
 }

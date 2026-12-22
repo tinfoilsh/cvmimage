@@ -197,7 +197,7 @@ let
       install_new 0755 "$docker/$command" "$root/usr/bin/$command"
     done
 
-    for command in boot containers egress netns pid1 shim time volume-worker; do
+    for command in boot containers egress pid1 shim time volume-worker; do
       install_new 0755 ${runtimeGo}/bin/tinfoil-$command \
         "$root/usr/bin/tinfoil-$command"
     done

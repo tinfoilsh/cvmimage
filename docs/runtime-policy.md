@@ -161,7 +161,11 @@ also admits any name on port 443.
 
 The kernel itself gives a process IPv4 TCP and UDP sockets, as Unix sockets
 under other addresses and without packets
-(`nix/patches/kernel-unix-inet.patch`). IPv6 sockets do not exist. A
+(`nix/patches/kernel-unix-inet.patch`). IPv6 sockets do not exist. Nor do
+network devices (`nix/patches/kernel-no-netdev.patch`): route netlink and the
+interface ioctls describe one link, `lo`, that is always up and has the
+loopback address and the namespace's own, and `/sys/class/net` and
+`/proc/net/dev` are absent. A
 container runs in a network namespace of its own with no Docker network, and
 the kernel takes three settings of that namespace, which only the CVM's own
 root writes: its address, from `172.16.0.0/16`; the declared networks it is

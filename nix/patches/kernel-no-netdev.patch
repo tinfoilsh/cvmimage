@@ -1,0 +1,924 @@
+Build the socket layer without network devices or BPF networking when there
+is no IP stack.
+
+CONFIG_NET builds the device layer and BPF's networking program types whatever
+uses them. With CONFIG_INET off nothing here does: sockets are af_unix, vsock
+and netlink. So with it off, leave out the device core, rtnetlink, neighbours,
+queueing, ethtool, the loopback driver and what serves only them, and every
+BPF program, map and link type that handles packets or sockets, as a kernel
+built without CONFIG_NET already does for BPF. Classic socket filters stay,
+which seccomp is built on, and so do cgroup device programs.
+
+net/core/nodev.c answers what the socket layer still asks of the device
+layer. Route netlink knows one link, lo, which is always up, and reports the
+loopback address and the address af_unix serves for the namespace; the
+interface ioctls answer for lo alone. A container runtime brings lo up before
+it starts a container, and a C library lists links and addresses to decide
+which address families work.
+
+--- a/drivers/net/Makefile
++++ b/drivers/net/Makefile
+@@ -20,7 +20,7 @@ obj-$(CONFIG_MACVLAN) += macvlan.o
+ obj-$(CONFIG_MACVTAP) += macvtap.o
+ obj-$(CONFIG_MII) += mii.o
+ obj-$(CONFIG_MDIO) += mdio.o
+-obj-$(CONFIG_NET) += loopback.o
++obj-$(CONFIG_INET) += loopback.o
+ obj-$(CONFIG_NETDEV_LEGACY_INIT) += Space.o
+ obj-$(CONFIG_NETCONSOLE) += netconsole.o
+ obj-$(CONFIG_NETKIT) += netkit.o
+--- a/include/linux/bpf-netns.h
++++ b/include/linux/bpf-netns.h
+@@ -25,7 +25,7 @@ extern struct mutex netns_bpf_mutex;
+ union bpf_attr;
+ struct bpf_prog;
+ 
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ int netns_bpf_prog_query(const union bpf_attr *attr,
+ 			 union bpf_attr __user *uattr);
+ int netns_bpf_prog_attach(const union bpf_attr *attr,
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -2148,7 +2148,7 @@ void bpf_prog_disassoc_struct_ops(struct bpf_prog *prog);
+ void *bpf_prog_get_assoc_struct_ops(const struct bpf_prog_aux *aux);
+ u32 bpf_struct_ops_id(const void *kdata);
+ 
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ /* Define it here to avoid the use of forward declaration */
+ struct bpf_dummy_ops_state {
+ 	int val;
+@@ -3455,7 +3455,7 @@ bool bpf_offload_dev_match(struct bpf_prog *prog, struct net_device *netdev);
+ 
+ void unpriv_ebpf_notify(int new_state);
+ 
+-#if defined(CONFIG_NET) && defined(CONFIG_BPF_SYSCALL)
++#if defined(CONFIG_INET) && defined(CONFIG_BPF_SYSCALL)
+ int bpf_dev_bound_kfunc_check(struct bpf_verifier_log *log,
+ 			      struct bpf_prog_aux *prog_aux);
+ void *bpf_dev_bound_resolve_kfunc(struct bpf_prog *prog, u32 func_id);
+@@ -3597,7 +3597,7 @@ static inline int sock_map_link_create(const union bpf_attr *attr, struct bpf_pr
+ 	return -EOPNOTSUPP;
+ }
+ #endif /* CONFIG_BPF_SYSCALL */
+-#endif /* CONFIG_NET && CONFIG_BPF_SYSCALL */
++#endif /* CONFIG_INET && CONFIG_BPF_SYSCALL */
+ 
+ static __always_inline void
+ bpf_prog_inc_misses_counters(const struct bpf_prog_array *array)
+@@ -3769,7 +3769,7 @@ void bpf_user_rnd_init_once(void);
+ u64 bpf_user_rnd_u32(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5);
+ u64 bpf_get_raw_cpu_id(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5);
+ 
+-#if defined(CONFIG_NET)
++#if defined(CONFIG_INET)
+ bool bpf_sock_common_is_valid_access(int off, int size,
+ 				     enum bpf_access_type type,
+ 				     struct bpf_insn_access_aux *info);
+--- a/include/linux/bpf_types.h
++++ b/include/linux/bpf_types.h
+@@ -1,7 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /* internal file - do not include directly */
+ 
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ BPF_PROG_TYPE(BPF_PROG_TYPE_SOCKET_FILTER, sk_filter,
+ 	      struct __sk_buff, struct sk_buff)
+ BPF_PROG_TYPE(BPF_PROG_TYPE_SCHED_CLS, tc_cls_act,
+@@ -110,7 +110,7 @@ BPF_MAP_TYPE(BPF_MAP_TYPE_HASH_OF_MAPS, htab_of_maps_map_ops)
+ BPF_MAP_TYPE(BPF_MAP_TYPE_INODE_STORAGE, inode_storage_map_ops)
+ #endif
+ BPF_MAP_TYPE(BPF_MAP_TYPE_TASK_STORAGE, task_storage_map_ops)
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ BPF_MAP_TYPE(BPF_MAP_TYPE_DEVMAP, dev_map_ops)
+ BPF_MAP_TYPE(BPF_MAP_TYPE_DEVMAP_HASH, dev_map_hash_ops)
+ BPF_MAP_TYPE(BPF_MAP_TYPE_SK_STORAGE, sk_storage_map_ops)
+@@ -141,7 +141,7 @@ BPF_LINK_TYPE(BPF_LINK_TYPE_TRACING, tracing)
+ BPF_LINK_TYPE(BPF_LINK_TYPE_CGROUP, cgroup)
+ #endif
+ BPF_LINK_TYPE(BPF_LINK_TYPE_ITER, iter)
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ BPF_LINK_TYPE(BPF_LINK_TYPE_NETNS, netns)
+ BPF_LINK_TYPE(BPF_LINK_TYPE_XDP, xdp)
+ BPF_LINK_TYPE(BPF_LINK_TYPE_NETFILTER, netfilter)
+--- a/include/linux/filter.h
++++ b/include/linux/filter.h
+@@ -1843,7 +1843,7 @@ static __always_inline long __bpf_xdp_redirect_map(struct bpf_map *map, u64 inde
+ 	return XDP_REDIRECT;
+ }
+ 
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ int __bpf_skb_load_bytes(const struct sk_buff *skb, u32 offset, void *to, u32 len);
+ int __bpf_skb_store_bytes(struct sk_buff *skb, u32 offset, const void *from,
+ 			  u32 len, u64 flags);
+@@ -1855,7 +1855,7 @@ void bpf_xdp_copy_buf(struct xdp_buff *xdp, unsigned long off,
+ int __bpf_skb_meta_store_bytes(struct sk_buff *skb, u32 offset,
+ 			       const void *from, u32 len, u64 flags);
+ void *bpf_skb_meta_pointer(struct sk_buff *skb, u32 offset);
+-#else /* CONFIG_NET */
++#else /* CONFIG_INET */
+ static inline int __bpf_skb_load_bytes(const struct sk_buff *skb, u32 offset,
+ 				       void *to, u32 len)
+ {
+@@ -1901,6 +1901,6 @@ static inline void *bpf_skb_meta_pointer(struct sk_buff *skb, u32 offset)
+ {
+ 	return ERR_PTR(-EOPNOTSUPP);
+ }
+-#endif /* CONFIG_NET */
++#endif /* CONFIG_INET */
+ 
+ #endif /* __LINUX_FILTER_H__ */
+--- a/include/net/af_vsock.h
++++ b/include/net/af_vsock.h
+@@ -253,7 +253,7 @@ int vsock_dgram_recvmsg(struct socket *sock, struct msghdr *msg,
+ 			size_t len, int flags);
+ 
+ extern struct proto vsock_proto;
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ int vsock_bpf_update_proto(struct sock *sk, struct sk_psock *psock, bool restore);
+ void __init vsock_bpf_build_proto(void);
+ #else
+--- a/include/net/bpf_sk_storage.h
++++ b/include/net/bpf_sk_storage.h
+@@ -28,7 +28,7 @@ struct bpf_sk_storage_diag;
+ struct sk_buff;
+ struct nlattr;
+ 
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ int bpf_sk_storage_clone(const struct sock *sk, struct sock *newsk);
+ struct bpf_sk_storage_diag *
+ bpf_sk_storage_diag_alloc(const struct nlattr *nla_stgs);
+--- a/include/net/xdp.h
++++ b/include/net/xdp.h
+@@ -656,7 +656,7 @@ struct xdp_metadata_ops {
+ 				   u16 *vlan_tci);
+ };
+ 
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ u32 bpf_xdp_metadata_kfunc_id(int id);
+ bool bpf_dev_bound_kfunc_id(u32 btf_id);
+ void xdp_set_features_flag(struct net_device *dev, xdp_features_t val);
+--- a/kernel/bpf/Kconfig
++++ b/kernel/bpf/Kconfig
+@@ -31,9 +31,9 @@ config BPF_SYSCALL
+ 	select NEED_TASKS_RCU
+ 	select TASKS_TRACE_RCU
+ 	select BINARY_PRINTF
+-	select NET_SOCK_MSG if NET
+-	select NET_XGRESS if NET
+-	select PAGE_POOL if NET
++	select NET_SOCK_MSG if INET
++	select NET_XGRESS if INET
++	select PAGE_POOL if INET
+ 	default n
+ 	help
+ 	  Enable the bpf() system call that allows to manipulate BPF programs
+--- a/kernel/bpf/Makefile
++++ b/kernel/bpf/Makefile
+@@ -19,7 +19,7 @@ ifeq ($(CONFIG_MMU)$(CONFIG_64BIT),yy)
+ obj-$(CONFIG_BPF_SYSCALL) += arena.o range_tree.o
+ endif
+ obj-$(CONFIG_BPF_JIT) += dispatcher.o
+-ifeq ($(CONFIG_NET),y)
++ifeq ($(CONFIG_INET),y)
+ obj-$(CONFIG_BPF_SYSCALL) += devmap.o
+ obj-$(CONFIG_BPF_SYSCALL) += cpumap.o
+ obj-$(CONFIG_BPF_SYSCALL) += offload.o
+--- a/kernel/bpf/bpf_struct_ops.c
++++ b/kernel/bpf/bpf_struct_ops.c
+@@ -70,7 +70,7 @@ const struct bpf_verifier_ops bpf_struct_ops_verifier_ops = {
+ };
+ 
+ const struct bpf_prog_ops bpf_struct_ops_prog_ops = {
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ 	.test_run = bpf_struct_ops_test_run,
+ #endif
+ };
+--- a/kernel/bpf/cgroup.c
++++ b/kernel/bpf/cgroup.c
+@@ -2548,7 +2548,7 @@ const struct bpf_verifier_ops cg_sysctl_verifier_ops = {
+ const struct bpf_prog_ops cg_sysctl_prog_ops = {
+ };
+ 
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ BPF_CALL_1(bpf_get_netns_cookie_sockopt, struct bpf_sockopt_kern *, ctx)
+ {
+ 	const struct net *net = ctx ? sock_net(ctx->sk) : &init_net;
+@@ -2574,7 +2574,7 @@ cg_sockopt_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
+ 		return func_proto;
+ 
+ 	switch (func_id) {
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ 	case BPF_FUNC_get_netns_cookie:
+ 		return &bpf_get_netns_cookie_sockopt_proto;
+ 	case BPF_FUNC_sk_storage_get:
+--- a/kernel/bpf/helpers.c
++++ b/kernel/bpf/helpers.c
+@@ -4653,7 +4653,7 @@ BTF_ID_FLAGS(func, bpf_dynptr_size)
+ BTF_ID_FLAGS(func, bpf_dynptr_clone)
+ BTF_ID_FLAGS(func, bpf_dynptr_copy)
+ BTF_ID_FLAGS(func, bpf_dynptr_memset)
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ BTF_ID_FLAGS(func, bpf_modify_return_test_tp)
+ #endif
+ BTF_ID_FLAGS(func, bpf_wq_init)
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -5825,7 +5825,7 @@ static int link_create(union bpf_attr *attr, bpfptr_t uattr)
+ 	case BPF_PROG_TYPE_SK_SKB:
+ 		ret = sock_map_link_create(attr, prog);
+ 		break;
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ 	case BPF_PROG_TYPE_XDP:
+ 		ret = bpf_xdp_link_attach(attr, prog);
+ 		break;
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -6118,7 +6118,7 @@ static bool in_rcu_cs(struct bpf_verifier_env *env)
+ 
+ /* Once GCC supports btf_type_tag the following mechanism will be replaced with tag check */
+ BTF_SET_START(rcu_protected_types)
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ BTF_ID(struct, prog_test_ref_kfunc)
+ #endif
+ #ifdef CONFIG_CGROUPS
+@@ -6611,7 +6611,7 @@ static bool atomic_ptr_type_ok(struct bpf_verifier_env *env, int regno,
+ }
+ 
+ static u32 *reg2btf_ids[__BPF_REG_TYPE_MAX] = {
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ 	[PTR_TO_SOCKET] = &btf_sock_ids[BTF_SOCK_TYPE_SOCK],
+ 	[PTR_TO_SOCK_COMMON] = &btf_sock_ids[BTF_SOCK_TYPE_SOCK_COMMON],
+ 	[PTR_TO_TCP_SOCK] = &btf_sock_ids[BTF_SOCK_TYPE_TCP],
+@@ -9488,7 +9488,7 @@ static const struct bpf_reg_types sock_types = {
+ 	},
+ };
+ 
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ static const struct bpf_reg_types btf_id_sock_common_types = {
+ 	.types = {
+ 		PTR_TO_SOCK_COMMON,
+@@ -9569,7 +9569,7 @@ static const struct bpf_reg_types *compatible_reg_types[__BPF_ARG_TYPE_MAX] = {
+ 	[ARG_CONST_MAP_PTR]		= &const_map_ptr_types,
+ 	[ARG_PTR_TO_CTX]		= &context_types,
+ 	[ARG_PTR_TO_SOCK_COMMON]	= &sock_types,
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ 	[ARG_PTR_TO_BTF_ID_SOCK_COMMON]	= &btf_id_sock_common_types,
+ #endif
+ 	[ARG_PTR_TO_SOCKET]		= &fullsock_types,
+@@ -12815,7 +12815,7 @@ BTF_ID(func, bpf_rbtree_first)
+ BTF_ID(func, bpf_rbtree_root)
+ BTF_ID(func, bpf_rbtree_left)
+ BTF_ID(func, bpf_rbtree_right)
+-#ifdef CONFIG_NET
++#ifdef CONFIG_INET
+ BTF_ID(func, bpf_dynptr_from_skb)
+ BTF_ID(func, bpf_dynptr_from_xdp)
+ BTF_ID(func, bpf_dynptr_from_skb_meta)
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -305,7 +305,7 @@ config MAX_SKB_FRAGS
+ 
+ config RPS
+ 	bool "Receive packet steering"
+-	depends on SMP && SYSFS
++	depends on SMP && SYSFS && INET
+ 	default y
+ 	help
+ 	  Software receive side packet steering (RPS) distributes the
+@@ -325,7 +325,7 @@ config SOCK_RX_QUEUE_MAPPING
+ 
+ config XPS
+ 	bool
+-	depends on SMP
++	depends on SMP && INET
+ 	select SOCK_RX_QUEUE_MAPPING
+ 	default y
+ 
+@@ -350,12 +350,13 @@ config CGROUP_NET_CLASSID
+ 
+ config NET_RX_BUSY_POLL
+ 	bool
++	depends on INET
+ 	default y if !PREEMPT_RT || (PREEMPT_RT && !NETCONSOLE)
+ 
+ config BQL
+ 	bool
+ 	prompt "Enable Byte Queue Limits"
+-	depends on SYSFS
++	depends on SYSFS && INET
+ 	select DQL
+ 	default y
+ 
+--- a/net/Makefile
++++ b/net/Makefile
+@@ -6,25 +6,27 @@
+ # Rewritten to use lists instead of if-statements.
+ #
+ 
+-obj-y				:= devres.o socket.o core/
++obj-y				:= socket.o core/
++obj-$(CONFIG_INET)		+= devres.o
+ 
+ obj-$(CONFIG_COMPAT)		+= compat.o
+ 
+ # LLC has to be linked before the files in net/802/
+ obj-$(CONFIG_LLC)		+= llc/
+-obj-y				+= ethernet/ 802/ sched/ netlink/ bpf/ ethtool/
++obj-y				+= netlink/
++obj-$(CONFIG_INET)		+= ethernet/ 802/ sched/ bpf/ ethtool/
+ obj-$(CONFIG_NETFILTER)		+= netfilter/
+ obj-$(CONFIG_INET)		+= ipv4/
+ obj-$(CONFIG_TLS)		+= tls/
+ obj-$(CONFIG_XFRM)		+= xfrm/
+ obj-$(CONFIG_UNIX)		+= unix/
+ obj-$(CONFIG_INET_PSP)		+= psp/
+-obj-y				+= ipv6/
++obj-$(CONFIG_INET)		+= ipv6/
+ obj-$(CONFIG_PACKET)		+= packet/
+ obj-$(CONFIG_NET_KEY)		+= key/
+ obj-$(CONFIG_BRIDGE)		+= bridge/
+ obj-$(CONFIG_NET_DEVLINK)	+= devlink/
+-obj-y				+= dsa/
++obj-$(CONFIG_INET)		+= dsa/
+ obj-$(CONFIG_ATALK)		+= appletalk/
+ obj-$(CONFIG_X25)		+= x25/
+ obj-$(CONFIG_LAPB)		+= lapb/
+--- a/net/core/Makefile
++++ b/net/core/Makefile
+@@ -3,27 +3,30 @@
+ # Makefile for the Linux networking core.
+ #
+ 
+-obj-y := sock.o skbuff.o datagram.o stream.o scm.o \
+-	 gen_stats.o gen_estimator.o net_namespace.o secure_seq.o \
+-	 flow_dissector.o
++obj-y := sock.o skbuff.o datagram.o stream.o scm.o net_namespace.o \
++	 utils.o filter.o sock_diag.o sock_reuseport.o hotdata.o
++netdev-y := gen_stats.o gen_estimator.o secure_seq.o flow_dissector.o
+ 
+ obj-$(CONFIG_SYSCTL) += sysctl_net_core.o
+ 
+-obj-y		     += dev.o dev_api.o dev_addr_lists.o dst.o netevent.o \
+-			neighbour.o rtnetlink.o utils.o link_watch.o filter.o \
+-			sock_diag.o dev_ioctl.o tso.o sock_reuseport.o \
++netdev-y	     += dev.o dev_api.o dev_addr_lists.o dst.o netevent.o \
++			neighbour.o rtnetlink.o link_watch.o \
++			dev_ioctl.o tso.o \
+ 			fib_notifier.o xdp.o flow_offload.o gro.o \
+ 			netdev-genl.o netdev-genl-gen.o gso.o
+ 
+ obj-$(CONFIG_NETDEV_ADDR_LIST_TEST) += dev_addr_lists_test.o
+ 
+-obj-y += net-sysfs.o
+-obj-y += hotdata.o
+-obj-y += netdev_config.o
+-obj-y += netdev_rx_queue.o
+-obj-y += netdev_queues.o
++netdev-y += net-sysfs.o
++netdev-y += netdev_config.o
++netdev-y += netdev_rx_queue.o
++netdev-y += netdev_queues.o
+ obj-$(CONFIG_PAGE_POOL) += page_pool.o page_pool_user.o
+-obj-$(CONFIG_PROC_FS) += net-procfs.o
++netdev-$(CONFIG_PROC_FS) += net-procfs.o
++obj-$(CONFIG_INET) += $(netdev-y)
++ifneq ($(CONFIG_INET),y)
++obj-y += nodev.o
++endif
+ obj-$(CONFIG_NET_PKTGEN) += pktgen.o
+ obj-$(CONFIG_NETPOLL) += netpoll.o
+ obj-$(CONFIG_FIB_RULES) += fib_rules.o
+@@ -42,8 +45,10 @@ obj-$(CONFIG_HWBM) += hwbm.o
+ obj-$(CONFIG_GRO_CELLS) += gro_cells.o
+ obj-$(CONFIG_FAILOVER) += failover.o
+ obj-$(CONFIG_NET_SOCK_MSG) += skmsg.o
++ifeq ($(CONFIG_INET),y)
+ obj-$(CONFIG_BPF_SYSCALL) += sock_map.o
+ obj-$(CONFIG_BPF_SYSCALL) += bpf_sk_storage.o
++endif
+ obj-$(CONFIG_OF)	+= of_net.o
+ obj-$(CONFIG_NET_TEST) += net_test.o
+ obj-$(CONFIG_NET_DEVMEM) += devmem.o
+--- a/net/core/filter.c
++++ b/net/core/filter.c
+@@ -91,8 +91,10 @@
+ /* Keep the struct bpf_fib_lookup small so that it fits into a cacheline */
+ static_assert(sizeof(struct bpf_fib_lookup) == 64, "struct bpf_fib_lookup size check");
+ 
++#ifdef CONFIG_INET
+ static const struct bpf_func_proto *
+ bpf_sk_base_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog);
++#endif
+ 
+ int copy_bpf_fprog_from_user(struct sock_fprog *dst, sockptr_t src, int len)
+ {
+@@ -1679,6 +1681,7 @@ void sk_reuseport_prog_free(struct bpf_prog *prog)
+ 		bpf_prog_put(prog);
+ }
+ 
++#ifdef CONFIG_INET
+ static inline int __bpf_try_make_writable(struct sk_buff *skb,
+ 					  unsigned int write_len)
+ {
+@@ -11400,6 +11403,7 @@ const struct bpf_verifier_ops flow_dissector_verifier_ops = {
+ const struct bpf_prog_ops flow_dissector_prog_ops = {
+ 	.test_run		= bpf_prog_test_run_flow_dissector,
+ };
++#endif /* CONFIG_INET */
+ 
+ int sk_detach_filter(struct sock *sk)
+ {
+@@ -11949,7 +11953,6 @@ const struct bpf_verifier_ops sk_lookup_verifier_ops = {
+ 	.convert_ctx_access	= sk_lookup_convert_ctx_access,
+ };
+ 
+-#endif /* CONFIG_INET */
+ 
+ DEFINE_BPF_DISPATCHER(xdp)
+ 
+@@ -12639,3 +12642,4 @@ static int init_subsystem(void)
+ 	return register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &bpf_sk_iter_kfunc_set);
+ }
+ late_initcall(init_subsystem);
++#endif /* CONFIG_INET */
+--- /dev/null
++++ b/net/core/nodev.c
+@@ -0,0 +1,321 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Sockets without network devices. What the socket layer asks of the device
++ * layer is answered here: no device is found, sent through or waited for.
++ * Route netlink knows one link, lo, which is up, and the addresses that
++ * af_unix serves: enough for a container runtime to start a container and for
++ * a C library to list interfaces.
++ */
++#include <linux/ethtool.h>
++#include <linux/if_arp.h>
++#include <linux/in.h>
++#include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
++#include <net/dst.h>
++#include <net/ipv6.h>
++#include <net/net_namespace.h>
++#include <net/netlink.h>
++#include <net/rtnetlink.h>
++#include <net/sock.h>
++
++#include "dev.h"
++
++#define NODEV_LINK		"lo"
++#define NODEV_LINK_MTU		65536
++#define NODEV_LINK_FLAGS	(IFF_UP | IFF_LOOPBACK | IFF_RUNNING)
++
++DEFINE_PER_CPU_ALIGNED(struct softnet_data, softnet_data);
++int weight_p = 64;
++int dev_weight_rx_bias = 1;
++int dev_weight_tx_bias = 1;
++int netdev_unregister_timeout_secs = 10;
++u8 netdev_rss_key[NETDEV_RSS_KEY_LEN];
++
++static DEFINE_MUTEX(rtnl_mutex);
++
++void rtnl_lock(void)
++{
++	mutex_lock(&rtnl_mutex);
++}
++
++void rtnl_unlock(void)
++{
++	mutex_unlock(&rtnl_mutex);
++}
++
++int __rtnl_register_many(const struct rtnl_msg_handler *handlers, int n)
++{
++	return 0;
++}
++
++struct net *rtnl_get_net_ns_capable(struct sock *sk, int netnsid)
++{
++	return ERR_PTR(-EINVAL);
++}
++
++int rtnl_unicast(struct sk_buff *skb, struct net *net, u32 pid)
++{
++	return nlmsg_unicast(net->rtnl, skb, pid);
++}
++
++void rtnl_notify(struct sk_buff *skb, struct net *net, u32 pid, u32 group,
++		 const struct nlmsghdr *nlh, gfp_t flags)
++{
++	kfree_skb(skb);
++}
++
++void rtnl_set_sk_err(struct net *net, u32 group, int error)
++{
++}
++
++void unregister_netdevice_many(struct list_head *head)
++{
++}
++
++void synchronize_net(void)
++{
++	synchronize_rcu();
++}
++
++int __dev_queue_xmit(struct sk_buff *skb, struct net_device *sb_dev)
++{
++	kfree_skb(skb);
++	return NET_XMIT_DROP;
++}
++
++struct net_device *dev_get_by_name(struct net *net, const char *name)
++{
++	return NULL;
++}
++
++struct net_device *dev_get_by_index(struct net *net, int ifindex)
++{
++	return NULL;
++}
++
++struct net_device *dev_get_by_napi_id(unsigned int napi_id)
++{
++	return NULL;
++}
++
++int dev_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr,
++	      void __user *data, bool *need_copyout)
++{
++	if (need_copyout)
++		*need_copyout = true;
++	if (cmd == SIOCGIFNAME) {
++		if (ifr->ifr_ifindex != LOOPBACK_IFINDEX)
++			return -ENODEV;
++		strscpy(ifr->ifr_name, NODEV_LINK);
++		return 0;
++	}
++	if (strncmp(ifr->ifr_name, NODEV_LINK, IFNAMSIZ))
++		return -ENODEV;
++	switch (cmd) {
++	case SIOCGIFINDEX:
++		ifr->ifr_ifindex = LOOPBACK_IFINDEX;
++		return 0;
++	case SIOCGIFFLAGS:
++		ifr->ifr_flags = NODEV_LINK_FLAGS;
++		return 0;
++	case SIOCGIFMTU:
++		ifr->ifr_mtu = NODEV_LINK_MTU;
++		return 0;
++	}
++	return -EOPNOTSUPP;
++}
++
++int dev_ifconf(struct net *net, struct ifconf __user *uifc)
++{
++	return -ENODEV;
++}
++
++int ethtool_get_phc_vclocks(struct net_device *dev, int **vclock_index)
++{
++	return 0;
++}
++
++int __ipv6_addr_type(const struct in6_addr *addr)
++{
++	return IPV6_ADDR_ANY;
++}
++
++void dst_release(struct dst_entry *dst)
++{
++}
++
++void net_enable_timestamp(void)
++{
++}
++
++void net_disable_timestamp(void)
++{
++}
++
++void kick_defer_list_purge(unsigned int cpu)
++{
++}
++
++void skb_defer_node_flush(struct skb_defer_node *sdn)
++{
++}
++
++void dev_kfree_skb_any_reason(struct sk_buff *skb, enum skb_drop_reason reason)
++{
++	kfree_skb_reason(skb, reason);
++}
++
++__be16 skb_network_protocol(struct sk_buff *skb, int *depth)
++{
++	return 0;
++}
++
++void netdev_rx_csum_fault(struct net_device *dev, struct sk_buff *skb)
++{
++}
++
++u32 skb_get_poff(const struct sk_buff *skb)
++{
++	return 0;
++}
++
++static int nodev_fill_link(struct sk_buff *skb, u32 portid, u32 seq, int flags)
++{
++	struct nlmsghdr *nlh = nlmsg_put(skb, portid, seq, RTM_NEWLINK,
++					 sizeof(struct ifinfomsg), flags);
++	struct ifinfomsg *ifm;
++
++	if (!nlh)
++		return -EMSGSIZE;
++	ifm = nlmsg_data(nlh);
++	*ifm = (struct ifinfomsg){
++		.ifi_type = ARPHRD_LOOPBACK,
++		.ifi_index = LOOPBACK_IFINDEX,
++		.ifi_flags = NODEV_LINK_FLAGS | IFF_LOWER_UP,
++	};
++	if (nla_put_string(skb, IFLA_IFNAME, NODEV_LINK) ||
++	    nla_put_u32(skb, IFLA_MTU, NODEV_LINK_MTU)) {
++		nlmsg_cancel(skb, nlh);
++		return -EMSGSIZE;
++	}
++	nlmsg_end(skb, nlh);
++	return 0;
++}
++
++static int nodev_fill_addr(struct sk_buff *skb, struct netlink_callback *cb,
++			   __be32 addr, u8 prefixlen, u8 scope)
++{
++	struct nlmsghdr *nlh = nlmsg_put(skb, NETLINK_CB(cb->skb).portid,
++					 cb->nlh->nlmsg_seq, RTM_NEWADDR,
++					 sizeof(struct ifaddrmsg), NLM_F_MULTI);
++	struct ifaddrmsg *ifa;
++
++	if (!nlh)
++		return -EMSGSIZE;
++	ifa = nlmsg_data(nlh);
++	*ifa = (struct ifaddrmsg){
++		.ifa_family = AF_INET,
++		.ifa_prefixlen = prefixlen,
++		.ifa_flags = IFA_F_PERMANENT,
++		.ifa_scope = scope,
++		.ifa_index = LOOPBACK_IFINDEX,
++	};
++	if (nla_put_in_addr(skb, IFA_ADDRESS, addr) ||
++	    nla_put_in_addr(skb, IFA_LOCAL, addr) ||
++	    nla_put_string(skb, IFA_LABEL, NODEV_LINK)) {
++		nlmsg_cancel(skb, nlh);
++		return -EMSGSIZE;
++	}
++	nlmsg_end(skb, nlh);
++	return 0;
++}
++
++/* A dump is one message long, or two: it is done when it is called again. */
++static int nodev_dump(struct sk_buff *skb, struct netlink_callback *cb)
++{
++	__be32 own = READ_ONCE(sock_net(skb->sk)->unx.inet_address);
++	int err;
++
++	if (cb->args[0])
++		return 0;
++	cb->args[0] = 1;
++	if (cb->nlh->nlmsg_type == RTM_GETLINK) {
++		err = nodev_fill_link(skb, NETLINK_CB(cb->skb).portid,
++				      cb->nlh->nlmsg_seq, NLM_F_MULTI);
++	} else {
++		err = nodev_fill_addr(skb, cb, htonl(INADDR_LOOPBACK), 8,
++				      RT_SCOPE_HOST);
++		if (!err && own)
++			err = nodev_fill_addr(skb, cb, own, 32,
++					      RT_SCOPE_UNIVERSE);
++	}
++	return err ?: skb->len;
++}
++
++static int nodev_rcv_msg(struct sk_buff *skb, struct nlmsghdr *nlh,
++			 struct netlink_ext_ack *extack)
++{
++	struct net *net = sock_net(skb->sk);
++	struct ifinfomsg *ifm = nlmsg_data(nlh);
++	struct netlink_dump_control dump = { .dump = nodev_dump };
++	bool get = nlh->nlmsg_type == RTM_GETLINK;
++	struct sk_buff *reply;
++	struct nlattr *name;
++
++	if ((get || nlh->nlmsg_type == RTM_GETADDR) &&
++	    (nlh->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP)
++		return netlink_dump_start(net->rtnl, skb, nlh, &dump);
++	if (!get && nlh->nlmsg_type != RTM_NEWLINK &&
++	    nlh->nlmsg_type != RTM_SETLINK)
++		return -EOPNOTSUPP;
++	if (nlmsg_len(nlh) < sizeof(*ifm))
++		return -EINVAL;
++	name = nlmsg_find_attr(nlh, sizeof(*ifm), IFLA_IFNAME);
++	if (ifm->ifi_index ? ifm->ifi_index != LOOPBACK_IFINDEX :
++			     !name || nla_strcmp(name, NODEV_LINK))
++		return get ? -ENODEV : -EOPNOTSUPP;
++	/* The one link there is cannot be changed, and is up as asked. */
++	if (!get)
++		return 0;
++
++	reply = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
++	if (!reply)
++		return -ENOBUFS;
++	if (nodev_fill_link(reply, NETLINK_CB(skb).portid, nlh->nlmsg_seq, 0)) {
++		kfree_skb(reply);
++		return -EMSGSIZE;
++	}
++	return nlmsg_unicast(net->rtnl, reply, NETLINK_CB(skb).portid);
++}
++
++static void nodev_rcv(struct sk_buff *skb)
++{
++	netlink_rcv_skb(skb, nodev_rcv_msg);
++}
++
++static int __net_init nodev_net_init(struct net *net)
++{
++	struct netlink_kernel_cfg cfg = {
++		.input = nodev_rcv,
++		.flags = NL_CFG_F_NONROOT_RECV,
++	};
++
++	net->rtnl = netlink_kernel_create(net, NETLINK_ROUTE, &cfg);
++	return net->rtnl ? 0 : -ENOMEM;
++}
++
++static void __net_exit nodev_net_exit(struct net *net)
++{
++	netlink_kernel_release(net->rtnl);
++}
++
++static struct pernet_operations nodev_net_ops = {
++	.init = nodev_net_init,
++	.exit = nodev_net_exit,
++};
++
++void __init rtnetlink_init(void)
++{
++	if (register_pernet_subsys(&nodev_net_ops))
++		panic("rtnetlink_init: cannot initialize rtnetlink\n");
++}
+--- a/net/core/sock.c
++++ b/net/core/sock.c
+@@ -2368,7 +2368,7 @@ static void __sk_destruct(struct rcu_head *head)
+ 
+ 	sock_disable_timestamp(sk, SK_FLAGS_TIMESTAMP);
+ 
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ 	bpf_sk_storage_free(sk);
+ #endif
+ 
+--- a/net/unix/Makefile
++++ b/net/unix/Makefile
+@@ -7,7 +7,9 @@ obj-$(CONFIG_UNIX)	+= unix.o
+ 
+ unix-y			:= af_unix.o garbage.o
+ unix-$(CONFIG_SYSCTL)	+= sysctl_net_unix.o
++ifeq ($(CONFIG_INET),y)
+ unix-$(CONFIG_BPF_SYSCALL) += unix_bpf.o
++endif
+ 
+ obj-$(CONFIG_UNIX_DIAG)	+= unix_diag.o
+ unix_diag-y		:= diag.o
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -1069,7 +1069,7 @@ struct proto unix_dgram_proto = {
+ 	.obj_size		= sizeof(struct unix_sock),
+ 	.close			= unix_close,
+ 	.bpf_bypass_getsockopt	= unix_bpf_bypass_getsockopt,
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ 	.psock_update_sk_prot	= unix_dgram_bpf_update_proto,
+ #endif
+ };
+@@ -1080,7 +1080,7 @@ struct proto unix_stream_proto = {
+ 	.obj_size		= sizeof(struct unix_sock),
+ 	.close			= unix_close,
+ 	.bpf_bypass_getsockopt	= unix_bpf_bypass_getsockopt,
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ 	.psock_update_sk_prot	= unix_stream_bpf_update_proto,
+ #endif
+ };
+@@ -2719,7 +2719,7 @@ static int unix_dgram_recvmsg(struct socket *sock, struct msghdr *msg, size_t si
+ {
+ 	struct sock *sk = sock->sk;
+ 
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ 	const struct proto *prot = READ_ONCE(sk->sk_prot);
+ 
+ 	if (prot != &unix_dgram_proto)
+@@ -3199,7 +3199,7 @@ static int unix_stream_recvmsg(struct socket *sock, struct msghdr *msg,
+ 		.flags = flags
+ 	};
+ 
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ 	struct sock *sk = sock->sk;
+ 	const struct proto *prot = READ_ONCE(sk->sk_prot);
+ 
+@@ -3647,7 +3647,7 @@ static const struct seq_operations unix_seq_ops = {
+ 	.show   = unix_seq_show,
+ };
+ 
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ struct bpf_unix_iter_state {
+ 	struct seq_net_private p;
+ 	unsigned int cur_sk;
+@@ -4676,7 +4676,7 @@ static struct pernet_operations unix_net_ops = {
+ 	.exit = unix_net_exit,
+ };
+ 
+-#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_PROC_FS)
++#if defined(CONFIG_NET_SOCK_MSG) && defined(CONFIG_PROC_FS)
+ DEFINE_BPF_ITER_FUNC(unix, struct bpf_iter_meta *meta,
+ 		     struct unix_sock *unix_sk, uid_t uid)
+ 
+@@ -4779,7 +4779,7 @@ static int __init af_unix_init(void)
+ 	register_pernet_subsys(&unix_net_ops);
+ 	unix_bpf_build_proto();
+ 
+-#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_PROC_FS)
++#if defined(CONFIG_NET_SOCK_MSG) && defined(CONFIG_PROC_FS)
+ 	bpf_iter_register();
+ #endif
+ 
+--- a/net/unix/af_unix.h
++++ b/net/unix/af_unix.h
+@@ -62,7 +62,7 @@ static inline void unix_sysctl_unregister(struct net *net)
+ int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size, int flags);
+ int __unix_stream_recvmsg(struct sock *sk, struct msghdr *msg, size_t size, int flags);
+ 
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ extern struct proto unix_dgram_proto;
+ extern struct proto unix_stream_proto;
+ 
+--- a/net/vmw_vsock/Makefile
++++ b/net/vmw_vsock/Makefile
+@@ -8,7 +8,9 @@ obj-$(CONFIG_HYPERV_VSOCKETS) += hv_sock.o
+ obj-$(CONFIG_VSOCKETS_LOOPBACK) += vsock_loopback.o
+ 
+ vsock-y += af_vsock.o af_vsock_tap.o vsock_addr.o
++ifeq ($(CONFIG_INET),y)
+ vsock-$(CONFIG_BPF_SYSCALL) += vsock_bpf.o
++endif
+ 
+ vsock_diag-y += diag.o
+ 
+--- a/net/vmw_vsock/af_vsock.c
++++ b/net/vmw_vsock/af_vsock.c
+@@ -186,7 +186,7 @@ struct proto vsock_proto = {
+ 	.owner = THIS_MODULE,
+ 	.obj_size = sizeof(struct vsock_sock),
+ 	.close = vsock_close,
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ 	.psock_update_sk_prot = vsock_bpf_update_proto,
+ #endif
+ };
+@@ -1540,7 +1540,7 @@ int __vsock_dgram_recvmsg(struct socket *sock, struct msghdr *msg,
+ int vsock_dgram_recvmsg(struct socket *sock, struct msghdr *msg,
+ 			size_t len, int flags)
+ {
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ 	struct sock *sk = sock->sk;
+ 	const struct proto *prot;
+ 
+@@ -2603,7 +2603,7 @@ int
+ vsock_connectible_recvmsg(struct socket *sock, struct msghdr *msg, size_t len,
+ 			  int flags)
+ {
+-#ifdef CONFIG_BPF_SYSCALL
++#ifdef CONFIG_NET_SOCK_MSG
+ 	struct sock *sk = sock->sk;
+ 	const struct proto *prot;

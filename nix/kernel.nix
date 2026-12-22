@@ -60,6 +60,7 @@ let
       ./patches/kernel-vsock-shared-rx-ring.patch
       ./patches/kernel-unix-inet.patch
       ./patches/kernel-x86-optional-perf.patch
+      ./patches/kernel-no-netdev.patch
     ];
   };
 

@@ -55,8 +55,10 @@ func run() error {
 	}
 	defer pulls.Close()
 	go serveConnect(pulls, pullEndpoint)
-	if err := r.serveContainers(ctx, loaded.namespaces); err != nil {
-		return err
+	for _, n := range loaded.namespaces {
+		if err := n.serve(ctx, r); err != nil {
+			return err
+		}
 	}
 	cvm, err := listenUnix("unix", boot.EgressSocket)
 	if err != nil {

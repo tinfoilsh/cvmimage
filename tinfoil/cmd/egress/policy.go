@@ -95,8 +95,7 @@ func pullEndpoint(target string) bool {
 }
 
 type policy struct {
-	// namespaces holds each container with egress, by its address.
-	namespaces map[netip.Addr]*namespace
+	namespaces []*namespace
 	inboundTCP map[int]netip.AddrPort
 	// authenticated holds every host an allowlist reaches over TLS.
 	authenticated []string
@@ -111,7 +110,7 @@ func dialContainer(target netip.AddrPort) (net.Conn, error) {
 }
 
 func loadPolicy() (*policy, error) {
-	result := &policy{namespaces: map[netip.Addr]*namespace{}, inboundTCP: map[int]netip.AddrPort{}}
+	result := &policy{inboundTCP: map[int]netip.AddrPort{}}
 	_, debug, err := measuredConfig()
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
@@ -158,7 +157,7 @@ func loadPolicy() (*policy, error) {
 					}
 				}
 			}
-			result.namespaces[link.Address] = n
+			result.namespaces = append(result.namespaces, n)
 		}
 		mappings, err := runtimeconfig.ParsePorts(container.Ports)
 		if err != nil {

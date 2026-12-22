@@ -13,14 +13,10 @@ var noResolver = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
 
 // namespaceSettings are what the kernel takes a container's address, peers and way out of the CVM from.
 func namespaceSettings(link runtimeconfig.Link) map[string]string {
-	relay := containernet.NoRelay
-	if link.Egress != "closed" {
-		relay = containernet.RelayPort
-	}
 	return map[string]string{
 		containernet.AddressSysctl:  link.Address.String(),
 		containernet.NetworksSysctl: strconv.FormatUint(uint64(link.Networks), 10),
-		containernet.RelaySysctl:    strconv.Itoa(relay),
+		containernet.RelaySysctl:    strconv.Itoa(int(link.Relay)),
 	}
 }
 

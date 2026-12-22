@@ -23,10 +23,10 @@ func TestLinks(t *testing.T) {
 	}
 	prefix, addr := netip.MustParsePrefix, netip.MustParseAddr
 	want := map[string]Link{
-		"api":     {Address: addr("172.16.0.2"), Networks: 3, Network: "web", Egress: "open"},
+		"api":     {Address: addr("172.16.0.2"), Networks: 3, Network: "web", Egress: "open", Relay: 1},
 		"worker":  {Address: addr("172.16.0.3"), Networks: 1, Egress: "closed"},
 		"offline": {Address: addr("172.16.0.4"), Egress: "closed"},
-		"sandbox": {Address: addr("172.16.0.5"), Networks: 2, Network: "web", Egress: "open"},
+		"sandbox": {Address: addr("172.16.0.5"), Networks: 2, Network: "web", Egress: "open", Relay: 4},
 	}
 	got, err := Links(config)
 	if err != nil || !reflect.DeepEqual(got, want) {

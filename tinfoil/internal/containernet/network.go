@@ -32,7 +32,7 @@ const (
 	NetworksSysctl = "net.unix.inet_networks"
 	RelaySysctl    = "net.unix.inet_relay"
 
-	// RelayPort is where the relay, in the CVM's own namespace, takes what containers send outside the CVM.
+	// RelayPort is the first of the ports, one per container, where the relay in the CVM's own namespace takes what containers send outside the CVM.
 	RelayPort = 1
 	// NoRelay is the RelaySysctl of a namespace that reaches nothing outside the CVM.
 	NoRelay = 0

@@ -99,10 +99,10 @@ func transparent(_, _ string, conn syscall.RawConn) error {
 	return err
 }
 
-// serveContainers relays what the containers of namespaces, by address, send outside the CVM. The kernel says which container each stream and datagram is from.
-func (r *relay) serveContainers(ctx context.Context, namespaces map[netip.Addr]*namespace) error {
+// serve relays what n's container sends outside the CVM, on the port the kernel sends that container's to. A socket of its own keeps another container's datagrams from crowding its queue.
+func (n *namespace) serve(ctx context.Context, r *relay) error {
 	config := net.ListenConfig{Control: transparent}
-	address := net.JoinHostPort("", strconv.Itoa(containernet.RelayPort))
+	address := net.JoinHostPort("", strconv.Itoa(int(n.link.Relay)))
 	streams, err := config.Listen(ctx, "tcp4", address)
 	if err != nil {
 		return err
@@ -111,14 +111,15 @@ func (r *relay) serveContainers(ctx context.Context, namespaces map[netip.Addr]*
 	if err != nil {
 		return err
 	}
+	log.Printf("%s: relaying %s egress", n.name, n.link.Egress)
 	go accept(streams, func(conn net.Conn) {
-		if n := namespaces[addrPort(conn.RemoteAddr()).Addr()]; n != nil {
+		if addrPort(conn.RemoteAddr()).Addr() == n.link.Address {
 			n.stream(r, conn.(*net.TCPConn))
 		} else {
 			refuse(conn, unix.ENETUNREACH)
 		}
 	})
-	go serveDatagrams(datagrams.(*net.UDPConn), namespaces)
+	go n.serveDatagrams(datagrams.(*net.UDPConn))
 	return nil
 }
 
@@ -203,17 +204,16 @@ func (r *relay) intercept(ctx context.Context, name string, conn, raw net.Conn, 
 	containernet.Splice(server, upstream)
 }
 
-// serveDatagrams relays every container's UDP sockets. Each datagram comes behind the address it is for, and each destination a socket may reach gets a host channel of its own.
-func serveDatagrams(containers *net.UDPConn, namespaces map[netip.Addr]*namespace) {
+// serveDatagrams relays the container's UDP sockets. Each datagram comes behind the address it is for, and each destination a socket may reach gets a host channel of its own.
+func (n *namespace) serveDatagrams(containers *net.UDPConn) {
 	message := make([]byte, containernet.DatagramHeader+containernet.MaxDatagram)
 	for {
 		size, from, err := containers.ReadFromUDPAddrPort(message)
 		if err != nil {
-			log.Printf("container datagrams: %v", err)
+			log.Printf("%s: datagrams: %v", n.name, err)
 			return
 		}
-		n := namespaces[from.Addr().Unmap()]
-		if n == nil || size < containernet.DatagramHeader {
+		if from.Addr().Unmap() != n.link.Address || size < containernet.DatagramHeader {
 			continue
 		}
 		key := session{container: from, remote: [containernet.DatagramHeader]byte(message)}

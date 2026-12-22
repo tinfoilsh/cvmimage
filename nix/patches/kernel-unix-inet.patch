@@ -22,8 +22,9 @@ the relay, when the caller's namespace has one: the socket in the initial
 namespace that was bound to the relay's port after IP_TRANSPARENT was set on
 it, which takes CAP_NET_RAW or CAP_NET_ADMIN and the initial namespace. A stream the relay
 accepts has the address that was connected to as its local address and the
-caller's as its peer, and the caller's connect returns once the relay has
-written one byte, zero or the errno. A datagram reaches the relay behind the
+caller's as its peer. The first byte the relay writes to it is not data but
+the answer to the caller's connect, zero or the errno; until then a
+non-blocking connect has returned EINPROGRESS and its socket is not writable. A datagram reaches the relay behind the
 six bytes of the address and port it was sent to, and one the relay sends
 starts with the six bytes of its source. Every other datagram comes from the
 address of its sender's socket or, without one, of its sender's namespace,
@@ -35,8 +36,9 @@ SO_DOMAIN and SO_PROTOCOL answer for the family and protocol such a socket
 stands for; options of the IP, TCP and UDP levels are otherwise taken and
 have no effect.
 
-Not done: AF_INET6; EINPROGRESS for a non-blocking connect, which waits
-instead; a lock for the addresses a stream socket keeps.
+Not done: AF_INET6; EINPROGRESS from a listener whose queue is full, which a
+non-blocking connect waits for as a blocking one does; a lock for the
+addresses a stream socket keeps.
 
 --- a/include/net/af_unix.h
 +++ b/include/net/af_unix.h
@@ -254,7 +256,7 @@ instead; a lock for the addresses a stream socket keeps.
  	if (msg->msg_name) {
  		unix_copy_addr(msg, skb->sk);
  
-@@ -3807,6 +3851,724 @@
+@@ -3807,6 +3851,759 @@
  	.owner	= THIS_MODULE,
  };
  
@@ -438,28 +440,42 @@ instead; a lock for the addresses a stream socket keeps.
 +	return err == -EAGAIN ? -ETIMEDOUT : err;
 +}
 +
-+/* The relay answers one byte once it has reached an address or has not: zero, or the error of the connect. */
-+static int unix_inet_answer(struct socket *sock)
++static void unix_inet_answered(struct sock *sk, u8 answer)
 +{
-+	struct unix_sock *u = unix_sk(sock->sk);
-+	struct msghdr msg = {};
-+	struct kvec vec;
-+	u8 answer;
-+	int err;
++	unix_state_lock(sk);
++	if (unix_sk(sk)->inet_asking) {
++		WRITE_ONCE(unix_sk(sk)->inet_asking, false);
++		WRITE_ONCE(sk->sk_err, answer);
++	}
++	unix_state_unlock(sk);
++	sk->sk_state_change(sk);
++}
 +
-+	vec.iov_base = &answer;
-+	vec.iov_len = sizeof(answer);
-+	err = kernel_recvmsg(sock, &msg, &vec, 1, sizeof(answer), 0);
-+	if (err == -ERESTARTSYS || err == -EINTR)
-+		return err;
++/* A relay that closes a connection it has not answered refuses it. */
++static bool unix_inet_asking(struct sock *sk)
++{
++	if (!READ_ONCE(unix_sk(sk)->inet_asking))
++		return false;
++	if (READ_ONCE(sk->sk_shutdown) != SHUTDOWN_MASK)
++		return true;
++	unix_inet_answered(sk, ECONNREFUSED);
++	return false;
++}
 +
-+	u->inet_asking = false;
-+	if (err == sizeof(answer) && !answer)
-+		return 0;
-+	unix_shutdown(sock, SHUT_RDWR);
-+	if (err == sizeof(answer))
-+		return -(int)answer;
-+	return err == -EAGAIN ? -ETIMEDOUT : -ECONNREFUSED;
++/* The relay's first byte to a connection is its answer: zero, or the error of the connect. */
++static int unix_inet_answer(struct socket *sock, int flags, int pending)
++{
++	struct sock *sk = sock->sk;
++	long timeo = sock_sndtimeo(sk, flags & O_NONBLOCK);
++
++	if (timeo && wait_event_interruptible_timeout(*sk_sleep(sk),
++						      !unix_inet_asking(sk),
++						      timeo) < 0)
++		return sock_intr_errno(timeo);
++	if (unix_inet_asking(sk))
++		return pending;
++	sock->state = SS_CONNECTED;
++	return sock_error(sk);
 +}
 +
 +static int unix_inet_stream_connect(struct socket *sock,
@@ -481,8 +497,8 @@ instead; a lock for the addresses a stream socket keeps.
 +		return -EINVAL;
 +	if (sin->sin_family != AF_INET)
 +		return -EAFNOSUPPORT;
-+	if (u->inet_asking)
-+		return unix_inet_answer(sock);
++	if (sock->state == SS_CONNECTING)
++		return unix_inet_answer(sock, flags, -EALREADY);
 +
 +	to.addr = sin->sin_addr.s_addr ?: htonl(INADDR_LOOPBACK);
 +	to.port = sin->sin_port;
@@ -500,6 +516,7 @@ instead; a lock for the addresses a stream socket keeps.
 +			u->inet_port[0] = unix_inet_ephemeral();
 +		u->inet_addr[1] = to.addr;
 +		u->inet_port[1] = to.port;
++		WRITE_ONCE(u->inet_asking, relayed);
 +	}
 +
 +	err = unix_inet_connect(net, sock, &sun, len, flags);
@@ -512,10 +529,11 @@ instead; a lock for the addresses a stream socket keeps.
 +	if (relayed && err == -ECONNREFUSED)
 +		err = -ENETUNREACH;
 +	if (relayed && !err) {
-+		u->inet_asking = true;
-+		err = unix_inet_answer(sock);
++		sock->state = SS_CONNECTING;
++		err = unix_inet_answer(sock, flags, -EINPROGRESS);
 +	}
-+	if (err && !u->inet_asking) {
++	if (err && sock->state != SS_CONNECTING) {
++		WRITE_ONCE(u->inet_asking, false);
 +		memcpy(u->inet_addr, addr, sizeof(addr));
 +		memcpy(u->inet_port, port, sizeof(port));
 +	}
@@ -620,6 +638,15 @@ instead; a lock for the addresses a stream socket keeps.
 +static int unix_inet_stream_sendmsg(struct socket *sock, struct msghdr *msg,
 +				    size_t len)
 +{
++	struct sock *peer = unix_peer(sock->sk);
++	u8 answer;
++
++	if (peer && len && READ_ONCE(unix_sk(peer)->inet_asking)) {
++		if (!copy_from_iter_full(&answer, sizeof(answer), &msg->msg_iter))
++			return -EFAULT;
++		unix_inet_answered(peer, answer);
++		return sizeof(answer);
++	}
 +	msg->msg_namelen = 0;
 +	return unix_stream_sendmsg(sock, msg, len);
 +}
@@ -629,6 +656,16 @@ instead; a lock for the addresses a stream socket keeps.
 +{
 +	msg->msg_name = NULL;
 +	return unix_stream_recvmsg(sock, msg, size, flags);
++}
++
++static __poll_t unix_inet_poll(struct file *file, struct socket *sock,
++			       poll_table *wait)
++{
++	__poll_t mask = unix_poll(file, sock, wait);
++
++	if (unix_inet_asking(sock->sk))
++		mask &= ~(EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND);
++	return mask;
 +}
 +
 +static int unix_inet_autobind(struct socket *sock)
@@ -898,7 +935,7 @@ instead; a lock for the addresses a stream socket keeps.
 +	.socketpair =	sock_no_socketpair,
 +	.accept =	unix_inet_accept,
 +	.getname =	unix_inet_getname,
-+	.poll =		unix_poll,
++	.poll =		unix_inet_poll,
 +	.ioctl =	unix_ioctl,
 +	.listen =	unix_listen,
 +	.shutdown =	unix_shutdown,
@@ -979,7 +1016,7 @@ instead; a lock for the addresses a stream socket keeps.
  
  static int __net_init unix_net_init(struct net *net)
  {
-@@ -3961,6 +4723,9 @@
+@@ -3961,6 +4758,9 @@
  	}
  
  	sock_register(&unix_family_ops);

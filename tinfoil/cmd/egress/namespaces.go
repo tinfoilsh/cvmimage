@@ -128,7 +128,7 @@ func addrPort(address net.Addr) netip.AddrPort {
 	return netip.AddrPortFrom(full.Addr().Unmap(), full.Port())
 }
 
-// stream relays one TCP stream to the address its container connected to, which the kernel gives as the stream's own. The container's connect returns only once that is reached.
+// stream relays one TCP stream to the address its container connected to, which the kernel gives as the stream's own. The container's connect succeeds only once that is reached.
 func (n *namespace) stream(r *relay, conn *net.TCPConn) {
 	destination := addrPort(conn.LocalAddr())
 	ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)

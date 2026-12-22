@@ -38,7 +38,8 @@ have no effect, but for UDP_SEGMENT, which is refused: a program that has it
 sends several datagrams as one.
 
 Not done: AF_INET6; EINPROGRESS from a listener whose queue is full, which a
-non-blocking connect waits for as a blocking one does; a lock for the
+non-blocking connect waits for as a blocking one does; a second connect of a
+stream socket the relay has refused, which returns EISCONN; a lock for the
 addresses a stream socket keeps.
 
 --- a/include/net/af_unix.h
@@ -258,7 +259,7 @@ addresses a stream socket keeps.
  	if (msg->msg_name) {
  		unix_copy_addr(msg, skb->sk);
  
-@@ -3807,6 +3852,762 @@
+@@ -3807,6 +3852,766 @@
  	.owner	= THIS_MODULE,
  };
  
@@ -448,6 +449,8 @@ addresses a stream socket keeps.
 +	if (unix_sk(sk)->inet_asking) {
 +		WRITE_ONCE(unix_sk(sk)->inet_asking, false);
 +		WRITE_ONCE(sk->sk_err, answer);
++		if (answer)
++			WRITE_ONCE(sk->sk_shutdown, SHUTDOWN_MASK);
 +	}
 +	unix_state_unlock(sk);
 +	sk->sk_state_change(sk);
@@ -477,6 +480,8 @@ addresses a stream socket keeps.
 +	if (unix_inet_asking(sk))
 +		return pending;
 +	sock->state = SS_CONNECTED;
++	if (READ_ONCE(sk->sk_shutdown) == SHUTDOWN_MASK)
++		return sock_error(sk) ?: -ECONNABORTED;
 +	return sock_error(sk);
 +}
 +
@@ -1021,7 +1026,7 @@ addresses a stream socket keeps.
  
  static int __net_init unix_net_init(struct net *net)
  {
-@@ -3961,6 +4762,9 @@
+@@ -3961,6 +4766,9 @@
  	}
  
  	sock_register(&unix_family_ops);

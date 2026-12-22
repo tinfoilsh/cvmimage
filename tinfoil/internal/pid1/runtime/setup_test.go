@@ -192,7 +192,6 @@ func TestSysctlPolicyHardensPinnedKernelInterfaces(t *testing.T) {
 		"kernel/oops_limit":                "1",
 		"kernel/panic_on_oops":             "1",
 		"kernel/panic_on_warn":             "0",
-		"kernel/perf_event_paranoid":       "4",
 		"kernel/unprivileged_bpf_disabled": "1",
 		"kernel/unprivileged_userns_clone": "0",
 		"kernel/warn_limit":                "10",

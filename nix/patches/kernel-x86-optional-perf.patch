@@ -1,0 +1,133 @@
+Let x86 build without perf events.
+
+x86 selects PERF_EVENTS, so a guest that has no use for performance counters
+still carries the perf core and every PMU driver. Without the select the
+option is off by default and nothing here turns it on. Hardware breakpoints
+are perf events on x86: without them ptrace reads the debug registers as zero
+and refuses to write them, so a debugger falls back to software breakpoints
+and single-stepping, which are not affected.
+
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -245,7 +245,7 @@ config X86
+ 	select HAVE_FUNCTION_GRAPH_TRACER	if X86_32 || (X86_64 && DYNAMIC_FTRACE)
+ 	select HAVE_FUNCTION_TRACER
+ 	select HAVE_GCC_PLUGINS
+-	select HAVE_HW_BREAKPOINT
++	select HAVE_HW_BREAKPOINT		if PERF_EVENTS
+ 	select HAVE_IOREMAP_PROT
+ 	select HAVE_IRQ_EXIT_ON_IRQ_STACK	if X86_64
+ 	select HAVE_IRQ_TIME_ACCOUNTING
+@@ -315,7 +315,6 @@ config X86
+ 	select NUMA_MEMBLKS			if NUMA
+ 	select PCI_DOMAINS			if PCI
+ 	select PCI_LOCKLESS_CONFIG		if PCI
+-	select PERF_EVENTS
+ 	select RTC_LIB
+ 	select RTC_MC146818_LIB
+ 	select SPARSE_IRQ
+--- a/arch/x86/include/asm/debugreg.h
++++ b/arch/x86/include/asm/debugreg.h
+@@ -120,7 +120,8 @@ static inline void hw_breakpoint_disable(void)
+ 
+ static __always_inline bool hw_breakpoint_active(void)
+ {
+-	return __this_cpu_read(cpu_dr7) & DR_GLOBAL_ENABLE_MASK;
++	return IS_ENABLED(CONFIG_HAVE_HW_BREAKPOINT) &&
++	       __this_cpu_read(cpu_dr7) & DR_GLOBAL_ENABLE_MASK;
+ }
+ 
+ extern void hw_breakpoint_restore(void);
+--- a/arch/x86/include/asm/perf_event.h
++++ b/arch/x86/include/asm/perf_event.h
+@@ -772,7 +772,7 @@ extern void perf_put_guest_lvtpc(void);
+ #if defined(CONFIG_PERF_EVENTS) && defined(CONFIG_CPU_SUP_INTEL)
+ extern struct perf_guest_switch_msr *perf_guest_get_msrs(int *nr, void *data);
+ extern void x86_perf_get_lbr(struct x86_pmu_lbr *lbr);
+-#else
++#elif defined(CONFIG_PERF_EVENTS)
+ struct perf_guest_switch_msr *perf_guest_get_msrs(int *nr, void *data);
+ static inline void x86_perf_get_lbr(struct x86_pmu_lbr *lbr)
+ {
+--- a/arch/x86/include/asm/traps.h
++++ b/arch/x86/include/asm/traps.h
+@@ -42,6 +42,7 @@ void math_emulate(struct math_emu_info *);
+ bool fault_in_kernel_space(unsigned long address);
+ 
+ #ifdef CONFIG_VMAP_STACK
++struct stack_info;
+ void __noreturn handle_stack_overflow(struct pt_regs *regs,
+ 				      unsigned long fault_address,
+ 				      struct stack_info *info);
+--- a/arch/x86/kernel/Makefile
++++ b/arch/x86/kernel/Makefile
+@@ -83,7 +83,8 @@ obj-$(CONFIG_X86_ESPFIX64)	+= espfix_64.o
+ obj-$(CONFIG_SYSFS)	+= ksysfs.o
+ obj-y			+= bootflag.o e820.o
+ obj-y			+= pci-dma.o quirks.o kdebugfs.o
+-obj-y			+= alternative.o i8253.o hw_breakpoint.o
++obj-y			+= alternative.o i8253.o
++obj-$(CONFIG_HAVE_HW_BREAKPOINT)	+= hw_breakpoint.o
+ obj-y			+= tsc.o tsc_msr.o io_delay.o rtc.o
+ obj-y			+= resource.o
+ obj-y			+= irqflags.o
+--- a/arch/x86/kernel/alternative.c
++++ b/arch/x86/kernel/alternative.c
+@@ -7,6 +7,7 @@
+ #include <linux/memory.h>
+ #include <linux/execmem.h>
+ #include <linux/cleanup.h>
++#include <linux/kdebug.h>
+ #include <linux/kgdb.h>
+ #include <linux/mmap_lock.h>
+ 
+--- a/arch/x86/kernel/ptrace.c
++++ b/arch/x86/kernel/ptrace.c
+@@ -468,6 +468,7 @@ static int genregs_set(struct task_struct *target,
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_HAVE_HW_BREAKPOINT
+ static void ptrace_triggered(struct perf_event *bp,
+ 			     struct perf_sample_data *data,
+ 			     struct pt_regs *regs)
+@@ -685,6 +686,18 @@ static int ptrace_set_debugreg(struct task_struct *tsk, int n,
+ 	}
+ 	return rc;
+ }
++#else
++static unsigned long ptrace_get_debugreg(struct task_struct *tsk, int n)
++{
++	return 0;
++}
++
++static int ptrace_set_debugreg(struct task_struct *tsk, int n,
++			       unsigned long val)
++{
++	return -EIO;
++}
++#endif
+ 
+ /*
+  * These access the current or another (stopped) task's io permission
+--- a/arch/x86/mm/cpu_entry_area.c
++++ b/arch/x86/mm/cpu_entry_area.c
+@@ -108,7 +108,8 @@ static void __init percpu_setup_debug_store(unsigned int cpu)
+ 	unsigned int npages;
+ 	void *cea;
+ 
+-	if (boot_cpu_data.x86_vendor != X86_VENDOR_INTEL)
++	if (!IS_ENABLED(CONFIG_PERF_EVENTS) ||
++	    boot_cpu_data.x86_vendor != X86_VENDOR_INTEL)
+ 		return;
+ 
+ 	cea = &get_cpu_entry_area(cpu)->cpu_debug_store;
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -33,6 +33,7 @@
+ #include <asm/kvm_para.h>		/* kvm_handle_async_pf		*/
+ #include <asm/vdso.h>			/* fixup_vdso_exception()	*/
+ #include <asm/irq_stack.h>
++#include <asm/stacktrace.h>
+ #include <asm/fred.h>
+ #include <asm/sev.h>			/* snp_dump_hva_rmpentry()	*/

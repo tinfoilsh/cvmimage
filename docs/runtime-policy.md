@@ -182,9 +182,10 @@ address in `198.18.0.0/15`, and no resolver answers. The kernel hands
 each stream or datagram for an address that is neither a loopback one nor a
 reachable container's to the relay, with the container's address and the
 destination; the relay refuses any destination not listed.
-A `connect` to such an address succeeds once the relay has reached it and
+A TCP `connect` to such an address succeeds once the relay has reached it and
 fails once the relay has refused it; on a non-blocking socket it returns
-`EINPROGRESS` until then.
+`EINPROGRESS` until then. A UDP `connect` only sets where the socket's
+datagrams go, and the relay takes each datagram on its own.
 For a bare host or `tls://host:port` entry, the relay makes the TLS 1.3
 connection itself, verifies the host's certificate against the image's roots,
 and answers the container with a certificate from a CA it creates when it

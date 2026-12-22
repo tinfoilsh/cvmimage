@@ -79,7 +79,10 @@ sockets or the host filesystem. Its container rootfs
 defaults to writable (`read_only: true` can still be requested). This is
 administration of the **whole CVM**, including its workloads, secrets, and guest
 firewall, not a stronger form of isolated container root. Kernel module loading
-remains locked, and the verified CVM root disk is not made writable.
+remains locked, and the verified CVM root disk is not made writable. The kernel
+is built without io_uring and performance counters, so `io_uring_setup` and
+`perf_event_open` fail here too; Docker's seccomp profile already refuses
+io_uring to every other container.
 
 An administrator container also gets the CVM's lifecycle socket at
 `/run/tinfoil/lifecycle/lifecycle.sock`. One `SOCK_SEQPACKET` datagram holding

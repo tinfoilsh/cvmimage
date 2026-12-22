@@ -168,16 +168,19 @@ Every container has a placeholder container, `<name>.netns`, that runs
 `tinfoil-netns` with `CAP_SYS_PTRACE` as its only capability. An ordinary
 container shares the placeholder's network and PID namespaces, and its seccomp
 profile, otherwise Docker's default, hands its IPv4 socket calls to the
-placeholder, which carries them out on Unix sockets: a port the container
-listens on is a socket file in a directory of the placeholder's. IPv6 sockets
-are refused and UDP reaches only destinations outside the CVM. A `cvm_admin`
+placeholder, which carries them out on Unix sockets: a TCP port the container
+listens on, or a UDP port it binds, is a socket file in a directory of the
+placeholder's. IPv6 sockets are refused. A `cvm_admin`
 container, which Docker runs without a seccomp profile, shares both namespaces
 too, and its command hands its socket calls to the placeholder itself. Each
 container has
 an address and a portal address from a fixed `/30` in `172.16.0.0/16`, as
 names only: its hostname is its name, the hosts file gives its own and its
 peers' addresses, and it sees its peers, the shim and the relay connect from
-its portal address. A container reaches the
+its portal address. A datagram comes from its sender's own address, as the
+sender's placeholder states it: a placeholder drops one from another that
+claims its own container's addresses or one outside `172.16.0.0/12`.
+A container reaches the
 containers it shares a declared network with because their listener
 directories, and no others, are mounted read-only into its placeholder. The
 shim and the relay connect to a container's listener socket directly.

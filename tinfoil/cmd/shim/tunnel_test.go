@@ -41,7 +41,7 @@ func TestPublishedPortsReadsJSONConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if want := map[string]portal{"2300": portalTo(links, "app", 25565), "2301": portalTo(links, "app", 8080)}; !maps.Equal(targets, want) || !links["app"].Address.IsValid() {
+	if want := map[string]portal{"2300": {address: "172.16.0.2", port: 25565}, "2301": {address: "172.16.0.2", port: 8080}}; !maps.Equal(targets, want) || !links["app"].Address.IsValid() {
 		t.Fatalf("targets = %v, links = %v", targets, links)
 	}
 	if _, _, err := publishedPorts(writeRuntimeConfig(t, configtest.Workload)); err == nil {

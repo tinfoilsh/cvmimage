@@ -168,8 +168,8 @@ func (c *call) valid() bool {
 // interrupted says that a signal waits for the caller, which a filter such as Filter's keeps from it until the call is answered. A signal for the whole process counts for its first thread alone: that is the one the kernel has take it, and any other would be given the answer of an interrupted call with no signal to make it one.
 func (c *call) interrupted() bool {
 	status, _ := os.ReadFile(filepath.Join(procPath, strconv.Itoa(int(c.pid)), statusFile))
-	var own, shared, blocked uint64
-	var first bool
+	var own, shared, blocked, caught uint64
+	var first, alone bool
 	for line := range strings.Lines(string(status)) {
 		name, value, _ := strings.Cut(line, ":")
 		value = strings.TrimSpace(value)
@@ -177,6 +177,10 @@ func (c *call) interrupted() bool {
 		switch name {
 		case "Tgid":
 			first = value == strconv.Itoa(int(c.pid))
+		case "Threads":
+			alone = value == "1"
+		case "SigCgt":
+			caught = mask
 		case "SigPnd":
 			own = mask
 		case "ShdPnd":
@@ -188,6 +192,7 @@ func (c *call) interrupted() bool {
 	if first {
 		own |= shared
 	}
+	c.patient = !first || alone || caught == 0
 	return own&^blocked != 0
 }
 

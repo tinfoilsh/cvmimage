@@ -22,8 +22,9 @@ const (
 	freshLimit = 1 << 14
 	// controlRoom is room for the descriptor of a datagram's source, beside whatever else the caller has its socket attach to what it receives.
 	controlRoom = 256
-	// slice is how long a waiting call goes without checking that its caller is still in it.
+	// slice is how long a waiting call goes without checking that its caller is still in it, and glance how long until its caller is known to be patient.
 	slice      = 100 * time.Millisecond
+	glance     = 10 * time.Millisecond
 	stashLimit = 5 * time.Second
 	// maxDatagram is the largest payload a UDP datagram carries over IPv4.
 	maxDatagram = 65507
@@ -143,6 +144,8 @@ type call struct {
 	s        *Supervisor
 	listener int
 	wait     bool
+	// patient is for any caller but the first of several threads in a process that handles signals: until that one is answered, another thread may take the signal the kernel has it take, and those that follow.
+	patient bool
 	notification
 }
 
@@ -221,6 +224,13 @@ func (c *call) did() {
 	})
 }
 
+func (c *call) patience() time.Duration {
+	if c.patient {
+		return slice
+	}
+	return glance
+}
+
 func (c *call) ready(fd int) error {
 	var deadline time.Time
 	if limit, err := unix.GetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO); err == nil && limit.Nano() > 0 {
@@ -228,7 +238,7 @@ func (c *call) ready(fd int) error {
 	}
 	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	for {
-		wait := slice
+		wait := c.patience()
 		if !deadline.IsZero() {
 			wait = max(0, min(wait, time.Until(deadline)))
 		}
@@ -285,7 +295,7 @@ func (c *call) turn(fd int) (func(), error) {
 		select {
 		case t.held <- struct{}{}:
 			return done, nil
-		case <-time.After(slice):
+		case <-time.After(c.patience()):
 			if !c.valid() {
 				leave()
 				return nil, errDone

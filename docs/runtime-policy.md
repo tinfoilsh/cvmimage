@@ -167,7 +167,8 @@ the kernel takes three settings of that namespace, which only the CVM's own
 root writes: its address, from `172.16.0.0/16`; the declared networks it is
 on; and whether it has a relay. Its hostname is its name, and the hosts file
 gives its own and its peers' addresses. A socket binds to its namespace's
-address or a loopback one and no other, and whoever takes a connection or a
+address, to a loopback one or to none in particular, and to no other, and
+whoever takes a connection or a
 datagram sees the address of the namespace it came from, which the kernel
 states. A container reaches the containers it shares a declared network with
 and no others. The CVM's own services, the shim and the relay among them,
@@ -178,9 +179,9 @@ reaches nothing.
 A container whose networks are all closed reaches its peers and nothing else.
 On an `egress: allowlist` network the hosts file maps each listed host to an
 address in `198.18.0.0/15`, and no resolver answers. The kernel hands
-each stream or datagram for an address that is no reachable container's to the
-relay, with the container's address and the destination; the relay refuses any
-destination not listed.
+each stream or datagram for an address that is neither a loopback one nor a
+reachable container's to the relay, with the container's address and the
+destination; the relay refuses any destination not listed.
 A `connect` to such an address returns once the relay has reached it or
 refused it, on a non-blocking socket too.
 For a bare host or `tls://host:port` entry, the relay makes the TLS 1.3

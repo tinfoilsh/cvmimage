@@ -304,16 +304,18 @@ func createAndStartContainer(ctx context.Context, cli *client.Client, c Containe
 		return fmt.Errorf("starting network: %w", err)
 	}
 	if c.CVMAdmin {
-		// Docker gives a privileged container no seccomp profile, so its command asks the holder to serve it. Docker drops the image's command when the entrypoint is set, so both are set.
-		if containerConfig.Entrypoint == nil {
+		// Docker gives a privileged container no seccomp profile, so its command asks the holder to serve it. With an entrypoint set Docker fills in nothing from the image, so that is done here by Docker's own rule.
+		if len(containerConfig.Entrypoint) == 0 {
 			image, err := cli.ImageInspect(ctx, c.Image)
 			if err != nil {
 				return fmt.Errorf("inspecting image: %w", err)
 			}
 			if image.Config != nil {
-				containerConfig.Entrypoint = image.Config.Entrypoint
-				if containerConfig.Cmd == nil {
+				if len(containerConfig.Cmd) == 0 {
 					containerConfig.Cmd = image.Config.Cmd
+				}
+				if containerConfig.Entrypoint == nil {
+					containerConfig.Entrypoint = image.Config.Entrypoint
 				}
 			}
 		}

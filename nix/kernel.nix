@@ -68,6 +68,7 @@ let
       ./patches/kernel-unix-inet6.patch
       ./patches/kernel-net-view.patch
       ./patches/kernel-net-proc.patch
+      ./patches/kernel-net-sysctl.patch
     ];
   };
 

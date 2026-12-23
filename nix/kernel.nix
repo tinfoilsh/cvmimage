@@ -61,6 +61,7 @@ let
       ./patches/kernel-unix-inet.patch
       ./patches/kernel-x86-optional-perf.patch
       ./patches/kernel-no-netdev.patch
+      ./patches/kernel-unix-inet-options.patch
     ];
   };
 

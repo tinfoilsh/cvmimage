@@ -1,0 +1,912 @@
+Keep the IP, TCP and UDP options of the AF_INET sockets that af_unix
+serves, give back what Linux gives, and carry UDP's control messages.
+
+A socket keeps the options of its protocols that Linux has, as Linux keeps
+them: from the value Linux starts each at and within the range it takes, with
+Linux's rules for a value, which IP_TOS, TCP_MAXSEG, TCP_LINGER2,
+TCP_DEFER_ACCEPT, TCP_WINDOW_CLAMP and the TCP_FASTOPEN options follow; an
+accepted socket has its listener's, and its bound interface. An option of
+these levels that Linux does not have, or that is not kept, is refused with
+ENOPROTOOPT, and one of the other protocol's level with EOPNOTSUPP to get and
+ENOPROTOOPT to set. IP_OPTIONS reads empty and takes only an empty value;
+IP_MTU reads 65535 on a connected socket and fails with ENOTCONN on another;
+IP_TRANSPARENT reads back; TCP_CONGESTION takes and gives "cubic" or "reno";
+TCP_CC_INFO reads empty; TCP_MAXSEG reads TCP's default MSS before a connect
+and loopback's after; TCP_INFO gives the state TCP would be in and the
+figures of a loopback connection that nothing delays or loses: its MSS, a
+path MTU of 65535, a round trip of a microsecond, an initial window of ten,
+TCP's starting thresholds, and a listener's queue; TCP_INQ adds TCP_CM_INQ
+to each read. A UDP socket holds as many datagrams as its receive buffer has
+room for, and SO_RCVBUF sizes that again.
+
+A UDP datagram carries the address it was sent to and the TTL and TOS it was
+sent with: the socket's IP_TTL and IP_TOS, or those of an IP_TTL or IP_TOS
+control message, with Linux's checks. An IP_PKTINFO control message names
+its source, which must be an address the socket could bind, and an
+interface, which must exist. A receiver that asks for them with IP_PKTINFO,
+IP_RECVTTL, IP_RECVTOS and IP_RECVORIGDSTADDR gets them, after a timestamp,
+as Linux orders them; the interface a datagram arrived at is lo when it came
+from this namespace and the interface with the namespace's address, eth0 as
+the interface ioctls name it, when it came from another.
+
+SO_BINDTODEVICE and SO_BINDTOIFINDEX take an interface the interface ioctls
+name or its index, or nothing to undo it, and changing a binding takes
+CAP_NET_RAW, as in Linux; SO_BINDTODEVICE reads the name back. A bound socket
+sends and takes only what crosses its interface: lo carries loopback
+addresses and the namespace's own, and the other interface any other. As
+with TCP, sendto with MSG_FASTOPEN connects and then sends, says only that
+it began when it may not wait, and fails with EISCONN on a connected socket.
+
+Not done: the options Linux has that are not kept (IP_HDRINCL,
+IP_ROUTER_ALERT, IP_PKTOPTIONS, IP_PASSSEC, IP_NODEFRAG, IP_CHECKSUM,
+IP_RECVFRAGSIZE, IP_RECVERR_RFC4884, IP_UNICAST_IF, IP_LOCAL_PORT_RANGE,
+IP_PROTOCOL, TCP_THIN_*, TCP_REPAIR*, TCP_TIMESTAMP, TCP_SAVE_SYN,
+TCP_SAVED_SYN, TCP_FASTOPEN_KEY, TCP_ZEROCOPY_RECEIVE, TCP_TX_DELAY,
+TCP_IS_MPTCP, the TCP_RTO and delayed-ACK bounds, TCP_ULP, UDP_SEGMENT,
+UDP_ENCAP, UDP_NO_CHECK6_*, UDPLITE_*) answer as on a Linux without them.
+IP_OPTIONS with options and IP_RETOPTS with options are refused where Linux
+sends them. The error queue stays empty, so traceroute over UDP sees no hop,
+and MSG_ZEROCOPY copies. TCP_INFO's byte and segment counters stay zero, a
+connected socket's TCP_MAXSEG is loopback's 65483 and its TCP_WINDOW_CLAMP 0,
+and an accepted socket's IP_MULTICAST_TTL is its listener's. A UDP queue
+counts each datagram at its smallest size, so it holds more small datagrams
+than Linux. A bound socket's connect or send beyond its interface fails with
+ENETUNREACH where Linux drops it, and IP_PKTINFO's interface must exist but
+does not steer the route.
+
+--- a/include/net/af_unix.h
++++ b/include/net/af_unix.h
+@@ -38,6 +38,7 @@ struct unix_inet_hdr {
+ 	__be16	port;
+ } __packed;
+ 
++#define UNIX_INET_OPTS	35
+ 
+ /* The AF_UNIX socket */
+ struct unix_sock {
+@@ -64,6 +65,7 @@ struct unix_sock {
+ 	bool			inet_chosen;
+ 	/* Pages of its memory cgroup that its receive queue holds, under that queue's lock. */
+ 	int			inet_charged;
++	int			inet_opt[UNIX_INET_OPTS];
+ #if IS_ENABLED(CONFIG_AF_UNIX_OOB)
+ 	struct sk_buff		*oob_skb;
+ #endif
+--- a/net/core/nodev.c
++++ b/net/core/nodev.c
+@@ -98,6 +98,16 @@ struct net_device *dev_get_by_napi_id(unsigned int napi_id)
+ 	return NULL;
+ }
+ 
++int netdev_get_name(struct net *net, char *name, int ifindex)
++{
++	struct ifreq ifr = { .ifr_ifindex = ifindex };
++	int err = dev_ioctl(net, SIOCGIFNAME, &ifr, NULL, NULL);
++
++	if (!err)
++		strscpy(name, ifr.ifr_name, IFNAMSIZ);
++	return err;
++}
++
+ int dev_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr,
+ 	      void __user *data, bool *need_copyout)
+ {
+--- a/net/core/sock.c
++++ b/net/core/sock.c
+@@ -724,15 +724,20 @@ out:
+ 	return ret;
+ }
+ 
++static bool sk_stands_for_inet(const struct sock *sk);
++
+ static int sock_getbindtodevice(struct sock *sk, sockptr_t optval,
+ 				sockptr_t optlen, int len)
+ {
+ 	int ret = -ENOPROTOOPT;
+-#ifdef CONFIG_NETDEVICES
++#if IS_ENABLED(CONFIG_NETDEVICES) || !IS_ENABLED(CONFIG_INET)
+ 	int bound_dev_if = READ_ONCE(sk->sk_bound_dev_if);
+ 	struct net *net = sock_net(sk);
+ 	char devname[IFNAMSIZ];
+ 
++	/* Without network devices, only an AF_INET socket that af_unix serves binds to an interface. */
++	if (!IS_ENABLED(CONFIG_NETDEVICES) && !sk_stands_for_inet(sk))
++		goto out;
+ 	if (bound_dev_if == 0) {
+ 		len = 0;
+ 		goto zero;
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -108,6 +108,7 @@
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
+ #include <net/af_unix.h>
++#include <net/inet_ecn.h>
+ #include <net/net_namespace.h>
+ #include <net/scm.h>
+ #include <net/tcp.h>
+@@ -1489,6 +1490,14 @@ static int unix_inet_queue(struct sk_buff *skb, struct sock *other);
+ static bool unix_inet_may_reach(struct sock *sk, struct sock *other,
+ 				const struct unix_inet_hdr *from);
+ static void unix_inet_from(const struct sk_buff *skb, struct msghdr *msg);
++static void unix_inet_cmsgs(struct sock *sk, const struct sk_buff *skb,
++			    struct msghdr *msg);
++static bool unix_inet_iface_ok(const struct sock *sk, __be32 addr);
++#else
++static inline bool unix_inet_iface_ok(const struct sock *sk, __be32 addr)
++{
++	return true;
++}
+ #endif
+ 
+ static int unix_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int addr_len)
+@@ -1732,7 +1741,8 @@ restart:
+ 	}
+ 
+ 	if (other->sk_state != TCP_LISTEN ||
+-	    other->sk_shutdown & RCV_SHUTDOWN || !inet != !unix_sk(other)->inet) {
++	    other->sk_shutdown & RCV_SHUTDOWN || !inet != !unix_sk(other)->inet ||
++	    (inet && !unix_inet_iface_ok(other, inet->end[0].addr))) {
+ 		err = -ECONNREFUSED;
+ 		goto out_unlock;
+ 	}
+@@ -1807,6 +1817,8 @@ restart:
+ 		u->inet_asking = inet->asking;
+ 		newu->inet_end[0] = inet->end[1];
+ 		newu->inet_end[1] = inet->end[0];
++		memcpy(newu->inet_opt, unix_sk(other)->inet_opt, sizeof(newu->inet_opt));
++		newsk->sk_bound_dev_if = READ_ONCE(other->sk_bound_dev_if);
+ 	}
+ 	RCU_INIT_POINTER(newsk->sk_wq, &newu->peer_wq);
+ 	otheru = unix_sk(other);
+@@ -2156,6 +2168,7 @@ static void unix_orphan_scm(struct sock *sk, struct sk_buff *skb)
+ 
+ static int unix_dgram_sendmsg_net(struct net *where,
+ 				  const struct unix_inet_hdr *from,
++				  const struct unix_inet_ip *ip,
+ 				  struct socket *sock, struct msghdr *msg,
+ 				  size_t len)
+ {
+@@ -2221,6 +2234,8 @@ static int unix_dgram_sendmsg_net(struct net *where,
+ 		goto out_free;
+ 	if (from)
+ 		UNIXCB(skb).inet = *from;
++	if (ip)
++		UNIXCB(skb).inet_ip = *ip;
+ 
+ 	skb_put(skb, len - data_len);
+ 	skb->data_len = data_len;
+@@ -2409,7 +2424,8 @@ out:
+ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
+ 			      size_t len)
+ {
+-	return unix_dgram_sendmsg_net(sock_net(sock->sk), NULL, sock, msg, len);
++	return unix_dgram_sendmsg_net(sock_net(sock->sk), NULL, NULL, sock, msg,
++				      len);
+ }
+ 
+ /* We use paged skbs for stream sockets, and limit occupancy to 32768
+@@ -2737,6 +2753,10 @@ int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size,
+ 
+ 	if (sock_flag(sk, SOCK_RCVTSTAMP))
+ 		__sock_recv_timestamp(msg, sk, skb);
++#if !IS_ENABLED(CONFIG_INET)
++	if (u->inet)
++		unix_inet_cmsgs(sk, skb, msg);
++#endif
+ 
+ 	memset(&scm, 0, sizeof(scm));
+ 
+@@ -4092,6 +4112,8 @@ static struct net *unix_inet_route(const struct sock *sk,
+ 	unsigned int relay = READ_ONCE(net->unx.inet_relay);
+ 
+ 	*relayed = false;
++	if (!unix_inet_iface_ok(sk, to->addr))
++		return ERR_PTR(-ENETUNREACH);
+ 	*len = unix_inet_name(sk, sun, UNIX_INET_PUBLIC, to->addr, to->port);
+ 	if (!unix_inet_source_ok(sk, from->addr))
+ 		return ERR_PTR(-ENETUNREACH);
+@@ -4336,20 +4358,246 @@ static int unix_inet_getname(struct socket *sock, struct sockaddr *uaddr,
+ 	return sizeof(*sin);
+ }
+ 
+-/* Any option of the protocols is taken and ignored unless a program acts on having it: UDP_SEGMENT sends several datagrams as one, and TCP_ULP leaves encryption to the kernel. */
+-static bool unix_inet_option(int level, int optname)
++/* The MSS of a stream over loopback: the largest IP packet less IP and TCP headers and timestamps. */
++#define UNIX_INET_MSS	(IP_MAX_MTU - sizeof(struct iphdr) - sizeof(struct tcphdr) - \
++			 TCPOLEN_TSTAMP_ALIGNED)
++
++/* The congestion controls Linux builds in, the first being where a socket starts. */
++static const char unix_inet_cc[][TCP_CA_NAME_MAX] = { "cubic", "reno" };
++
++/* Options a socket keeps and gives back: Linux's start, least and most, where no most is on or off. */
++static const struct unix_inet_opt {
++	int	level, name, start, least, most;
++} unix_inet_opts[] = {
++	{ SOL_IP, IP_TOS, 0, 0, U8_MAX },
++	{ SOL_IP, IP_TTL, IPDEFTTL, 1, MAXTTL },
++	{ SOL_IP, IP_RECVOPTS },
++	{ SOL_IP, IP_RETOPTS },
++	{ SOL_IP, IP_PKTINFO },
++	{ SOL_IP, IP_MTU_DISCOVER, IP_PMTUDISC_WANT, IP_PMTUDISC_DONT, IP_PMTUDISC_OMIT },
++	{ SOL_IP, IP_RECVERR },
++	{ SOL_IP, IP_RECVTTL },
++	{ SOL_IP, IP_RECVTOS },
++	{ SOL_IP, IP_FREEBIND },
++	{ SOL_IP, IP_RECVORIGDSTADDR },
++	{ SOL_IP, IP_MINTTL, 0, 0, MAXTTL },
++	{ SOL_IP, IP_BIND_ADDRESS_NO_PORT },
++	{ SOL_IP, IP_MULTICAST_TTL, 1, 0, MAXTTL },
++	{ SOL_IP, IP_MULTICAST_LOOP, 1 },
++	{ SOL_TCP, TCP_NODELAY },
++	{ SOL_TCP, TCP_MAXSEG, 0, 0, MAX_TCP_WINDOW },
++	{ SOL_TCP, TCP_CORK },
++	{ SOL_TCP, TCP_KEEPIDLE, TCP_KEEPALIVE_TIME / HZ, 1, MAX_TCP_KEEPIDLE },
++	{ SOL_TCP, TCP_KEEPINTVL, TCP_KEEPALIVE_INTVL / HZ, 1, MAX_TCP_KEEPINTVL },
++	{ SOL_TCP, TCP_KEEPCNT, TCP_KEEPALIVE_PROBES, 1, MAX_TCP_KEEPCNT },
++	{ SOL_TCP, TCP_SYNCNT, TCP_SYN_RETRIES, 1, MAX_TCP_SYNCNT },
++	{ SOL_TCP, TCP_LINGER2, TCP_FIN_TIMEOUT / HZ, INT_MIN, INT_MAX },
++	{ SOL_TCP, TCP_DEFER_ACCEPT, 0, INT_MIN, INT_MAX },
++	{ SOL_TCP, TCP_WINDOW_CLAMP, 0, INT_MIN, INT_MAX },
++	{ SOL_TCP, TCP_QUICKACK, 1 },
++	{ SOL_TCP, TCP_CONGESTION, 0, 0, ARRAY_SIZE(unix_inet_cc) - 1 },
++	{ SOL_TCP, TCP_USER_TIMEOUT, 0, 0, INT_MAX },
++	{ SOL_TCP, TCP_FASTOPEN, 0, 0, INT_MAX },
++	{ SOL_TCP, TCP_NOTSENT_LOWAT, 0, INT_MIN, INT_MAX },
++	{ SOL_TCP, TCP_FASTOPEN_CONNECT, 0, 0, 1 },
++	{ SOL_TCP, TCP_FASTOPEN_NO_COOKIE, 0, 0, 1 },
++	{ SOL_TCP, TCP_INQ, 0, 0, 1 },
++	{ SOL_UDP, UDP_CORK },
++	{ SOL_UDP, UDP_GRO },
++};
++static_assert(ARRAY_SIZE(unix_inet_opts) == UNIX_INET_OPTS);
++
++/* Traffic within a namespace crosses loopback, and any other the interface with the namespace's address. */
++static bool unix_inet_local(const struct sock *sk, __be32 addr)
+ {
+-	if ((level == SOL_UDP && optname == UDP_SEGMENT) ||
+-	    (level == SOL_TCP && optname == TCP_ULP))
+-		return false;
+-	return level == SOL_IP || level == SOL_TCP || level == SOL_UDP;
++	return ipv4_is_loopback(addr) || addr == unix_inet_own(sk);
++}
++
++/* The interface a datagram arrives at that carries the namespace's address. */
++#define UNIX_INET_IFNAME	"eth0"
++
++/* Whether the namespace has an interface of this index, as the interface ioctls say. */
++static bool unix_inet_ifindex_exists(struct net *net, int ifindex)
++{
++	struct ifreq ifr = { .ifr_ifindex = ifindex };
++
++	return !dev_ioctl(net, SIOCGIFNAME, &ifr, NULL, NULL);
++}
++
++/* As with SO_BINDTODEVICE, a bound socket sends and takes only what crosses its interface. */
++static bool unix_inet_iface_ok(const struct sock *sk, __be32 addr)
++{
++	int bound = READ_ONCE(sk->sk_bound_dev_if);
++
++	return !bound || (bound == LOOPBACK_IFINDEX) == unix_inet_local(sk, addr);
++}
++
++/* SO_BINDTODEVICE takes an interface the ioctls name, and SO_BINDTOIFINDEX an index; an empty name or 0 unbinds. */
++static int unix_inet_bind_iface(struct sock *sk, int optname, sockptr_t optval,
++				unsigned int optlen)
++{
++	struct ifreq ifr = {};
++	int index;
++
++	if (optname == SO_BINDTOIFINDEX) {
++		if (optlen < sizeof(index))
++			return -EINVAL;
++		if (copy_from_sockptr(&index, optval, sizeof(index)))
++			return -EFAULT;
++	} else {
++		if (copy_from_sockptr(ifr.ifr_name, optval,
++				      min_t(unsigned int, optlen, IFNAMSIZ - 1)))
++			return -EFAULT;
++		if (ifr.ifr_name[0] &&
++		    dev_ioctl(sock_net(sk), SIOCGIFINDEX, &ifr, NULL, NULL))
++			return -ENODEV;
++		index = ifr.ifr_name[0] ? ifr.ifr_ifindex : 0;
++	}
++	if (index < 0)
++		return -EINVAL;
++	if (READ_ONCE(sk->sk_bound_dev_if) &&
++	    !ns_capable(sock_net(sk)->user_ns, CAP_NET_RAW))
++		return -EPERM;
++	unix_state_lock(sk);
++	WRITE_ONCE(sk->sk_bound_dev_if, index);
++	unix_state_unlock(sk);
++	return 0;
++}
++
++/* As with UDP, a socket holds as many datagrams as its receive buffer has room for. */
++static void unix_inet_dgram_room(struct sock *sk)
++{
++	unix_state_lock(sk);
++	WRITE_ONCE(sk->sk_max_ack_backlog,
++		   READ_ONCE(sk->sk_rcvbuf) / SKB_TRUESIZE(0));
++	unix_state_unlock(sk);
++}
++
++/* A socket answers at IP's level and at its protocol's. */
++static bool unix_inet_level(const struct sock *sk, int level)
++{
++	return level == SOL_IP ||
++	       level == (sk->sk_type == SOCK_STREAM ? SOL_TCP : SOL_UDP);
++}
++
++static int unix_inet_kept(const struct sock *sk, int level, int optname)
++{
++	int i;
++
++	for (i = 0; i < UNIX_INET_OPTS && unix_inet_level(sk, level); i++)
++		if (unix_inet_opts[i].level == level &&
++		    unix_inet_opts[i].name == optname)
++			return i;
++	return -ENOENT;
++}
++
++static int unix_inet_opt_get(struct sock *sk, int level, int optname)
++{
++	int val, kept = unix_inet_kept(sk, level, optname);
++
++	unix_state_lock(sk);
++	val = unix_sk(sk)->inet_opt[kept];
++	unix_state_unlock(sk);
++	return val;
++}
++
++static int unix_inet_cc_index(sockptr_t optval, unsigned int optlen)
++{
++	char name[TCP_CA_NAME_MAX];
++	long len;
++	int i;
++
++	if (optlen < 1)
++		return -EINVAL;
++	len = strncpy_from_sockptr(name, optval,
++				   min_t(long, TCP_CA_NAME_MAX - 1, optlen));
++	if (len < 0)
++		return -EFAULT;
++	name[len] = '\0';
++	for (i = 0; i < ARRAY_SIZE(unix_inet_cc); i++)
++		if (!strcmp(name, unix_inet_cc[i]))
++			return i;
++	return -ENOENT;
++}
++
++/* Linux keeps TCP_DEFER_ACCEPT as a number of SYN-ACK retransmissions and gives back the seconds they take. */
++static int unix_inet_defer_secs(int secs)
++{
++	int timeout = TCP_TIMEOUT_INIT / HZ, period = 0, retrans;
++
++	for (retrans = 0; period < secs && retrans < U8_MAX; retrans++) {
++		period += timeout;
++		timeout = min_t(int, timeout * 2, TCP_RTO_MAX / HZ);
++	}
++	return period;
++}
++
++/* Linux's further rules for a value: some it changes, some it takes only in a state; 1 for one it takes and ignores. */
++static int unix_inet_adjust(const struct sock *sk,
++			    const struct unix_inet_opt *opt, int *val)
++{
++	int state = READ_ONCE(sk->sk_state);
++	bool unconnected = state == TCP_CLOSE || state == TCP_LISTEN;
++
++	if (opt->level == SOL_IP) {
++		if (opt->name == IP_TOS)
++			*val &= sk->sk_type == SOCK_STREAM ?
++				U8_MAX & ~INET_ECN_MASK : U8_MAX;
++		if (opt->name == IP_MULTICAST_TTL && sk->sk_type == SOCK_STREAM)
++			return -EINVAL;
++		if (*val == -1 &&
++		    (opt->name == IP_TTL || opt->name == IP_MULTICAST_TTL))
++			*val = opt->start;
++		return 0;
++	}
++	if (opt->level != SOL_TCP)
++		return 0;
++	switch (opt->name) {
++	case TCP_MAXSEG:
++		if (*val && (*val < (int)TCP_MIN_MSS || *val > (int)MAX_TCP_WINDOW))
++			return -EINVAL;
++		return unconnected ? 0 : 1;
++	case TCP_LINGER2:
++		*val = *val < 0 ? -1 : min(*val ?: opt->start,
++					   TCP_FIN_TIMEOUT_MAX / HZ);
++		break;
++	case TCP_DEFER_ACCEPT:
++		*val = unix_inet_defer_secs(*val);
++		break;
++	case TCP_WINDOW_CLAMP:
++		if (!*val && state != TCP_CLOSE)
++			return -EINVAL;
++		if (*val)
++			*val = max_t(int, *val, SOCK_MIN_RCVBUF / 2);
++		break;
++	case TCP_FASTOPEN:
++		*val = min(*val, READ_ONCE(sock_net(sk)->core.sysctl_somaxconn));
++		fallthrough;
++	case TCP_FASTOPEN_NO_COOKIE:
++		return unconnected ? 0 : -EINVAL;
++	case TCP_FASTOPEN_CONNECT:
++		return state == TCP_CLOSE ? 0 : -EINVAL;
++	}
++	return 0;
++}
++
++/* The MSS a socket states: the one asked for, or else TCP's default before it connects and loopback's after. */
++static int unix_inet_mss(const struct sock *sk, int asked)
++{
++	int state = READ_ONCE(sk->sk_state);
++
++	if (asked)
++		return asked;
++	return state == TCP_CLOSE || state == TCP_LISTEN ? TCP_MSS_DEFAULT :
++							   UNIX_INET_MSS;
+ }
+ 
+-/* The options of the protocols are taken and have no effect, but for the one that makes a relay's socket. */
++/* A socket keeps the options of its protocols that Linux has, but for the one that makes a relay's socket. */
+ static int unix_inet_setsockopt(struct socket *sock, int level, int optname,
+ 				sockptr_t optval, unsigned int optlen)
+ {
+-	int val;
++	int err, val, kept = unix_inet_kept(sock->sk, level, optname);
++	u8 byte;
+ 
+ 	if (level == SOL_IP && optname == IP_TRANSPARENT) {
+ 		if (optlen < sizeof(val))
+@@ -4362,9 +4610,43 @@ static int unix_inet_setsockopt(struct socket *sock, int level, int optname,
+ 		WRITE_ONCE(unix_sk(sock->sk)->inet_transparent, !!val);
+ 		return 0;
+ 	}
+-	if (unix_inet_option(level, optname) ||
+-	    (level == SOL_SOCKET && optname == SO_REUSEPORT))
++	if (kept >= 0) {
++		const struct unix_inet_opt *opt = &unix_inet_opts[kept];
++
++		/* IP takes a byte, or nothing, where it takes an int. */
++		val = 0;
++		if (level == SOL_TCP && optname == TCP_CONGESTION) {
++			val = unix_inet_cc_index(optval, optlen);
++			if (val < 0)
++				return val;
++		} else if (optlen >= sizeof(val)) {
++			if (copy_from_sockptr(&val, optval, sizeof(val)))
++				return -EFAULT;
++		} else if (level != SOL_IP) {
++			return -EINVAL;
++		} else if (optlen) {
++			if (copy_from_sockptr(&byte, optval, sizeof(byte)))
++				return -EFAULT;
++			val = byte;
++		}
++		err = unix_inet_adjust(sock->sk, opt, &val);
++		if (err)
++			return err < 0 ? err : 0;
++		if (!opt->most)
++			val = !!val;
++		else if (val < opt->least || val > opt->most)
++			return -EINVAL;
++		unix_state_lock(sock->sk);
++		unix_sk(sock->sk)->inet_opt[kept] = val;
++		unix_state_unlock(sock->sk);
+ 		return 0;
++	}
++	/* As on a TCP or UDP socket, there are no IP options to set. */
++	if (level == SOL_IP && optname == IP_OPTIONS)
++		return optlen ? -EINVAL : 0;
++	if (level == SOL_SOCKET &&
++	    (optname == SO_BINDTODEVICE || optname == SO_BINDTOIFINDEX))
++		return unix_inet_bind_iface(sock->sk, optname, optval, optlen);
+ 	/* As on TCP and UDP sockets, nothing but payload comes from a peer. */
+ 	if (level == SOL_SOCKET &&
+ 	    (optname == SO_PASSCRED || optname == SO_PASSSEC ||
+@@ -4372,14 +4654,109 @@ static int unix_inet_setsockopt(struct socket *sock, int level, int optname,
+ 		return -EOPNOTSUPP;
+ 	if (level != SOL_SOCKET)
+ 		return -ENOPROTOOPT;
+-	return unix_setsockopt(sock, level, optname, optval, optlen);
++	err = unix_setsockopt(sock, level, optname, optval, optlen);
++	if (!err && sock->type == SOCK_DGRAM &&
++	    (optname == SO_RCVBUF || optname == SO_RCVBUFFORCE))
++		unix_inet_dgram_room(sock->sk);
++	return err;
++}
++
++/* The state TCP would be in after what the socket has been through. */
++static u8 unix_inet_tcp_state(const struct sock *sk)
++{
++	u8 state = READ_ONCE(sk->sk_state), shutdown = READ_ONCE(sk->sk_shutdown);
++
++	if (state != TCP_ESTABLISHED || !shutdown)
++		return state;
++	if (shutdown == SHUTDOWN_MASK)
++		return TCP_CLOSE;
++	return shutdown & RCV_SHUTDOWN ? TCP_CLOSE_WAIT : TCP_FIN_WAIT2;
++}
++
++/* A stream's round trip, in microseconds: what is written is there to read at once. */
++#define UNIX_INET_RTT_US	1
++
++/* What TCP_INFO says of a stream: its TCP state, and the figures of a loopback connection that nothing delays or loses. */
++static void unix_inet_tcp_info(struct sock *sk, bool connected,
++			       struct tcp_info *info)
++{
++	int mss = unix_inet_mss(sk, unix_inet_opt_get(sk, SOL_TCP, TCP_MAXSEG));
++
++	info->tcpi_state = unix_inet_tcp_state(sk);
++	info->tcpi_snd_cwnd = TCP_INIT_CWND;
++	info->tcpi_snd_ssthresh = TCP_INFINITE_SSTHRESH;
++	info->tcpi_reordering = TCP_FASTRETRANS_THRESH;
++	if (info->tcpi_state == TCP_LISTEN) {
++		info->tcpi_unacked = READ_ONCE(sk->sk_ack_backlog);
++		info->tcpi_sacked = READ_ONCE(sk->sk_max_ack_backlog);
++		return;
++	}
++	info->tcpi_snd_mss = mss;
++	info->tcpi_rto = jiffies_to_usecs(connected ? TCP_RTO_MIN :
++						      TCP_TIMEOUT_INIT);
++	if (!connected)
++		return;
++	info->tcpi_rcv_mss = mss;
++	info->tcpi_advmss = mss;
++	info->tcpi_pmtu = IP_MAX_MTU;
++	info->tcpi_rtt = UNIX_INET_RTT_US;
++	info->tcpi_min_rtt = UNIX_INET_RTT_US;
+ }
+ 
+-/* Nothing that the options of the protocols say is kept, so none is given back. */
+ static int unix_inet_getsockopt(struct socket *sock, int level, int optname,
+ 				char __user *optval, int __user *optlen)
+ {
+-	return unix_inet_option(level, optname) ? -ENOPROTOOPT : -EOPNOTSUPP;
++	struct sock *sk = sock->sk;
++	int val = 0, len, room = sizeof(val), kept = unix_inet_kept(sk, level, optname);
++	struct tcp_info info = {};
++	const void *from = &val;
++	bool connected;
++	u8 byte;
++
++	if (!unix_inet_level(sk, level))
++		return -EOPNOTSUPP;
++	if (get_user(len, optlen))
++		return -EFAULT;
++	if (len < 0)
++		return -EINVAL;
++	unix_state_lock(sk);
++	if (kept >= 0)
++		val = unix_sk(sk)->inet_opt[kept];
++	connected = unix_sk(sk)->inet_end[1].addr;
++	unix_state_unlock(sk);
++
++	if (level == SOL_TCP && optname == TCP_INFO) {
++		unix_inet_tcp_info(sk, connected, &info);
++		from = &info;
++		room = sizeof(info);
++	} else if (level == SOL_TCP && optname == TCP_CONGESTION) {
++		from = unix_inet_cc[val];
++		room = TCP_CA_NAME_MAX;
++	} else if ((level == SOL_TCP && optname == TCP_CC_INFO) ||
++		   (level == SOL_IP && optname == IP_OPTIONS)) {
++		room = 0;
++	} else if (level == SOL_IP && optname == IP_MTU) {
++		if (!connected)
++			return -ENOTCONN;
++		val = IP_MAX_MTU;
++	} else if (level == SOL_IP && optname == IP_TRANSPARENT) {
++		val = READ_ONCE(unix_sk(sk)->inet_transparent);
++	} else if (level == SOL_TCP && optname == TCP_MAXSEG) {
++		val = unix_inet_mss(sk, val);
++	} else if (kept < 0) {
++		return -ENOPROTOOPT;
++	}
++	len = min(len, room);
++	/* IP gives a byte where there is no room for an int. */
++	if (level == SOL_IP && from == &val && len && len < sizeof(val) &&
++	    val >= 0 && val <= U8_MAX) {
++		byte = val;
++		from = &byte;
++		len = sizeof(byte);
++	}
++	if (put_user(len, optlen) || copy_to_user(optval, from, len))
++		return -EFAULT;
++	return 0;
+ }
+ 
+ static struct sock *unix_inet_peer(struct sock *sk)
+@@ -4404,6 +4781,16 @@ static int unix_inet_stream_sendmsg(struct socket *sock, struct msghdr *msg,
+ 	if (!err && unix_inet_asking(sock->sk))
+ 		err = unix_inet_answer(sock, msg->msg_flags & MSG_DONTWAIT ?
+ 				       O_NONBLOCK : 0, -EAGAIN);
++	/* As with TCP, MSG_FASTOPEN connects first, and a non-blocking one says only that it began. */
++	if (!err && msg->msg_flags & MSG_FASTOPEN) {
++		err = peer ? -EISCONN :
++		      sock->ops->connect(sock, msg->msg_name, msg->msg_namelen,
++					 msg->msg_flags & MSG_DONTWAIT ?
++					 O_NONBLOCK : 0);
++		if (err)
++			return err;
++		peer = unix_inet_peer(sock->sk);
++	}
+ 	if (err)
+ 		return err;
+ 	if (peer && len && unix_inet_asking(peer)) {
+@@ -4421,6 +4808,7 @@ static int unix_inet_stream_recvmsg(struct socket *sock, struct msghdr *msg,
+ 				    size_t size, int flags)
+ {
+ 	bool connecting;
++	int err, inq;
+ 
+ 	if (READ_ONCE(sock->sk->sk_state) != TCP_ESTABLISHED) {
+ 		unix_state_lock(sock->sk);
+@@ -4429,7 +4817,13 @@ static int unix_inet_stream_recvmsg(struct socket *sock, struct msghdr *msg,
+ 		return connecting ? sock_error(sock->sk) : -ENOTCONN;
+ 	}
+ 	msg->msg_name = NULL;
+-	return unix_stream_recvmsg(sock, msg, size, flags);
++	inq = unix_inet_opt_get(sock->sk, SOL_TCP, TCP_INQ);
++	err = unix_stream_recvmsg(sock, msg, size, flags);
++	if (inq && err >= 0) {
++		inq = READ_ONCE(unix_sk(sock->sk)->inq_len);
++		put_cmsg(msg, SOL_TCP, TCP_CM_INQ, sizeof(inq), &inq);
++	}
++	return err;
+ }
+ 
+ static __poll_t unix_inet_poll(struct file *file, struct socket *sock,
+@@ -4521,6 +4915,7 @@ static int unix_inet_dgram_connect(struct socket *sock,
+ static int unix_inet_send(struct net *net, struct socket *sock,
+ 			  struct msghdr *msg, size_t len,
+ 			  const struct unix_inet_hdr *from,
++			  const struct unix_inet_ip *ip,
+ 			  struct sockaddr_un *sun, int namelen)
+ {
+ 	size_t left = msg_data_left(msg);
+@@ -4530,7 +4925,7 @@ static int unix_inet_send(struct net *net, struct socket *sock,
+ 	msg->msg_name = sun;
+ 	msg->msg_namelen = namelen;
+ 	msg->msg_flags |= MSG_DONTWAIT;
+-	err = unix_dgram_sendmsg_net(net, from, sock, msg, len);
++	err = unix_dgram_sendmsg_net(net, from, ip, sock, msg, len);
+ 	msg->msg_name = name;
+ 	msg->msg_namelen = stated;
+ 	if (err == -EAGAIN)
+@@ -4544,6 +4939,7 @@ static int unix_inet_send(struct net *net, struct socket *sock,
+ static int unix_inet_send_relay(struct net *net, struct socket *sock,
+ 				struct msghdr *msg, size_t len,
+ 				const struct unix_inet_hdr *from,
++				const struct unix_inet_ip *ip,
+ 				const struct unix_inet_hdr *to,
+ 				struct sockaddr_un *sun, int namelen)
+ {
+@@ -4563,7 +4959,7 @@ static int unix_inet_send_relay(struct net *net, struct socket *sock,
+ 				&msg->msg_iter)) {
+ 		iov_iter_kvec(&relayed.msg_iter, ITER_SOURCE, &vec, 1,
+ 			      vec.iov_len);
+-		err = unix_dgram_sendmsg_net(net, from, sock, &relayed,
++		err = unix_dgram_sendmsg_net(net, from, ip, sock, &relayed,
+ 					     vec.iov_len);
+ 	}
+ 	kvfree(vec.iov_base);
+@@ -4572,6 +4968,55 @@ static int unix_inet_send_relay(struct net *net, struct socket *sock,
+ 	return err < 0 && err != -EAGAIN ? err : len;
+ }
+ 
++/*
++ * As with UDP, IP_TTL and IP_TOS set a datagram's TTL and TOS, and IP_PKTINFO
++ * its source, which must be an address the socket could bind, and an
++ * interface, which must exist.
++ */
++static int unix_inet_dgram_ip(struct sock *sk, struct msghdr *msg,
++			      struct unix_inet_hdr *from, struct unix_inet_ip *ip)
++{
++	struct in_pktinfo *info;
++	struct cmsghdr *cmsg;
++	__be32 addr;
++	int val;
++
++	ip->ttl = unix_inet_opt_get(sk, SOL_IP, IP_TTL);
++	ip->tos = unix_inet_opt_get(sk, SOL_IP, IP_TOS);
++	for_each_cmsghdr(cmsg, msg) {
++		if (!CMSG_OK(msg, cmsg) || cmsg->cmsg_level == SOL_UDP)
++			return -EINVAL;
++		if (cmsg->cmsg_level != SOL_IP)
++			continue;
++		val = -1;
++		if (cmsg->cmsg_len == CMSG_LEN(sizeof(int)))
++			val = *(int *)CMSG_DATA(cmsg);
++		else if (cmsg->cmsg_len == CMSG_LEN(sizeof(u8)))
++			val = *(u8 *)CMSG_DATA(cmsg);
++		if (cmsg->cmsg_type == IP_PKTINFO &&
++		    cmsg->cmsg_len == CMSG_LEN(sizeof(*info))) {
++			info = (struct in_pktinfo *)CMSG_DATA(cmsg);
++			addr = info->ipi_spec_dst.s_addr;
++			if (addr && !unix_inet_local(sk, addr))
++				return ipv4_is_multicast(addr) || ipv4_is_lbcast(addr) ||
++				       ipv4_is_zeronet(addr) ? -EINVAL : -ENETUNREACH;
++			if (info->ipi_ifindex &&
++			    !unix_inet_ifindex_exists(sock_net(sk), info->ipi_ifindex))
++				return -ENODEV;
++			from->addr = addr;
++		} else if (cmsg->cmsg_type == IP_TTL &&
++			   cmsg->cmsg_len == CMSG_LEN(sizeof(int)) &&
++			   val >= 1 && val <= MAXTTL) {
++			ip->ttl = val;
++		} else if (cmsg->cmsg_type == IP_TOS && val >= 0 && val <= U8_MAX) {
++			ip->tos = val;
++		} else if (cmsg->cmsg_type != IP_RETOPTS ||
++			   cmsg->cmsg_len != CMSG_LEN(0)) {
++			return -EINVAL;
++		}
++	}
++	return 0;
++}
+ /*
+  * A datagram carries the source it is sent from. The relay states its own
+  * behind the six bytes that start what it sends, which are not sent.
+@@ -4586,17 +5031,10 @@ static int unix_inet_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
+ 	bool relayed;
+ 	size_t stated = 0;
+ 	struct sockaddr_un sun;
+-	struct cmsghdr *cmsg;
++	struct unix_inet_ip ip;
+ 	struct net *net;
+ 	int err, namelen;
+ 
+-	for_each_cmsghdr(cmsg, msg) {
+-		if (!CMSG_OK(msg, cmsg) ||
+-		    (cmsg->cmsg_level == SOL_UDP &&
+-		     cmsg->cmsg_type == UDP_SEGMENT))
+-			return -EINVAL;
+-	}
+-	msg->msg_controllen = 0;
+ 	if (msg->msg_namelen) {
+ 		if (msg->msg_namelen < sizeof(*sin))
+ 			return -EINVAL;
+@@ -4610,6 +5048,10 @@ static int unix_inet_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
+ 	from = u->inet_end[0];
+ 	peer = u->inet_end[1];
+ 	unix_state_unlock(sk);
++	err = unix_inet_dgram_ip(sk, msg, &from, &ip);
++	if (err)
++		return err;
++	msg->msg_controllen = 0;
+ 	to = msg->msg_namelen ?
+ 	     (struct unix_inet_hdr){ sin->sin_addr.s_addr, sin->sin_port } : peer;
+ 	if (!to.addr && !to.port)
+@@ -4626,6 +5068,7 @@ static int unix_inet_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
+ 		return -EMSGSIZE;
+ 	if (!to.addr)
+ 		to.addr = htonl(INADDR_LOOPBACK);
++	ip.to = to.addr;
+ 	net = unix_inet_route(sk, &from, &to, &sun, &namelen, &relayed);
+ 	if (IS_ERR(net))
+ 		return PTR_ERR(net);
+@@ -4634,14 +5077,15 @@ static int unix_inet_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
+ 		goto out;
+ 
+ 	if (relayed) {
+-		err = unix_inet_send_relay(net, sock, msg, len, &from, &to, &sun,
+-					   namelen);
++		err = unix_inet_send_relay(net, sock, msg, len, &from, &ip, &to,
++					   &sun, namelen);
+ 		goto out;
+ 	}
+-	err = unix_inet_send(net, sock, msg, len, &from, &sun, namelen);
++	err = unix_inet_send(net, sock, msg, len, &from, &ip, &sun, namelen);
+ 	if (err == -ECONNREFUSED) {
+ 		namelen = unix_inet_name(sk, &sun, UNIX_INET_PUBLIC, 0, to.port);
+-		err = unix_inet_send(net, sock, msg, len, &from, &sun, namelen);
++		err = unix_inet_send(net, sock, msg, len, &from, &ip, &sun,
++				     namelen);
+ 	}
+ 	/* As with UDP, the send succeeds whether a socket takes the datagram or not. */
+ 	if (err == -ECONNREFUSED)
+@@ -4663,6 +5107,8 @@ static bool unix_inet_may_send(const struct sk_buff *skb,
+ 	lockdep_assert_held(&u->lock);
+ 	if (u->inet != unix_sk(skb->sk)->inet)
+ 		return false;
++	if (u->inet && !unix_inet_iface_ok(other, UNIXCB(skb).inet.addr))
++		return false;
+ 	return !u->inet || !u->inet_end[1].addr ||
+ 	       unix_inet_is_peer(&u->inet_end[1], &UNIXCB(skb).inet);
+ }
+@@ -4767,6 +5213,48 @@ static void unix_inet_from(const struct sk_buff *skb, struct msghdr *msg)
+ 	}
+ }
+ 
++/* Where a datagram arrived: over loopback from this namespace, else at the interface with the namespace's address. */
++static int unix_inet_arrived(const struct sock *sk, __be32 from)
++{
++	struct ifreq ifr = { .ifr_name = UNIX_INET_IFNAME };
++
++	if (unix_inet_local(sk, from) ||
++	    dev_ioctl(sock_net(sk), SIOCGIFINDEX, &ifr, NULL, NULL))
++		return LOOPBACK_IFINDEX;
++	return ifr.ifr_ifindex;
++}
++
++/* As UDP does when asked, tell a receiver where a datagram arrived and its TTL and TOS, as they were when it was sent. */
++static void unix_inet_cmsgs(struct sock *sk, const struct sk_buff *skb,
++			    struct msghdr *msg)
++{
++	const struct unix_inet_ip *ip = &UNIXCB(skb).inet_ip;
++	int ifindex = unix_inet_arrived(sk, UNIXCB(skb).inet.addr);
++	struct in_pktinfo info = {
++		.ipi_ifindex = ifindex,
++		.ipi_spec_dst.s_addr = ip->to,
++		.ipi_addr.s_addr = ip->to,
++	};
++	struct sockaddr_in to = {
++		.sin_family = AF_INET,
++		.sin_addr.s_addr = ip->to,
++	};
++	int ttl = ip->ttl;
++	u8 tos = ip->tos;
++
++	unix_state_lock(sk);
++	to.sin_port = unix_sk(sk)->inet_end[0].port;
++	unix_state_unlock(sk);
++	if (unix_inet_opt_get(sk, SOL_IP, IP_PKTINFO))
++		put_cmsg(msg, SOL_IP, IP_PKTINFO, sizeof(info), &info);
++	if (unix_inet_opt_get(sk, SOL_IP, IP_RECVTTL))
++		put_cmsg(msg, SOL_IP, IP_TTL, sizeof(ttl), &ttl);
++	if (unix_inet_opt_get(sk, SOL_IP, IP_RECVTOS))
++		put_cmsg(msg, SOL_IP, IP_TOS, sizeof(tos), &tos);
++	if (unix_inet_opt_get(sk, SOL_IP, IP_RECVORIGDSTADDR))
++		put_cmsg(msg, SOL_IP, IP_ORIGDSTADDR, sizeof(to), &to);
++}
++
+ /* Only who administers the whole system says what a namespace's address, networks and relay are. */
+ int unix_inet_uint_sysctl(const struct ctl_table *table, int write,
+ 			  void *buffer, size_t *lenp, loff_t *ppos)
+@@ -4871,7 +5359,7 @@ static int unix_inet_create(struct net *net, struct socket *sock, int protocol,
+ 			    int kern)
+ {
+ 	const struct proto_ops *ops;
+-	int err;
++	int err, i;
+ 
+ 	switch (sock->type) {
+ 	case SOCK_STREAM:
+@@ -4900,6 +5388,10 @@ static int unix_inet_create(struct net *net, struct socket *sock, int protocol,
+ 	/* As with UDP, a datagram's memory is charged to its reader once queued, not to its sender. */
+ 	if (sock->type == SOCK_DGRAM)
+ 		sock->sk->sk_allocation = GFP_KERNEL;
++	if (sock->type == SOCK_DGRAM)
++		unix_inet_dgram_room(sock->sk);
++	for (i = 0; i < UNIX_INET_OPTS; i++)
++		unix_sk(sock->sk)->inet_opt[i] = unix_inet_opts[i].start;
+ 	return 0;
+ }
+ 
+--- a/net/unix/af_unix.h
++++ b/net/unix/af_unix.h
+@@ -10,6 +10,13 @@
+ 
+ struct sock *unix_peer_get(struct sock *sk);
+ 
++/* What a datagram's IPv4 header says besides its source: where it was sent, its TTL and its TOS. */
++struct unix_inet_ip {
++	__be32	to;
++	u8	ttl;
++	u8	tos;
++};
++
+ struct unix_skb_parms {
+ 	struct pid		*pid;		/* skb credentials	*/
+ 	kuid_t			uid;
+@@ -20,6 +27,7 @@ struct unix_skb_parms {
+ #endif
+ 	u32			consumed;
+ 	struct unix_inet_hdr	inet;
++	struct unix_inet_ip	inet_ip;
+ } __randomize_layout;
+ 
+ /* Where an AF_INET stream connects: the namespace, its two ends, how long it waits for a full listener and whether the relay is to answer it. */

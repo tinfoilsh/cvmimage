@@ -388,6 +388,9 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 	if !debug {
 		hostConfig.LogConfig = containerLogsOff
 	}
+	if slices.Equal(resolvers, noResolver) {
+		hostConfig.DNSOptions = noResolverOptions
+	}
 	if c.CVMAdmin {
 		containerConfig.User = "0:0"
 		hostConfig.Privileged = true

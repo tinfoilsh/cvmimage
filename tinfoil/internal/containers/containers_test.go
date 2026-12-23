@@ -247,6 +247,9 @@ func TestBuildContainerCreateSpec_JoinsItsLink(t *testing.T) {
 			if host.NetworkMode != networkNone || !maps.Equal(host.Sysctls, want) {
 				t.Fatalf("NetworkMode = %q, Sysctls = %v, want %v", host.NetworkMode, host.Sysctls, want)
 			}
+			if slices.Equal(host.DNSOptions, noResolverOptions) != (test.relay == "0") {
+				t.Fatalf("DNSOptions = %v with resolvers %v", host.DNSOptions, host.DNS)
+			}
 		})
 	}
 }

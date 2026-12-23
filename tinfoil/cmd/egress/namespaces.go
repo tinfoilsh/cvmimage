@@ -25,8 +25,9 @@ const (
 	hostDialTimeout = 30 * time.Second
 	// maxDatagramSessions bounds the host channels one container holds open for datagrams.
 	maxDatagramSessions = 256
-	// maxWaitingDatagrams bounds what one session keeps for a host channel that is still opening.
-	maxWaitingDatagrams = 16
+	// maxWaitingDatagrams and maxWaitingBytes bound what one session keeps while its host channel opens, as Linux's default unres_qlen_bytes bounds what it keeps for a next hop it is still resolving: 256 packets of medium size.
+	maxWaitingDatagrams = 256
+	maxWaitingBytes     = 212992
 )
 
 type namespace struct {
@@ -48,6 +49,7 @@ type hostChannel struct {
 	mu      sync.Mutex
 	conn    *socket.Conn
 	waiting [][]byte
+	held    int
 	used    time.Time
 	end     context.CancelFunc
 }
@@ -252,8 +254,9 @@ func (c *hostChannel) send(payload []byte) {
 	case c.conn != nil:
 		c.conn.SetReadDeadline(time.Now().Add(datagramIdle))
 		containernet.SendOrDrop(c.conn, payload, nil)
-	case len(c.waiting) < maxWaitingDatagrams:
+	case len(c.waiting) < maxWaitingDatagrams && c.held+len(payload) <= maxWaitingBytes:
 		c.waiting = append(c.waiting, bytes.Clone(payload))
+		c.held += len(payload)
 	}
 }
 

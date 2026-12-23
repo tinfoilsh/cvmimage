@@ -22,8 +22,6 @@ type Link struct {
 	// Network is the container's network with egress, if any.
 	Network string
 	Egress  string
-	// Relay is the port the relay takes this container's traffic for outside the CVM on, containernet.NoRelay without egress.
-	Relay uint16
 }
 
 // Links alone decides container addresses and which network has which bit.
@@ -35,7 +33,7 @@ func Links(config *Config) (map[string]Link, error) {
 	}
 	links := map[string]Link{}
 	address := netip.MustParseAddr(containernet.CVMAddress)
-	for index, container := range config.Containers {
+	for _, container := range config.Containers {
 		// The last address of the range is its broadcast address.
 		if address = address.Next(); !within.Contains(address.Next()) {
 			return nil, fmt.Errorf("container %s: %s holds no more addresses", container.Name, containernet.LinkCIDR)
@@ -48,9 +46,6 @@ func Links(config *Config) (map[string]Link, error) {
 			if egress := config.Networks[name].Egress; egress != "closed" {
 				link.Network, link.Egress = name, egress
 			}
-		}
-		if link.Egress != "closed" {
-			link.Relay = uint16(containernet.RelayPort + index)
 		}
 		links[container.Name] = link
 	}

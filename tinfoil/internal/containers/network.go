@@ -14,12 +14,11 @@ var noResolver = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
 // noResolverOptions has musl, which asks from an unconnected socket and so misses the refusal glibc and Go see, not ask noResolver at all.
 var noResolverOptions = []string{"timeout:0"}
 
-// namespaceSettings are what the kernel takes a container's address, peers and way out of the CVM from.
+// namespaceSettings are what the kernel takes a container's address and peers from.
 func namespaceSettings(link runtimeconfig.Link) map[string]string {
 	return map[string]string{
 		containernet.AddressSysctl:  link.Address.String(),
 		containernet.NetworksSysctl: strconv.FormatUint(uint64(link.Networks), 10),
-		containernet.RelaySysctl:    strconv.Itoa(int(link.Relay)),
 	}
 }
 

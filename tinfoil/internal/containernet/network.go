@@ -26,16 +26,10 @@ const (
 	SecondaryResolver = "1.0.0.1"
 )
 
-// The kernel gives a network namespace its sockets by these settings: its address, a bit per network it is on, and the port of its relay.
+// The kernel gives a network namespace its sockets by these settings: its address and a bit per network it is on. What a container sends outside the CVM goes to the relay's sockets at the container's address, if the relay has them.
 const (
 	AddressSysctl  = "net.unix.inet_address"
 	NetworksSysctl = "net.unix.inet_networks"
-	RelaySysctl    = "net.unix.inet_relay"
-
-	// RelayPort is the first of the ports, one per container, where the relay in the CVM's own namespace takes what containers send outside the CVM.
-	RelayPort = 1
-	// NoRelay is the RelaySysctl of a namespace that reaches nothing outside the CVM.
-	NoRelay = 0
 
 	// StreamConnected is the byte the relay answers a container's stream with once it has reached the destination; any other is the errno the container's connect returns.
 	StreamConnected = 0

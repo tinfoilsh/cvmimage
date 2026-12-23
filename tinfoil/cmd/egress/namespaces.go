@@ -9,7 +9,9 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -102,10 +104,10 @@ func transparent(_, _ string, conn syscall.RawConn) error {
 	return err
 }
 
-// serve relays what n's container sends outside the CVM, on the port the kernel sends that container's to. A socket of its own keeps another container's datagrams from crowding its queue.
+// serve relays what n's container sends outside the CVM, at the container's address, where the kernel sends it. A socket of its own keeps another container's datagrams from crowding its queue.
 func (n *namespace) serve(ctx context.Context, r *relay) error {
 	config := net.ListenConfig{Control: transparent}
-	address := net.JoinHostPort("", strconv.Itoa(int(n.link.Relay)))
+	address := net.JoinHostPort(n.link.Address.String(), "0")
 	streams, err := config.Listen(ctx, "tcp4", address)
 	if err != nil {
 		return err
@@ -157,7 +159,8 @@ func (n *namespace) stream(r *relay, conn *net.TCPConn) {
 	upstream, err := dialHost(ctx, target)
 	if err != nil {
 		log.Printf("%s: %v", n.name, err)
-		if ctx.Err() != nil {
+		// The host's status ends as Go's dial error does when the host's own dial timed out.
+		if ctx.Err() != nil || strings.HasSuffix(err.Error(), os.ErrDeadlineExceeded.Error()) {
 			refuse(conn, unix.ETIMEDOUT)
 		} else {
 			refuse(conn, unix.ECONNREFUSED)

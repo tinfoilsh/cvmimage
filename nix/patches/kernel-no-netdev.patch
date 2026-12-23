@@ -615,7 +615,7 @@ netlink.
 +}
 --- a/net/core/sock.c
 +++ b/net/core/sock.c
-@@ -2368,7 +2368,7 @@ static void __sk_destruct(struct rcu_head *head)
+@@ -2355,7 +2355,7 @@ static void __sk_destruct(struct rcu_head *head)
  
  	sock_disable_timestamp(sk, SK_FLAGS_TIMESTAMP);
  
@@ -638,7 +638,7 @@ netlink.
  unix_diag-y		:= diag.o
 --- a/net/unix/af_unix.c
 +++ b/net/unix/af_unix.c
-@@ -1069,7 +1069,7 @@ struct proto unix_dgram_proto = {
+@@ -1064,7 +1064,7 @@ struct proto unix_dgram_proto = {
  	.obj_size		= sizeof(struct unix_sock),
  	.close			= unix_close,
  	.bpf_bypass_getsockopt	= unix_bpf_bypass_getsockopt,
@@ -647,7 +647,7 @@ netlink.
  	.psock_update_sk_prot	= unix_dgram_bpf_update_proto,
  #endif
  };
-@@ -1080,7 +1080,7 @@ struct proto unix_stream_proto = {
+@@ -1075,7 +1075,7 @@ struct proto unix_stream_proto = {
  	.obj_size		= sizeof(struct unix_sock),
  	.close			= unix_close,
  	.bpf_bypass_getsockopt	= unix_bpf_bypass_getsockopt,
@@ -656,7 +656,7 @@ netlink.
  	.psock_update_sk_prot	= unix_stream_bpf_update_proto,
  #endif
  };
-@@ -2719,7 +2719,7 @@ static int unix_dgram_recvmsg(struct socket *sock, struct msghdr *msg, size_t si
+@@ -2674,7 +2674,7 @@ static int unix_dgram_recvmsg(struct socket *sock, struct msghdr *msg, size_t si
  {
  	struct sock *sk = sock->sk;
  
@@ -665,7 +665,7 @@ netlink.
  	const struct proto *prot = READ_ONCE(sk->sk_prot);
  
  	if (prot != &unix_dgram_proto)
-@@ -3199,7 +3199,7 @@ static int unix_stream_recvmsg(struct socket *sock, struct msghdr *msg,
+@@ -3154,7 +3154,7 @@ static int unix_stream_recvmsg(struct socket *sock, struct msghdr *msg,
  		.flags = flags
  	};
  
@@ -674,7 +674,7 @@ netlink.
  	struct sock *sk = sock->sk;
  	const struct proto *prot = READ_ONCE(sk->sk_prot);
  
-@@ -3647,7 +3647,7 @@ static const struct seq_operations unix_seq_ops = {
+@@ -3602,7 +3602,7 @@ static const struct seq_operations unix_seq_ops = {
  	.show   = unix_seq_show,
  };
  
@@ -683,7 +683,7 @@ netlink.
  struct bpf_unix_iter_state {
  	struct seq_net_private p;
  	unsigned int cur_sk;
-@@ -4676,7 +4676,7 @@ static struct pernet_operations unix_net_ops = {
+@@ -3864,7 +3864,7 @@ static struct pernet_operations unix_net_ops = {
  	.exit = unix_net_exit,
  };
  
@@ -692,7 +692,7 @@ netlink.
  DEFINE_BPF_ITER_FUNC(unix, struct bpf_iter_meta *meta,
  		     struct unix_sock *unix_sk, uid_t uid)
  
-@@ -4779,7 +4779,7 @@ static int __init af_unix_init(void)
+@@ -3964,7 +3964,7 @@ static int __init af_unix_init(void)
  	register_pernet_subsys(&unix_net_ops);
  	unix_bpf_build_proto();
  
@@ -703,7 +703,7 @@ netlink.
  
 --- a/net/unix/af_unix.h
 +++ b/net/unix/af_unix.h
-@@ -62,7 +62,7 @@ static inline void unix_sysctl_unregister(struct net *net)
+@@ -55,7 +55,7 @@ static inline void unix_sysctl_unregister(struct net *net)
  int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size, int flags);
  int __unix_stream_recvmsg(struct sock *sk, struct msghdr *msg, size_t size, int flags);
  

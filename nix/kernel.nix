@@ -58,14 +58,9 @@ let
       ./patches/kernel-vsock-rx-batching.patch
       ./patches/kernel-vsock-hash-peer-port.patch
       ./patches/kernel-vsock-shared-rx-ring.patch
-      ./patches/kernel-unix-inet.patch
       ./patches/kernel-x86-optional-perf.patch
       ./patches/kernel-no-netdev.patch
-      ./patches/kernel-unix-inet-options.patch
-      ./patches/kernel-unix-inet-stream.patch
-      ./patches/kernel-unix-inet-reuseport.patch
-      ./patches/kernel-unix-inet-multicast.patch
-      ./patches/kernel-unix-inet6.patch
+      ./patches/kernel-unix-inet.patch
       ./patches/kernel-net-view.patch
     ];
   };

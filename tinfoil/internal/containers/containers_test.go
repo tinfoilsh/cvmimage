@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -243,7 +242,7 @@ func TestBuildContainerCreateSpec_JoinsItsLink(t *testing.T) {
 			if err != nil {
 				t.Fatalf("buildContainerCreateSpec: %v", err)
 			}
-			want := map[string]string{containernet.AddressSysctl: "172.16.0.2", containernet.NetworksSysctl: test.bits, containernet.RelaySysctl: test.relay}
+			want := map[string]string{containernet.AddressSysctl: "172.16.0.2", containernet.NetworksSysctl: test.bits}
 			if host.NetworkMode != networkNone || !maps.Equal(host.Sysctls, want) {
 				t.Fatalf("NetworkMode = %q, Sysctls = %v, want %v", host.NetworkMode, host.Sysctls, want)
 			}
@@ -332,8 +331,8 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 			if len(hc.CapDrop) != 0 || len(hc.SecurityOpt) != 1 || hc.SecurityOpt[0] != "no-new-privileges:false" {
 				t.Fatalf("admin privilege restrictions: caps=%v security=%v", hc.CapDrop, hc.SecurityOpt)
 			}
-			if hc.Sysctls[containernet.RelaySysctl] != strconv.Itoa(containernet.RelayPort) {
-				t.Fatalf("admin lost declared egress: settings=%v", hc.Sysctls)
+			if slices.Equal(hc.DNSOptions, noResolverOptions) {
+				t.Fatalf("admin lost declared egress: DNS=%v options=%v", hc.DNS, hc.DNSOptions)
 			}
 			if len(cc.ExposedPorts) != 0 || len(hc.PortBindings) != 0 {
 				t.Fatalf("a published port must stay reachable over the container's link only: exposed=%v bindings=%v", cc.ExposedPorts, hc.PortBindings)
@@ -350,7 +349,7 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 			c.Networks, c.Ports, cfg.ShimCfg = nil, nil, nil
 			cfg.Containers = []Container{c}
 			_, hc, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
-			if err != nil || hc.Sysctls[containernet.RelaySysctl] != strconv.Itoa(containernet.NoRelay) || len(hc.PortBindings) != 0 {
+			if err != nil || !slices.Equal(hc.DNSOptions, noResolverOptions) || len(hc.PortBindings) != 0 {
 				t.Fatalf("admin without networks must remain disconnected: host=%+v err=%v", hc, err)
 			}
 		}

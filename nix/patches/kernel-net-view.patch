@@ -1,48 +1,81 @@
-Show a network namespace's interfaces, addresses and routes as a container
-sees its own, on a kernel without network devices.
+Show a network namespace's interfaces on a kernel without network devices.
 
-net/core/nodev.c answers route netlink, the interface ioctls and
-/proc/net/route from the caller's own namespace, as it is when asked. A
-namespace has lo, at index 1, always up, with 127.0.0.1/8 and ::1/128, and,
-while net.unix.inet_address is set, eth0 at index 2: up, running, broadcast
-and multicast, MTU 1500, queue length 1000, hardware address 02:42 and then
-the IPv4 address, as Docker gave a veth, with that address/16 and its
-broadcast address. Link, address and route dumps and gets, SIOCGIFCONF, the
-interface getters and if_nameindex show them as Linux would, and
-include/net/netview.h gives them to the rest of the kernel. The main table
-routes the namespace's network through eth0 and, while the namespace has a
-relay, everything else through the network's first address; the local table
-has loopback's and the namespace's addresses and broadcasts. Neighbour dumps
-are empty. A change that asks for what already is succeeds with
-CAP_NET_ADMIN, as bubblewrap and container runtimes ask of lo; any other is
-refused with EPERM, or with Linux's errno where Linux refuses it too. As in
-IPv4, only an AF_INET socket answers the interface address ioctls
-(SIOCGIFADDR, SIOCGIFDSTADDR, SIOCGIFBRDADDR, SIOCGIFNETMASK, SIOCSIFADDR,
-SIOCSIFNETMASK); other sockets get ENOTTY.
+net/core/netview.c answers route netlink and the interface ioctls from the
+asking socket's namespace. A namespace has lo, at index 1, up, with
+127.0.0.1/8, and, while netns_ipv4_address() gives it an address, eth0, at
+index 2, up, with that address/16 and, as Docker gives a container's eth0,
+the hardware address 02:42 and then the address. netns_ipv4_address(), which
+the AF_INET sockets' implementation provides, is the one thing the view asks
+of it. Link and address dumps list the two links, and a link get finds
+either by index or by name. While eth0 exists, an IPv4 route dump lists one
+route in the main table, the default route out of eth0 through the first
+address of its /16, the CVM's own, which programs that bind their sockets to
+the default route's interface, as tailscaled does without CAP_NET_ADMIN,
+look for. Every other dump is empty and every other get is not supported.
+SIOCGIFCONF lists both addresses, and SIOCGIFNAME, SIOCGIFINDEX,
+SIOCGIFFLAGS, SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFADDR and SIOCGIFNETMASK
+answer for either link.
 
-Not done: rule dumps fail with EOPNOTSUPP, as on a Linux without policy
-routing; no netlink notice comes when an address changes; links carry no
-statistics; SIOCGIFMETRIC and SIOCGIFMAP fail with EOPNOTSUPP; a route get
-does not say a destination is local; adding 127.0.0.1/8 to lo with
-NLM_F_EXCL succeeds where Linux says EEXIST; deleting eth0 is refused.
+Nothing ever changes. Three kinds of request succeed, only from a sender with
+CAP_NET_ADMIN in the namespace, and each asks for what already is. An
+RTM_NEWLINK or RTM_SETLINK without NLM_F_EXCL that names lo or eth0 by index
+or, with index 0, by IFLA_IFNAME, carries no attribute but an IFLA_IFNAME
+equal to that link's name, and whose flags equal the link's outside
+IFF_VOLATILE in every bit that ifi_change selects (every bit when ifi_change
+is 0 and ifi_flags is not, none when both are 0), as container runtimes and
+bubblewrap bring lo up. An AF_INET RTM_NEWADDR, with or without NLM_F_EXCL,
+for lo or eth0 with that link's prefix length, that carries at least one
+IFA_LOCAL or IFA_ADDRESS and every one of them four bytes long and equal to
+that link's address, as bubblewrap adds 127.0.0.1/8 to lo; its other
+attributes are not compared. A SIOCSIFFLAGS on lo or eth0 whose flags equal
+the link's outside IFF_VOLATILE, as ifconfig brings lo up. Any other route
+netlink change fails with EPERM, as it does in a container without
+CAP_NET_ADMIN.
 
+Not done: no IPv6 address is listed and no netlink notice is sent; there is
+no route but the default one, not even the /16's, no neighbour, rule or
+statistic, no /proc/net/route, and no other /proc/net or /sys/class/net file
+for interfaces; SIOCGIFBRDADDR, SIOCGIFDSTADDR, SIOCGIFTXQLEN, SIOCGIFMAP,
+SIOCGIFMETRIC and the ioctls that set anything but flags fail with
+EOPNOTSUPP; the address ioctls answer on a socket of any family, where Linux
+answers only on AF_INET ones; adding an address that a link already has
+succeeds even with NLM_F_EXCL, where Linux says EEXIST.
+
+--- a/net/core/Makefile
++++ b/net/core/Makefile
+@@ -26,5 +26,5 @@ netdev-$(CONFIG_PROC_FS) += net-procfs.o
+ obj-$(CONFIG_INET) += $(netdev-y)
+ ifneq ($(CONFIG_INET),y)
+-obj-y += nodev.o
++obj-y += nodev.o netview.o
+ endif
+ obj-$(CONFIG_NET_PKTGEN) += pktgen.o
 --- /dev/null
-+++ b/include/net/netview.h
-@@ -0,0 +1,34 @@
-+/* SPDX-License-Identifier: GPL-2.0 */
-+#ifndef _NET_NETVIEW_H
-+#define _NET_NETVIEW_H
++++ b/net/core/netview.c
+@@ -0,0 +1,375 @@
++// SPDX-License-Identifier: GPL-2.0
++/* lo and eth0 as route netlink and the interface ioctls show them. */
++#include <linux/if_arp.h>
++#include <linux/in.h>
++#include <linux/inetdevice.h>
++#include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
++#include <net/af_unix.h>
++#include <net/net_namespace.h>
++#include <net/netlink.h>
++#include <net/pkt_sched.h>
++#include <net/rtnetlink.h>
++#include <net/sock.h>
 +
-+#include <linux/if_ether.h>
-+#include <linux/types.h>
-+
-+struct net;
-+
-+/*
-+ * The interfaces a network namespace shows on a kernel without devices: lo,
-+ * and eth0 while the namespace has an address, at indexes 1 to NET_VIEW_LINKS.
-+ */
-+#define NET_VIEW_LINKS	2
++#define NET_VIEW_LINKS		2
++#define NET_VIEW_ETH_IFINDEX	2
++#define NET_VIEW_LO_MTU		65536
++#define NET_VIEW_LO_PREFIXLEN	8
++/* The /16 that every namespace's address is drawn from. */
++#define NET_VIEW_ETH_PREFIXLEN	16
++/* The CVM's own address, first of that /16, is each namespace's gateway. */
++#define NET_VIEW_GATEWAY_HOST	1
++#define NET_VIEW_DOCKER_MAC_PREFIX	{ 0x02, 0x42 }
 +
 +struct net_view_link {
 +	const char	*name;
@@ -50,145 +83,58 @@ NLM_F_EXCL succeeds where Linux says EEXIST; deleting eth0 is refused.
 +	unsigned short	type;
 +	unsigned int	flags;
 +	unsigned int	mtu;
-+	u8		operstate;
-+	u8		addr[ETH_ALEN];
-+	u8		broadcast[ETH_ALEN];
-+	__be32		inet;
++	u8		hw[ETH_ALEN];
++	__be32		addr;
 +	u8		prefixlen;
 +	u8		scope;
 +};
 +
-+bool net_view_link(const struct net *net, int ifindex,
-+		   struct net_view_link *link);
-+int net_view_index(const struct net *net, const char *name);
-+
-+#endif
---- a/net/core/nodev.c
-+++ b/net/core/nodev.c
-@@ -2,27 +2,55 @@
- /*
-  * Sockets without network devices. What the socket layer asks of the device
-  * layer is answered here: no device is found, sent through or waited for.
-- * Route netlink knows one link, lo, which is up, and the addresses that
-- * af_unix serves: enough for a container runtime to start a container and for
-- * a C library to list interfaces.
-+ * Route netlink and the interface ioctls show a namespace as a container sees
-+ * its own: lo, and eth0 with the address that af_unix serves for the
-+ * namespace, while it has one.
-  */
-+#include <linux/etherdevice.h>
- #include <linux/ethtool.h>
- #include <linux/if_arp.h>
- #include <linux/in.h>
-+#include <linux/inetdevice.h>
- #include <linux/netdevice.h>
-+#include <linux/proc_fs.h>
-+#include <linux/route.h>
- #include <linux/rtnetlink.h>
-+#include <linux/seq_file_net.h>
-+#include <net/addrconf.h>
- #include <net/dst.h>
- #include <net/ipv6.h>
- #include <net/net_namespace.h>
- #include <net/netlink.h>
-+#include <net/netview.h>
-+#include <net/pkt_sched.h>
- #include <net/rtnetlink.h>
- #include <net/sock.h>
- 
- #include "dev.h"
- 
--#define NODEV_LINK		"lo"
--#define NODEV_LINK_MTU		65536
--#define NODEV_LINK_FLAGS	(IFF_UP | IFF_LOOPBACK | IFF_RUNNING)
-+#define NET_VIEW_LO_MTU		65536
-+#define NET_VIEW_LO_PREFIXLEN	8
-+#define NET_VIEW_LO6_PREFIXLEN	128
-+#define NET_VIEW_ETH_IFINDEX	2
-+/* As Docker gave a container's veth: 02:42, then the IPv4 address. */
-+#define NET_VIEW_ETH_ADDR	{ 0x02, 0x42 }
-+/* The network that a namespace's address shares with its peers'. */
-+#define NET_VIEW_PREFIXLEN	16
-+#define NET_VIEW_QDISC		"noqueue"
-+#define NET_VIEW_HOST_PREFIXLEN	32
-+/* A namespace with a relay routes the rest through the first address of its network. */
-+#define NET_VIEW_GATEWAY	1
-+/* lo makes three routes and eth0 four with the default route. */
-+#define NET_VIEW_ROUTES		7
-+#define NET_VIEW_ROUTE_FILE	"route"
-+/* /proc/net/route pads each line to this width. */
-+#define NET_VIEW_ROUTE_LINE	127
-+
-+static const char * const net_view_names[NET_VIEW_LINKS + 1] = {
-+	[LOOPBACK_IFINDEX] = "lo",
-+	[NET_VIEW_ETH_IFINDEX] = "eth0",
-+};
-+static const struct in6_addr net_view_lo6 = IN6ADDR_LOOPBACK_INIT;
- 
- DEFINE_PER_CPU_ALIGNED(struct softnet_data, softnet_data);
- int weight_p = 64;
-@@ -108,36 +136,175 @@ int netdev_get_name(struct net *net, char *name, int ifindex)
- 	return err;
- }
- 
--int dev_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr,
--	      void __user *data, bool *need_copyout)
-+bool net_view_link(const struct net *net, int ifindex,
-+		   struct net_view_link *link)
++static bool net_view_link(const struct net *net, int index,
++			  struct net_view_link *link)
 +{
-+	__be32 own = READ_ONCE(net->unx.inet_address);
++	__be32 own = netns_ipv4_address(net);
 +
-+	if (ifindex == LOOPBACK_IFINDEX) {
++	if (index == LOOPBACK_IFINDEX)
 +		*link = (struct net_view_link){
++			.name = "lo",
 +			.type = ARPHRD_LOOPBACK,
 +			.flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING |
 +				 IFF_LOWER_UP,
 +			.mtu = NET_VIEW_LO_MTU,
-+			.operstate = IF_OPER_UNKNOWN,
-+			.inet = htonl(INADDR_LOOPBACK),
++			.addr = htonl(INADDR_LOOPBACK),
 +			.prefixlen = NET_VIEW_LO_PREFIXLEN,
 +			.scope = RT_SCOPE_HOST,
 +		};
-+	} else if (ifindex == NET_VIEW_ETH_IFINDEX && own) {
++	else if (index == NET_VIEW_ETH_IFINDEX && own)
 +		*link = (struct net_view_link){
++			.name = "eth0",
 +			.type = ARPHRD_ETHER,
-+			.flags = IFF_UP | IFF_BROADCAST | IFF_RUNNING |
-+				 IFF_MULTICAST | IFF_LOWER_UP,
++			.flags = IFF_UP | IFF_MULTICAST | IFF_RUNNING |
++				 IFF_LOWER_UP,
 +			.mtu = ETH_DATA_LEN,
-+			.operstate = IF_OPER_UP,
-+			.addr = NET_VIEW_ETH_ADDR,
-+			.inet = own,
-+			.prefixlen = NET_VIEW_PREFIXLEN,
++			.addr = own,
++			.prefixlen = NET_VIEW_ETH_PREFIXLEN,
 +			.scope = RT_SCOPE_UNIVERSE,
++			.hw = NET_VIEW_DOCKER_MAC_PREFIX,
 +		};
-+		memcpy(link->addr + ETH_ALEN - sizeof(own), &own, sizeof(own));
-+		eth_broadcast_addr(link->broadcast);
-+	} else {
++	else
 +		return false;
-+	}
-+	link->name = net_view_names[ifindex];
-+	link->index = ifindex;
++	if (index == NET_VIEW_ETH_IFINDEX)
++		memcpy(link->hw + ETH_ALEN - sizeof(own), &own, sizeof(own));
++	link->index = index;
 +	return true;
 +}
 +
-+int net_view_index(const struct net *net, const char *name)
- {
--	if (need_copyout)
--		*need_copyout = true;
-+	struct net_view_link link;
-+	int i;
-+
-+	for (i = 1; i <= NET_VIEW_LINKS; i++)
-+		if (net_view_link(net, i, &link) &&
-+		    !strncmp(name, link.name, IFNAMSIZ))
-+			return i;
-+	return 0;
-+}
-+
-+static __be32 net_view_brd(const struct net_view_link *link)
++static int net_view_index(const struct net *net, const char *name)
 +{
-+	return link->flags & IFF_BROADCAST ?
-+	       link->inet | ~inet_make_mask(link->prefixlen) : 0;
++	struct net_view_link link;
++	int index;
++
++	for (index = 1; index <= NET_VIEW_LINKS; index++)
++		if (net_view_link(net, index, &link) &&
++		    !strncmp(name, link.name, IFNAMSIZ))
++			return index;
++	return 0;
 +}
 +
 +static void net_view_sin(struct sockaddr *sa, __be32 addr)
@@ -200,301 +146,124 @@ NLM_F_EXCL succeeds where Linux says EEXIST; deleting eth0 is refused.
 +	sin->sin_addr.s_addr = addr;
 +}
 +
-+static int net_view_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr)
++int dev_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr,
++	      void __user *data, bool *need_copyout)
 +{
-+	struct sockaddr_in *sin = (struct sockaddr_in *)&ifr->ifr_addr;
 +	struct net_view_link link;
-+	bool same;
++	int index = cmd == SIOCGIFNAME ? ifr->ifr_ifindex :
++					 net_view_index(net, ifr->ifr_name);
 +
- 	if (cmd == SIOCGIFNAME) {
--		if (ifr->ifr_ifindex != LOOPBACK_IFINDEX)
-+		if (!net_view_link(net, ifr->ifr_ifindex, &link))
- 			return -ENODEV;
--		strscpy(ifr->ifr_name, NODEV_LINK);
++	if (need_copyout)
++		*need_copyout = cmd != SIOCSIFFLAGS;
++	if (!net_view_link(net, index, &link))
++		return -ENODEV;
++	switch (cmd) {
++	case SIOCGIFNAME:
 +		strscpy(ifr->ifr_name, link.name);
- 		return 0;
- 	}
--	if (strncmp(ifr->ifr_name, NODEV_LINK, IFNAMSIZ))
-+	if (!net_view_link(net, net_view_index(net, ifr->ifr_name), &link))
- 		return -ENODEV;
- 	switch (cmd) {
- 	case SIOCGIFINDEX:
--		ifr->ifr_ifindex = LOOPBACK_IFINDEX;
-+		ifr->ifr_ifindex = link.index;
- 		return 0;
- 	case SIOCGIFFLAGS:
--		ifr->ifr_flags = NODEV_LINK_FLAGS;
++		return 0;
++	case SIOCGIFINDEX:
++		ifr->ifr_ifindex = index;
++		return 0;
++	case SIOCGIFFLAGS:
 +		ifr->ifr_flags = (short)link.flags;
- 		return 0;
- 	case SIOCGIFMTU:
--		ifr->ifr_mtu = NODEV_LINK_MTU;
++		return 0;
++	case SIOCGIFMTU:
 +		ifr->ifr_mtu = link.mtu;
- 		return 0;
-+	case SIOCGIFTXQLEN:
-+		ifr->ifr_qlen = DEFAULT_TX_QUEUE_LEN;
 +		return 0;
 +	case SIOCGIFHWADDR:
-+		memcpy(ifr->ifr_hwaddr.sa_data, link.addr, ETH_ALEN);
++		memset(&ifr->ifr_hwaddr, 0, sizeof(ifr->ifr_hwaddr));
++		memcpy(ifr->ifr_hwaddr.sa_data, link.hw, ETH_ALEN);
 +		ifr->ifr_hwaddr.sa_family = link.type;
 +		return 0;
 +	case SIOCGIFADDR:
-+	case SIOCGIFDSTADDR:
-+		net_view_sin(&ifr->ifr_addr, link.inet);
-+		return 0;
-+	case SIOCGIFBRDADDR:
-+		net_view_sin(&ifr->ifr_broadaddr, net_view_brd(&link));
++		net_view_sin(&ifr->ifr_addr, link.addr);
 +		return 0;
 +	case SIOCGIFNETMASK:
 +		net_view_sin(&ifr->ifr_netmask, inet_make_mask(link.prefixlen));
 +		return 0;
 +	case SIOCSIFFLAGS:
-+		same = !(((u16)ifr->ifr_flags ^ link.flags) & ~IFF_VOLATILE);
-+		break;
-+	case SIOCSIFMTU:
-+		same = ifr->ifr_mtu == link.mtu;
-+		break;
-+	case SIOCSIFADDR:
-+		same = sin->sin_addr.s_addr == link.inet;
-+		break;
-+	case SIOCSIFNETMASK:
-+		same = sin->sin_addr.s_addr == inet_make_mask(link.prefixlen);
-+		break;
-+	default:
-+		return -EOPNOTSUPP;
- 	}
--	return -EOPNOTSUPP;
-+	return same && ns_capable(net->user_ns, CAP_NET_ADMIN) ? 0 : -EPERM;
++		if (!ns_capable(net->user_ns, CAP_NET_ADMIN) ||
++		    (((u16)ifr->ifr_flags ^ link.flags) & ~IFF_VOLATILE))
++			return -EPERM;
++		return 0;
++	}
++	return -EOPNOTSUPP;
 +}
 +
-+/* As with IPv4, an interface's IPv4 addresses are an AF_INET socket's to ask for. */
-+static bool net_view_inet_cmd(unsigned int cmd)
++int dev_ifconf(struct net *net, struct ifconf __user *uifc)
 +{
-+	return cmd == SIOCGIFADDR || cmd == SIOCGIFDSTADDR ||
-+	       cmd == SIOCGIFBRDADDR || cmd == SIOCGIFNETMASK ||
-+	       cmd == SIOCSIFADDR || cmd == SIOCSIFNETMASK;
-+}
-+
-+int dev_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr,
-+	      void __user *data, bool *need_copyout)
-+{
-+	if (need_copyout)
-+		*need_copyout = true;
-+	return net_view_inet_cmd(cmd) ? -ENOTTY : net_view_ioctl(net, cmd, ifr);
-+}
-+
-+int devinet_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr)
-+{
-+	return net_view_inet_cmd(cmd) ? net_view_ioctl(net, cmd, ifr) : -ENOIOCTLCMD;
- }
- 
- int dev_ifconf(struct net *net, struct ifconf __user *uifc)
- {
--	return -ENODEV;
 +	struct net_view_link link;
 +	struct ifconf ifc;
-+	struct ifreq ifr;
-+	int i, done = 0;
++	int index, done = 0;
 +
 +	if (copy_from_user(&ifc, uifc, sizeof(ifc)))
 +		return -EFAULT;
-+	for (i = 1; i <= NET_VIEW_LINKS; i++) {
-+		if (!net_view_link(net, i, &link))
++	for (index = 1; index <= NET_VIEW_LINKS; index++) {
++		struct ifreq ifr = {};
++
++		if (!net_view_link(net, index, &link))
 +			continue;
 +		if (ifc.ifc_buf) {
-+			if (ifc.ifc_len - done < (int)sizeof(ifr))
++			if (done + (int)sizeof(ifr) > ifc.ifc_len)
 +				break;
-+			memset(&ifr, 0, sizeof(ifr));
 +			strscpy(ifr.ifr_name, link.name);
-+			net_view_sin(&ifr.ifr_addr, link.inet);
++			net_view_sin(&ifr.ifr_addr, link.addr);
 +			if (copy_to_user(ifc.ifc_buf + done, &ifr, sizeof(ifr)))
 +				return -EFAULT;
 +		}
 +		done += sizeof(ifr);
 +	}
 +	return put_user(done, &uifc->ifc_len);
- }
- 
- int ethtool_get_phc_vclocks(struct net_device *dev, int **vclock_index)
-@@ -189,7 +356,9 @@ u32 skb_get_poff(const struct sk_buff *skb)
- 	return 0;
- }
- 
--static int nodev_fill_link(struct sk_buff *skb, u32 portid, u32 seq, int flags)
-+static int net_view_fill_link(struct sk_buff *skb,
-+			      const struct net_view_link *link, u32 portid,
-+			      u32 seq, int flags)
- {
- 	struct nlmsghdr *nlh = nlmsg_put(skb, portid, seq, RTM_NEWLINK,
- 					 sizeof(struct ifinfomsg), flags);
-@@ -199,12 +368,17 @@ static int nodev_fill_link(struct sk_buff *skb, u32 portid, u32 seq, int flags)
- 		return -EMSGSIZE;
- 	ifm = nlmsg_data(nlh);
- 	*ifm = (struct ifinfomsg){
--		.ifi_type = ARPHRD_LOOPBACK,
--		.ifi_index = LOOPBACK_IFINDEX,
--		.ifi_flags = NODEV_LINK_FLAGS | IFF_LOWER_UP,
-+		.ifi_type = link->type,
-+		.ifi_index = link->index,
-+		.ifi_flags = link->flags,
- 	};
--	if (nla_put_string(skb, IFLA_IFNAME, NODEV_LINK) ||
--	    nla_put_u32(skb, IFLA_MTU, NODEV_LINK_MTU)) {
-+	if (nla_put_string(skb, IFLA_IFNAME, link->name) ||
-+	    nla_put_u32(skb, IFLA_TXQLEN, DEFAULT_TX_QUEUE_LEN) ||
-+	    nla_put_u8(skb, IFLA_OPERSTATE, link->operstate) ||
-+	    nla_put_u32(skb, IFLA_MTU, link->mtu) ||
-+	    nla_put_string(skb, IFLA_QDISC, NET_VIEW_QDISC) ||
-+	    nla_put(skb, IFLA_ADDRESS, ETH_ALEN, link->addr) ||
-+	    nla_put(skb, IFLA_BROADCAST, ETH_ALEN, link->broadcast)) {
- 		nlmsg_cancel(skb, nlh);
- 		return -EMSGSIZE;
- 	}
-@@ -212,27 +386,39 @@ static int nodev_fill_link(struct sk_buff *skb, u32 portid, u32 seq, int flags)
- 	return 0;
- }
- 
--static int nodev_fill_addr(struct sk_buff *skb, struct netlink_callback *cb,
--			   __be32 addr, u8 prefixlen, u8 scope)
-+static int net_view_fill_addr(struct sk_buff *skb, struct netlink_callback *cb,
-+			      const struct net_view_link *link, int family)
- {
-+	struct ifa_cacheinfo ci = {
-+		.ifa_prefered = INFINITY_LIFE_TIME,
-+		.ifa_valid = INFINITY_LIFE_TIME,
-+	};
- 	struct nlmsghdr *nlh = nlmsg_put(skb, NETLINK_CB(cb->skb).portid,
- 					 cb->nlh->nlmsg_seq, RTM_NEWADDR,
- 					 sizeof(struct ifaddrmsg), NLM_F_MULTI);
- 	struct ifaddrmsg *ifa;
++}
++
++static int net_view_fill(struct sk_buff *skb, int type,
++			 const struct net_view_link *link, u32 portid, u32 seq,
++			 int flags)
++{
++	size_t len = type == RTM_NEWADDR ? sizeof(struct ifaddrmsg) :
++		     type == RTM_NEWROUTE ? sizeof(struct rtmsg) :
++					    sizeof(struct ifinfomsg);
++	struct nlmsghdr *nlh = nlmsg_put(skb, portid, seq, type, len, flags);
 +	int err;
- 
- 	if (!nlh)
- 		return -EMSGSIZE;
- 	ifa = nlmsg_data(nlh);
- 	*ifa = (struct ifaddrmsg){
--		.ifa_family = AF_INET,
--		.ifa_prefixlen = prefixlen,
-+		.ifa_family = family,
-+		.ifa_prefixlen = family == AF_INET ? link->prefixlen :
-+				 NET_VIEW_LO6_PREFIXLEN,
- 		.ifa_flags = IFA_F_PERMANENT,
--		.ifa_scope = scope,
--		.ifa_index = LOOPBACK_IFINDEX,
-+		.ifa_scope = link->scope,
-+		.ifa_index = link->index,
- 	};
--	if (nla_put_in_addr(skb, IFA_ADDRESS, addr) ||
--	    nla_put_in_addr(skb, IFA_LOCAL, addr) ||
--	    nla_put_string(skb, IFA_LABEL, NODEV_LINK)) {
-+	if (family == AF_INET6)
-+		err = nla_put_in6_addr(skb, IFA_ADDRESS, &net_view_lo6);
-+	else
-+		err = nla_put_in_addr(skb, IFA_ADDRESS, link->inet) ||
-+		      nla_put_in_addr(skb, IFA_LOCAL, link->inet) ||
-+		      (net_view_brd(link) &&
-+		       nla_put_in_addr(skb, IFA_BROADCAST, net_view_brd(link))) ||
-+		      nla_put_string(skb, IFA_LABEL, link->name);
-+	if (err || nla_put(skb, IFA_CACHEINFO, sizeof(ci), &ci)) {
- 		nlmsg_cancel(skb, nlh);
- 		return -EMSGSIZE;
- 	}
-@@ -240,60 +426,319 @@ static int nodev_fill_addr(struct sk_buff *skb, struct netlink_callback *cb,
- 	return 0;
- }
- 
--/* A dump is one message long, or two: it is done when it is called again. */
-+struct net_view_route {
-+	__be32	dst;
-+	__be32	gw;
-+	__be32	src;
-+	u8	dst_len;
-+	u8	table;
-+	u8	protocol;
-+	u8	scope;
-+	u8	type;
-+	int	oif;
-+};
-+
-+static struct net_view_route net_view_route(const struct net_view_link *link,
-+					    __be32 dst, u8 dst_len, u8 type)
-+{
-+	return (struct net_view_route){
-+		.dst = dst,
-+		.src = link->inet,
-+		.dst_len = dst_len,
-+		.table = type == RTN_UNICAST ? RT_TABLE_MAIN : RT_TABLE_LOCAL,
-+		.protocol = RTPROT_KERNEL,
-+		.scope = type == RTN_LOCAL ? RT_SCOPE_HOST : RT_SCOPE_LINK,
-+		.type = type,
-+		.oif = link->index,
-+	};
-+}
-+
-+/* The routes that the links' addresses make, main table first as Linux dumps them, and the default route to a relay. */
-+static int net_view_routes(const struct net *net, struct net_view_route *rt)
-+{
-+	struct net_view_link link[NET_VIEW_LINKS];
-+	int i, n = 0, links = 0;
-+	__be32 mask;
-+
-+	for (i = 1; i <= NET_VIEW_LINKS; i++)
-+		links += net_view_link(net, i, &link[links]);
-+	for (i = 0; i < links; i++) {
-+		mask = inet_make_mask(link[i].prefixlen);
-+		if (link[i].flags & IFF_LOOPBACK)
-+			continue;
-+		if (READ_ONCE(net->unx.inet_relay)) {
-+			rt[n] = net_view_route(&link[i], 0, 0, RTN_UNICAST);
-+			rt[n].gw = (link[i].inet & mask) | htonl(NET_VIEW_GATEWAY);
-+			rt[n].protocol = RTPROT_BOOT;
-+			rt[n++].scope = RT_SCOPE_UNIVERSE;
-+		}
-+		rt[n++] = net_view_route(&link[i], link[i].inet & mask,
-+					 link[i].prefixlen, RTN_UNICAST);
-+	}
-+	for (i = 0; i < links; i++) {
-+		mask = inet_make_mask(link[i].prefixlen);
-+		if (link[i].flags & IFF_LOOPBACK)
-+			rt[n++] = net_view_route(&link[i], link[i].inet & mask,
-+						 link[i].prefixlen, RTN_LOCAL);
-+		rt[n++] = net_view_route(&link[i], link[i].inet,
-+					 NET_VIEW_HOST_PREFIXLEN, RTN_LOCAL);
-+		rt[n++] = net_view_route(&link[i], link[i].inet | ~mask,
-+					 NET_VIEW_HOST_PREFIXLEN, RTN_BROADCAST);
-+	}
-+	return n;
-+}
-+
-+static int net_view_fill_route(struct sk_buff *skb,
-+			       const struct net_view_route *rt, u32 portid,
-+			       u32 seq, int flags, u32 rtm_flags)
-+{
-+	struct nlmsghdr *nlh = nlmsg_put(skb, portid, seq, RTM_NEWROUTE,
-+					 sizeof(struct rtmsg), flags);
-+	struct rtmsg *rtm;
 +
 +	if (!nlh)
 +		return -EMSGSIZE;
-+	rtm = nlmsg_data(nlh);
-+	*rtm = (struct rtmsg){
-+		.rtm_family = AF_INET,
-+		.rtm_dst_len = rt->dst_len,
-+		.rtm_table = rt->table,
-+		.rtm_protocol = rt->protocol,
-+		.rtm_scope = rt->scope,
-+		.rtm_type = rt->type,
-+		.rtm_flags = rtm_flags,
-+	};
-+	/* In Linux's order: nmap reads a route get's reply four bytes short. */
-+	if (nla_put_u32(skb, RTA_TABLE, rt->table) ||
-+	    (rt->dst_len && nla_put_in_addr(skb, RTA_DST, rt->dst)) ||
-+	    nla_put_u32(skb, RTA_OIF, rt->oif) ||
-+	    (rt->protocol != RTPROT_BOOT &&
-+	     nla_put_in_addr(skb, RTA_PREFSRC, rt->src)) ||
-+	    (rt->gw && nla_put_in_addr(skb, RTA_GATEWAY, rt->gw)) ||
-+	    (rtm_flags & RTM_F_CLONED &&
-+	     nla_put_u32(skb, RTA_UID, from_kuid_munged(current_user_ns(),
-+							 current_uid())))) {
++	if (type == RTM_NEWADDR) {
++		*(struct ifaddrmsg *)nlmsg_data(nlh) = (struct ifaddrmsg){
++			.ifa_family = AF_INET,
++			.ifa_prefixlen = link->prefixlen,
++			.ifa_flags = IFA_F_PERMANENT,
++			.ifa_scope = link->scope,
++			.ifa_index = link->index,
++		};
++		err = nla_put_in_addr(skb, IFA_ADDRESS, link->addr) ||
++		      nla_put_in_addr(skb, IFA_LOCAL, link->addr) ||
++		      nla_put_string(skb, IFA_LABEL, link->name);
++	} else if (type == RTM_NEWROUTE) {
++		__be32 mask = inet_make_mask(link->prefixlen);
++
++		*(struct rtmsg *)nlmsg_data(nlh) = (struct rtmsg){
++			.rtm_family = AF_INET,
++			.rtm_table = RT_TABLE_MAIN,
++			.rtm_protocol = RTPROT_BOOT,
++			.rtm_scope = RT_SCOPE_UNIVERSE,
++			.rtm_type = RTN_UNICAST,
++		};
++		err = nla_put_u32(skb, RTA_OIF, link->index) ||
++		      nla_put_in_addr(skb, RTA_GATEWAY, (link->addr & mask) |
++				      htonl(NET_VIEW_GATEWAY_HOST));
++	} else {
++		*(struct ifinfomsg *)nlmsg_data(nlh) = (struct ifinfomsg){
++			.ifi_type = link->type,
++			.ifi_index = link->index,
++			.ifi_flags = link->flags,
++		};
++		err = nla_put_string(skb, IFLA_IFNAME, link->name) ||
++		      nla_put_u32(skb, IFLA_MTU, link->mtu) ||
++		      nla_put_u32(skb, IFLA_TXQLEN, DEFAULT_TX_QUEUE_LEN) ||
++		      nla_put(skb, IFLA_ADDRESS, ETH_ALEN, link->hw);
++	}
++	if (err) {
 +		nlmsg_cancel(skb, nlh);
 +		return -EMSGSIZE;
 +	}
@@ -502,164 +271,58 @@ NLM_F_EXCL succeeds where Linux says EEXIST; deleting eth0 is refused.
 +	return 0;
 +}
 +
-+static int net_view_route_show(struct seq_file *seq, void *v)
++/* Links, IPv4 addresses or eth0's default route; other dumps are empty. */
++static int net_view_dump(struct sk_buff *skb, struct netlink_callback *cb)
 +{
-+	struct net_view_route rt[NET_VIEW_ROUTES];
-+	int i, n = net_view_routes(seq_file_single_net(seq), rt);
-+
-+	seq_printf(seq, "%-*s\n", NET_VIEW_ROUTE_LINE,
-+		   "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT");
-+	for (i = 0; i < n; i++) {
-+		if (rt[i].table != RT_TABLE_MAIN)
-+			continue;
-+		seq_setwidth(seq, NET_VIEW_ROUTE_LINE);
-+		seq_printf(seq, "%s\t%08X\t%08X\t%04X\t0\t0\t0\t%08X\t0\t0\t0",
-+			   net_view_names[rt[i].oif], (__force u32)rt[i].dst,
-+			   (__force u32)rt[i].gw,
-+			   RTF_UP | (rt[i].gw ? RTF_GATEWAY : 0),
-+			   (__force u32)inet_make_mask(rt[i].dst_len));
-+		seq_pad(seq, '\n');
-+	}
-+	return 0;
-+}
-+
-+/* Part i of a dump: 0 when it is written or there is none, -ENOENT past the last. */
-+static int net_view_dump_one(struct sk_buff *skb, struct netlink_callback *cb,
-+			     unsigned long i)
-+{
-+	u8 family = nlmsg_len(cb->nlh) ? *(u8 *)nlmsg_data(cb->nlh) : AF_UNSPEC;
-+	struct net_view_route rt[NET_VIEW_ROUTES];
-+	struct net *net = sock_net(skb->sk);
++	u8 family = ((struct rtgenmsg *)nlmsg_data(cb->nlh))->rtgen_family;
++	int type = cb->nlh->nlmsg_type, err = 0;
 +	struct net_view_link link;
-+	int part;
++	unsigned long index;
 +
-+	switch (cb->nlh->nlmsg_type) {
-+	case RTM_GETLINK:
-+		if (i >= NET_VIEW_LINKS)
-+			return -ENOENT;
-+		if (!net_view_link(net, i + 1, &link))
-+			return 0;
-+		return net_view_fill_link(skb, &link,
-+					  NETLINK_CB(cb->skb).portid,
-+					  cb->nlh->nlmsg_seq, NLM_F_MULTI);
-+	case RTM_GETADDR:
-+		/* Each link's IPv4 address, then each one's IPv6 address. */
-+		if (i >= 2 * NET_VIEW_LINKS)
-+			return -ENOENT;
-+		part = i < NET_VIEW_LINKS ? AF_INET : AF_INET6;
-+		if (!net_view_link(net, i % NET_VIEW_LINKS + 1, &link) ||
-+		    ((family == AF_INET || family == AF_INET6) &&
-+		     family != part) ||
-+		    (part == AF_INET6 && link.index != LOOPBACK_IFINDEX))
-+			return 0;
-+		return net_view_fill_addr(skb, cb, &link, part);
-+	case RTM_GETROUTE:
-+		if (family == AF_INET6 || i >= net_view_routes(net, rt))
-+			return -ENOENT;
-+		return net_view_fill_route(skb, &rt[i],
-+					   NETLINK_CB(cb->skb).portid,
-+					   cb->nlh->nlmsg_seq, NLM_F_MULTI, 0);
++	if (type != RTM_GETLINK &&
++	    ((type != RTM_GETADDR && type != RTM_GETROUTE) ||
++	     (family != AF_UNSPEC && family != AF_INET)))
++		return 0;
++	for (index = cb->args[0] + 1; index <= NET_VIEW_LINKS; index++) {
++		if (net_view_link(sock_net(skb->sk), index, &link) &&
++		    (type != RTM_GETROUTE || index == NET_VIEW_ETH_IFINDEX)) {
++			err = net_view_fill(skb, type & ~RTNL_KIND_MASK, &link,
++					    NETLINK_CB(cb->skb).portid,
++					    cb->nlh->nlmsg_seq, NLM_F_MULTI);
++			if (err)
++				break;
++		}
++		cb->args[0] = index;
 +	}
-+	return -ENOENT;
++	return err && !skb->len ? err : skb->len;
 +}
 +
- static int nodev_dump(struct sk_buff *skb, struct netlink_callback *cb)
- {
--	__be32 own = READ_ONCE(sock_net(skb->sk)->unx.inet_address);
- 	int err;
- 
--	if (cb->args[0])
--		return 0;
--	cb->args[0] = 1;
--	if (cb->nlh->nlmsg_type == RTM_GETLINK) {
--		err = nodev_fill_link(skb, NETLINK_CB(cb->skb).portid,
--				      cb->nlh->nlmsg_seq, NLM_F_MULTI);
--	} else {
--		err = nodev_fill_addr(skb, cb, htonl(INADDR_LOOPBACK), 8,
--				      RT_SCOPE_HOST);
--		if (!err && own)
--			err = nodev_fill_addr(skb, cb, own, 32,
--					      RT_SCOPE_UNIVERSE);
-+	while (!(err = net_view_dump_one(skb, cb, cb->args[0])))
-+		cb->args[0]++;
-+	return err == -EMSGSIZE && !skb->len ? err : skb->len;
-+}
-+
-+/* The index of the link that a request names by index or, without one, by name. */
-+static int net_view_named(const struct net *net, const struct nlmsghdr *nlh,
-+			  int index)
++/* The link that a link request names by index or, without one, by name. */
++static bool net_view_named(const struct net *net, const struct nlmsghdr *nlh,
++			   struct net_view_link *link)
 +{
-+	struct nlattr *name = nlmsg_find_attr(nlh, sizeof(struct ifinfomsg),
-+					      IFLA_IFNAME);
-+	char buf[IFNAMSIZ];
-+
-+	if (index || !name || nla_strscpy(buf, name, sizeof(buf)) < 0)
-+		return index;
-+	return net_view_index(net, buf);
-+}
-+
-+static int net_view_get_link(struct sk_buff *reply, struct sk_buff *skb,
-+			     struct nlmsghdr *nlh)
-+{
-+	struct ifinfomsg *ifm = nlmsg_data(nlh);
-+	struct net *net = sock_net(skb->sk);
-+	struct net_view_link link;
++	const struct ifinfomsg *ifm = nlmsg_data(nlh);
++	char name[IFNAMSIZ] = "";
++	struct nlattr *a;
 +
 +	if (nlmsg_len(nlh) < sizeof(*ifm))
-+		return -EINVAL;
-+	if (!net_view_link(net, net_view_named(net, nlh, ifm->ifi_index),
-+			   &link))
-+		return -ENODEV;
-+	return net_view_fill_link(reply, &link, NETLINK_CB(skb).portid,
-+				  nlh->nlmsg_seq, 0);
++		return false;
++	a = nlmsg_find_attr(nlh, sizeof(*ifm), IFLA_IFNAME);
++	if (!ifm->ifi_index && a)
++		nla_strscpy(name, a, sizeof(name));
++	return net_view_link(net, ifm->ifi_index ?: net_view_index(net, name),
++			     link);
 +}
 +
-+/* As ip route get: the longest prefix that holds the address, and lo for a local one. */
-+static int net_view_get_route(struct sk_buff *reply, struct sk_buff *skb,
-+			      struct nlmsghdr *nlh)
-+{
-+	struct net_view_route rt[NET_VIEW_ROUTES], *best = NULL;
-+	struct rtmsg *rtm = nlmsg_data(nlh);
-+	struct nlattr *dst;
-+	__be32 addr = 0;
-+	int i, n;
-+
-+	if (nlmsg_len(nlh) < sizeof(*rtm) || rtm->rtm_family != AF_INET)
-+		return -EOPNOTSUPP;
-+	dst = nlmsg_find_attr(nlh, sizeof(*rtm), RTA_DST);
-+	if (dst && nla_len(dst) >= sizeof(addr))
-+		addr = nla_get_in_addr(dst);
-+	n = net_view_routes(sock_net(skb->sk), rt);
-+	for (i = 0; i < n; i++)
-+		if (!((addr ^ rt[i].dst) & inet_make_mask(rt[i].dst_len)) &&
-+		    (!best || rt[i].dst_len > best->dst_len))
-+			best = &rt[i];
-+	if (!best)
-+		return -ENETUNREACH;
-+	if (best->type == RTN_LOCAL)
-+		best->oif = LOOPBACK_IFINDEX;
-+	best->dst = addr;
-+	best->dst_len = NET_VIEW_HOST_PREFIXLEN;
-+	best->table = RT_TABLE_MAIN;
-+	best->protocol = RTPROT_UNSPEC;
-+	best->scope = RT_SCOPE_UNIVERSE;
-+	return net_view_fill_route(reply, best, NETLINK_CB(skb).portid,
-+				   nlh->nlmsg_seq, 0, RTM_F_CLONED);
-+}
-+
-+/*
-+ * A change to what is already so is done, as when a runtime brings lo up; one
-+ * that Linux would make is refused, as it is to a container without
-+ * CAP_NET_ADMIN, and one that Linux refuses fails as there.
-+ */
++/* Only a request for what already is succeeds, and it changes nothing. */
 +static int net_view_change(struct sk_buff *skb, struct nlmsghdr *nlh)
 +{
-+	struct ifinfomsg *ifm = nlmsg_data(nlh);
-+	struct ifaddrmsg *ifa = nlmsg_data(nlh);
-+	struct rtgenmsg *rtg = nlmsg_data(nlh);
++	const struct ifinfomsg *ifm = nlmsg_data(nlh);
++	const struct ifaddrmsg *ifa = nlmsg_data(nlh);
 +	struct net *net = sock_net(skb->sk);
 +	struct net_view_link link;
-+	unsigned int flags;
++	unsigned int change;
++	bool found = false;
 +	struct nlattr *a;
 +	int rem;
 +
@@ -668,169 +331,125 @@ NLM_F_EXCL succeeds where Linux says EEXIST; deleting eth0 is refused.
 +	switch (nlh->nlmsg_type) {
 +	case RTM_NEWLINK:
 +	case RTM_SETLINK:
-+		if (nlmsg_len(nlh) < sizeof(*ifm) ||
-+		    !net_view_link(net, net_view_named(net, nlh, ifm->ifi_index),
-+				   &link))
++		if ((nlh->nlmsg_flags & NLM_F_EXCL) ||
++		    !net_view_named(net, nlh, &link))
 +			break;
 +		nlmsg_for_each_attr(a, nlh, sizeof(*ifm), rem)
-+			if (nla_type(a) != IFLA_IFNAME)
++			if (nla_type(a) != IFLA_IFNAME ||
++			    nla_strcmp(a, link.name))
 +				return -EPERM;
-+		flags = ifm->ifi_change ? (ifm->ifi_flags & ifm->ifi_change) |
-+					  (link.flags & ~ifm->ifi_change) :
-+					  ifm->ifi_flags ?: link.flags;
-+		return (flags ^ link.flags) & ~IFF_VOLATILE ? -EPERM : 0;
-+	case RTM_DELLINK:
-+		return -EOPNOTSUPP;
++		change = ifm->ifi_change ?: (ifm->ifi_flags ? ~0U : 0);
++		return (ifm->ifi_flags ^ link.flags) & change & ~IFF_VOLATILE ?
++		       -EPERM : 0;
 +	case RTM_NEWADDR:
-+	case RTM_DELADDR:
-+	case RTM_NEWROUTE:
-+	case RTM_DELROUTE:
-+		if (rtg->rtgen_family != AF_INET)
-+			return -EOPNOTSUPP;
-+		if (nlh->nlmsg_type != RTM_NEWADDR ||
-+		    nlmsg_len(nlh) < sizeof(*ifa) ||
++		if (nlmsg_len(nlh) < sizeof(*ifa) ||
++		    ifa->ifa_family != AF_INET ||
 +		    !net_view_link(net, ifa->ifa_index, &link) ||
 +		    ifa->ifa_prefixlen != link.prefixlen)
 +			break;
-+		a = nlmsg_find_attr(nlh, sizeof(*ifa), IFA_LOCAL) ?:
-+		    nlmsg_find_attr(nlh, sizeof(*ifa), IFA_ADDRESS);
-+		if (a && nla_len(a) == sizeof(link.inet) &&
-+		    nla_get_in_addr(a) == link.inet)
-+			return 0;
- 	}
--	return err ?: skb->len;
++		nlmsg_for_each_attr(a, nlh, sizeof(*ifa), rem) {
++			if (nla_type(a) != IFA_LOCAL &&
++			    nla_type(a) != IFA_ADDRESS)
++				continue;
++			if (nla_len(a) != sizeof(link.addr) ||
++			    nla_get_in_addr(a) != link.addr)
++				return -EPERM;
++			found = true;
++		}
++		return found ? 0 : -EPERM;
++	}
 +	return -EPERM;
- }
- 
- static int nodev_rcv_msg(struct sk_buff *skb, struct nlmsghdr *nlh,
- 			 struct netlink_ext_ack *extack)
- {
- 	struct net *net = sock_net(skb->sk);
--	struct ifinfomsg *ifm = nlmsg_data(nlh);
- 	struct netlink_dump_control dump = { .dump = nodev_dump };
--	bool get = nlh->nlmsg_type == RTM_GETLINK;
-+	u16 type = nlh->nlmsg_type;
- 	struct sk_buff *reply;
--	struct nlattr *name;
-+	int err;
- 
--	if ((get || nlh->nlmsg_type == RTM_GETADDR) &&
-+	if (nlmsg_len(nlh) < sizeof(struct rtgenmsg))
-+		return 0;
-+	if ((type == RTM_GETLINK || type == RTM_GETADDR ||
-+	     type == RTM_GETROUTE || type == RTM_GETNEIGH) &&
- 	    (nlh->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP)
- 		return netlink_dump_start(net->rtnl, skb, nlh, &dump);
--	if (!get && nlh->nlmsg_type != RTM_NEWLINK &&
--	    nlh->nlmsg_type != RTM_SETLINK)
-+	if (rtnl_msgtype_kind(type) != RTNL_KIND_GET)
-+		return net_view_change(skb, nlh);
-+	if (type != RTM_GETLINK && type != RTM_GETROUTE)
- 		return -EOPNOTSUPP;
--	if (nlmsg_len(nlh) < sizeof(*ifm))
--		return -EINVAL;
--	name = nlmsg_find_attr(nlh, sizeof(*ifm), IFLA_IFNAME);
--	if (ifm->ifi_index ? ifm->ifi_index != LOOPBACK_IFINDEX :
--			     !name || nla_strcmp(name, NODEV_LINK))
--		return get ? -ENODEV : -EOPNOTSUPP;
--	/* The one link there is cannot be changed, and is up as asked. */
--	if (!get)
--		return 0;
- 
- 	reply = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
- 	if (!reply)
- 		return -ENOBUFS;
--	if (nodev_fill_link(reply, NETLINK_CB(skb).portid, nlh->nlmsg_seq, 0)) {
-+	err = type == RTM_GETLINK ? net_view_get_link(reply, skb, nlh) :
-+				    net_view_get_route(reply, skb, nlh);
-+	if (err) {
- 		kfree_skb(reply);
--		return -EMSGSIZE;
-+		return err;
- 	}
- 	return nlmsg_unicast(net->rtnl, reply, NETLINK_CB(skb).portid);
- }
-@@ -311,11 +756,20 @@ static int __net_init nodev_net_init(struct net *net)
- 	};
- 
- 	net->rtnl = netlink_kernel_create(net, NETLINK_ROUTE, &cfg);
--	return net->rtnl ? 0 : -ENOMEM;
-+	if (!net->rtnl)
-+		return -ENOMEM;
-+	if (IS_ENABLED(CONFIG_PROC_FS) &&
-+	    !proc_create_net_single(NET_VIEW_ROUTE_FILE, 0444, net->proc_net,
-+				    net_view_route_show, NULL)) {
-+		netlink_kernel_release(net->rtnl);
-+		return -ENOMEM;
-+	}
-+	return 0;
- }
- 
- static void __net_exit nodev_net_exit(struct net *net)
- {
-+	remove_proc_entry(NET_VIEW_ROUTE_FILE, net->proc_net);
- 	netlink_kernel_release(net->rtnl);
- }
- 
---- a/net/unix/af_unix.c
-+++ b/net/unix/af_unix.c
-@@ -89,6 +89,7 @@
- #include <linux/in.h>
- #include <linux/inet.h>
- #include <linux/init.h>
-+#include <linux/inetdevice.h>
- #include <linux/ip.h>
- #include <linux/jhash.h>
- #include <linux/kernel.h>
-@@ -6072,6 +6073,33 @@ static void __net_exit unix_inet_net_pre_exit(struct net *net)
- 		xa_erase(&unix_inet_nets, (__force u32)net->unx.inet_address);
- }
- 
-+/* As with IPv4, an AF_INET socket answers for its interfaces' IPv4 addresses. */
-+static int unix_inet_ioctl(struct socket *sock, unsigned int cmd,
-+			   unsigned long arg)
-+{
-+	void __user *argp = (void __user *)arg;
-+	struct ifreq ifr;
-+	int err;
-+
-+	switch (cmd) {
-+	case SIOCGIFADDR:
-+	case SIOCGIFDSTADDR:
-+	case SIOCGIFBRDADDR:
-+	case SIOCGIFNETMASK:
-+	case SIOCSIFADDR:
-+	case SIOCSIFNETMASK:
-+		if (unix_sk(sock->sk)->inet6)
-+			break;
-+		if (get_user_ifreq(&ifr, NULL, argp))
-+			return -EFAULT;
-+		err = devinet_ioctl(sock_net(sock->sk), cmd, &ifr);
-+		if (!err && put_user_ifreq(&ifr, argp))
-+			err = -EFAULT;
-+		return err;
-+	}
-+	return unix_ioctl(sock, cmd, arg);
 +}
 +
- static const struct proto_ops unix_inet_stream_ops = {
- 	.family =	PF_UNIX,
- 	.owner =	THIS_MODULE,
-@@ -6082,7 +6110,7 @@ static const struct proto_ops unix_inet_stream_ops = {
- 	.accept =	unix_inet_accept,
- 	.getname =	unix_inet_getname,
- 	.poll =		unix_inet_poll,
--	.ioctl =	unix_ioctl,
-+	.ioctl =	unix_inet_ioctl,
- 	.listen =	unix_inet_listen,
- 	.shutdown =	unix_inet_shutdown,
- 	.setsockopt =	unix_inet_setsockopt,
-@@ -6106,7 +6134,7 @@ static const struct proto_ops unix_inet_dgram_ops = {
- 	.accept =	sock_no_accept,
- 	.getname =	unix_inet_getname,
- 	.poll =		unix_dgram_poll,
--	.ioctl =	unix_ioctl,
-+	.ioctl =	unix_inet_ioctl,
- 	.listen =	sock_no_listen,
- 	.shutdown =	unix_inet_shutdown,
- 	.setsockopt =	unix_inet_setsockopt,
++static int net_view_rcv_msg(struct sk_buff *skb, struct nlmsghdr *nlh,
++			    struct netlink_ext_ack *extack)
++{
++	struct net *net = sock_net(skb->sk);
++	struct netlink_dump_control dump = { .dump = net_view_dump };
++	struct net_view_link link;
++	struct sk_buff *reply;
++	int err;
++
++	if (nlh->nlmsg_type > RTM_MAX)
++		return -EOPNOTSUPP;
++	if (nlmsg_len(nlh) < sizeof(struct rtgenmsg))
++		return 0;
++	if (rtnl_msgtype_kind(nlh->nlmsg_type) != RTNL_KIND_GET)
++		return net_view_change(skb, nlh);
++	if ((nlh->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP)
++		return netlink_dump_start(net->rtnl, skb, nlh, &dump);
++	if (nlh->nlmsg_type != RTM_GETLINK)
++		return -EOPNOTSUPP;
++	if (!net_view_named(net, nlh, &link))
++		return -ENODEV;
++
++	reply = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
++	if (!reply)
++		return -ENOBUFS;
++	err = net_view_fill(reply, RTM_NEWLINK, &link, NETLINK_CB(skb).portid,
++			    nlh->nlmsg_seq, 0);
++	if (err) {
++		kfree_skb(reply);
++		return err;
++	}
++	return nlmsg_unicast(net->rtnl, reply, NETLINK_CB(skb).portid);
++}
++
++static void net_view_rcv(struct sk_buff *skb)
++{
++	netlink_rcv_skb(skb, net_view_rcv_msg);
++}
++
++static int __net_init net_view_net_init(struct net *net)
++{
++	struct netlink_kernel_cfg cfg = {
++		.groups = RTNLGRP_MAX,
++		.input = net_view_rcv,
++		.flags = NL_CFG_F_NONROOT_RECV,
++	};
++
++	net->rtnl = netlink_kernel_create(net, NETLINK_ROUTE, &cfg);
++	return net->rtnl ? 0 : -ENOMEM;
++}
++
++static void __net_exit net_view_net_exit(struct net *net)
++{
++	netlink_kernel_release(net->rtnl);
++	net->rtnl = NULL;
++}
++
++static struct pernet_operations net_view_net_ops = {
++	.init = net_view_net_init,
++	.exit = net_view_net_exit,
++};
++
++void __init rtnetlink_init(void)
++{
++	if (register_pernet_subsys(&net_view_net_ops))
++		panic("rtnetlink_init: cannot initialize rtnetlink\n");
++}
+--- a/net/core/nodev.c
++++ b/net/core/nodev.c
+@@ -100,15 +100,4 @@
+ }
+ 
+-int dev_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr,
+-	      void __user *data, bool *need_copyout)
+-{
+-	return -ENODEV;
+-}
+-
+-int dev_ifconf(struct net *net, struct ifconf __user *uifc)
+-{
+-	return -ENODEV;
+-}
+-
+ int ethtool_get_phc_vclocks(struct net_device *dev, int **vclock_index)
+ {
+@@ -159,6 +148,2 @@ u32 skb_get_poff(const struct sk_buff *skb)
+ 	return 0;
+ }
+-
+-void __init rtnetlink_init(void)
+-{
+-}

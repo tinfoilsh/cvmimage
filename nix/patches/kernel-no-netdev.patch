@@ -10,11 +10,8 @@ built without CONFIG_NET already does for BPF. Classic socket filters stay,
 which seccomp is built on, and so do cgroup device programs.
 
 net/core/nodev.c answers what the socket layer still asks of the device
-layer. Route netlink knows one link, lo, which is always up, and reports the
-loopback address and the address af_unix serves for the namespace; the
-interface ioctls answer for lo alone. A container runtime brings lo up before
-it starts a container, and a C library lists links and addresses to decide
-which address families work.
+layer: no device is found, sent through or waited for, and there is no route
+netlink.
 
 --- a/drivers/net/Makefile
 +++ b/drivers/net/Makefile
@@ -461,32 +458,22 @@ which address families work.
 +#endif /* CONFIG_INET */
 --- /dev/null
 +++ b/net/core/nodev.c
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,154 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Sockets without network devices. What the socket layer asks of the device
 + * layer is answered here: no device is found, sent through or waited for.
-+ * Route netlink knows one link, lo, which is up, and the addresses that
-+ * af_unix serves: enough for a container runtime to start a container and for
-+ * a C library to list interfaces.
 + */
 +#include <linux/ethtool.h>
-+#include <linux/if_arp.h>
-+#include <linux/in.h>
 +#include <linux/netdevice.h>
 +#include <linux/rtnetlink.h>
 +#include <net/dst.h>
 +#include <net/ipv6.h>
 +#include <net/net_namespace.h>
-+#include <net/netlink.h>
 +#include <net/rtnetlink.h>
 +#include <net/sock.h>
 +
 +#include "dev.h"
-+
-+#define NODEV_LINK		"lo"
-+#define NODEV_LINK_MTU		65536
-+#define NODEV_LINK_FLAGS	(IFF_UP | IFF_LOOPBACK | IFF_RUNNING)
 +
 +DEFINE_PER_CPU_ALIGNED(struct softnet_data, softnet_data);
 +int weight_p = 64;
@@ -519,7 +506,8 @@ which address families work.
 +
 +int rtnl_unicast(struct sk_buff *skb, struct net *net, u32 pid)
 +{
-+	return nlmsg_unicast(net->rtnl, skb, pid);
++	kfree_skb(skb);
++	return -EOPNOTSUPP;
 +}
 +
 +void rtnl_notify(struct sk_buff *skb, struct net *net, u32 pid, u32 group,
@@ -565,28 +553,7 @@ which address families work.
 +int dev_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr,
 +	      void __user *data, bool *need_copyout)
 +{
-+	if (need_copyout)
-+		*need_copyout = true;
-+	if (cmd == SIOCGIFNAME) {
-+		if (ifr->ifr_ifindex != LOOPBACK_IFINDEX)
-+			return -ENODEV;
-+		strscpy(ifr->ifr_name, NODEV_LINK);
-+		return 0;
-+	}
-+	if (strncmp(ifr->ifr_name, NODEV_LINK, IFNAMSIZ))
-+		return -ENODEV;
-+	switch (cmd) {
-+	case SIOCGIFINDEX:
-+		ifr->ifr_ifindex = LOOPBACK_IFINDEX;
-+		return 0;
-+	case SIOCGIFFLAGS:
-+		ifr->ifr_flags = NODEV_LINK_FLAGS;
-+		return 0;
-+	case SIOCGIFMTU:
-+		ifr->ifr_mtu = NODEV_LINK_MTU;
-+		return 0;
-+	}
-+	return -EOPNOTSUPP;
++	return -ENODEV;
 +}
 +
 +int dev_ifconf(struct net *net, struct ifconf __user *uifc)
@@ -643,145 +610,8 @@ which address families work.
 +	return 0;
 +}
 +
-+static int nodev_fill_link(struct sk_buff *skb, u32 portid, u32 seq, int flags)
-+{
-+	struct nlmsghdr *nlh = nlmsg_put(skb, portid, seq, RTM_NEWLINK,
-+					 sizeof(struct ifinfomsg), flags);
-+	struct ifinfomsg *ifm;
-+
-+	if (!nlh)
-+		return -EMSGSIZE;
-+	ifm = nlmsg_data(nlh);
-+	*ifm = (struct ifinfomsg){
-+		.ifi_type = ARPHRD_LOOPBACK,
-+		.ifi_index = LOOPBACK_IFINDEX,
-+		.ifi_flags = NODEV_LINK_FLAGS | IFF_LOWER_UP,
-+	};
-+	if (nla_put_string(skb, IFLA_IFNAME, NODEV_LINK) ||
-+	    nla_put_u32(skb, IFLA_MTU, NODEV_LINK_MTU)) {
-+		nlmsg_cancel(skb, nlh);
-+		return -EMSGSIZE;
-+	}
-+	nlmsg_end(skb, nlh);
-+	return 0;
-+}
-+
-+static int nodev_fill_addr(struct sk_buff *skb, struct netlink_callback *cb,
-+			   __be32 addr, u8 prefixlen, u8 scope)
-+{
-+	struct nlmsghdr *nlh = nlmsg_put(skb, NETLINK_CB(cb->skb).portid,
-+					 cb->nlh->nlmsg_seq, RTM_NEWADDR,
-+					 sizeof(struct ifaddrmsg), NLM_F_MULTI);
-+	struct ifaddrmsg *ifa;
-+
-+	if (!nlh)
-+		return -EMSGSIZE;
-+	ifa = nlmsg_data(nlh);
-+	*ifa = (struct ifaddrmsg){
-+		.ifa_family = AF_INET,
-+		.ifa_prefixlen = prefixlen,
-+		.ifa_flags = IFA_F_PERMANENT,
-+		.ifa_scope = scope,
-+		.ifa_index = LOOPBACK_IFINDEX,
-+	};
-+	if (nla_put_in_addr(skb, IFA_ADDRESS, addr) ||
-+	    nla_put_in_addr(skb, IFA_LOCAL, addr) ||
-+	    nla_put_string(skb, IFA_LABEL, NODEV_LINK)) {
-+		nlmsg_cancel(skb, nlh);
-+		return -EMSGSIZE;
-+	}
-+	nlmsg_end(skb, nlh);
-+	return 0;
-+}
-+
-+/* A dump is one message long, or two: it is done when it is called again. */
-+static int nodev_dump(struct sk_buff *skb, struct netlink_callback *cb)
-+{
-+	__be32 own = READ_ONCE(sock_net(skb->sk)->unx.inet_address);
-+	int err;
-+
-+	if (cb->args[0])
-+		return 0;
-+	cb->args[0] = 1;
-+	if (cb->nlh->nlmsg_type == RTM_GETLINK) {
-+		err = nodev_fill_link(skb, NETLINK_CB(cb->skb).portid,
-+				      cb->nlh->nlmsg_seq, NLM_F_MULTI);
-+	} else {
-+		err = nodev_fill_addr(skb, cb, htonl(INADDR_LOOPBACK), 8,
-+				      RT_SCOPE_HOST);
-+		if (!err && own)
-+			err = nodev_fill_addr(skb, cb, own, 32,
-+					      RT_SCOPE_UNIVERSE);
-+	}
-+	return err ?: skb->len;
-+}
-+
-+static int nodev_rcv_msg(struct sk_buff *skb, struct nlmsghdr *nlh,
-+			 struct netlink_ext_ack *extack)
-+{
-+	struct net *net = sock_net(skb->sk);
-+	struct ifinfomsg *ifm = nlmsg_data(nlh);
-+	struct netlink_dump_control dump = { .dump = nodev_dump };
-+	bool get = nlh->nlmsg_type == RTM_GETLINK;
-+	struct sk_buff *reply;
-+	struct nlattr *name;
-+
-+	if ((get || nlh->nlmsg_type == RTM_GETADDR) &&
-+	    (nlh->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP)
-+		return netlink_dump_start(net->rtnl, skb, nlh, &dump);
-+	if (!get && nlh->nlmsg_type != RTM_NEWLINK &&
-+	    nlh->nlmsg_type != RTM_SETLINK)
-+		return -EOPNOTSUPP;
-+	if (nlmsg_len(nlh) < sizeof(*ifm))
-+		return -EINVAL;
-+	name = nlmsg_find_attr(nlh, sizeof(*ifm), IFLA_IFNAME);
-+	if (ifm->ifi_index ? ifm->ifi_index != LOOPBACK_IFINDEX :
-+			     !name || nla_strcmp(name, NODEV_LINK))
-+		return get ? -ENODEV : -EOPNOTSUPP;
-+	/* The one link there is cannot be changed, and is up as asked. */
-+	if (!get)
-+		return 0;
-+
-+	reply = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
-+	if (!reply)
-+		return -ENOBUFS;
-+	if (nodev_fill_link(reply, NETLINK_CB(skb).portid, nlh->nlmsg_seq, 0)) {
-+		kfree_skb(reply);
-+		return -EMSGSIZE;
-+	}
-+	return nlmsg_unicast(net->rtnl, reply, NETLINK_CB(skb).portid);
-+}
-+
-+static void nodev_rcv(struct sk_buff *skb)
-+{
-+	netlink_rcv_skb(skb, nodev_rcv_msg);
-+}
-+
-+static int __net_init nodev_net_init(struct net *net)
-+{
-+	struct netlink_kernel_cfg cfg = {
-+		.input = nodev_rcv,
-+		.flags = NL_CFG_F_NONROOT_RECV,
-+	};
-+
-+	net->rtnl = netlink_kernel_create(net, NETLINK_ROUTE, &cfg);
-+	return net->rtnl ? 0 : -ENOMEM;
-+}
-+
-+static void __net_exit nodev_net_exit(struct net *net)
-+{
-+	netlink_kernel_release(net->rtnl);
-+}
-+
-+static struct pernet_operations nodev_net_ops = {
-+	.init = nodev_net_init,
-+	.exit = nodev_net_exit,
-+};
-+
 +void __init rtnetlink_init(void)
 +{
-+	if (register_pernet_subsys(&nodev_net_ops))
-+		panic("rtnetlink_init: cannot initialize rtnetlink\n");
 +}
 --- a/net/core/sock.c
 +++ b/net/core/sock.c
@@ -922,3 +752,4 @@ which address families work.
 +#ifdef CONFIG_NET_SOCK_MSG
  	struct sock *sk = sock->sk;
  	const struct proto *prot;
+ 

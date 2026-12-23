@@ -167,12 +167,12 @@ under other addresses and without packets
 (`nix/patches/kernel-unix-inet.patch`). IPv6 sockets reach `::1` and, as
 `::ffff:a.b.c.d`, the IPv4 addresses, and no other IPv6 address
 (`nix/patches/kernel-unix-inet6.patch`). Network devices do not exist
-(`nix/patches/kernel-no-netdev.patch`): route netlink, the interface ioctls,
-`/sys/class/net` and `/proc/net` describe `lo`, with the loopback addresses,
-and `eth0`, with the namespace's own address and routes, and list the
-namespace's own sockets (`nix/patches/kernel-net-view.patch`,
-`nix/patches/kernel-net-proc.patch`); each namespace has its own
-`net.ipv4` sysctls (`nix/patches/kernel-net-sysctl.patch`). A
+(`nix/patches/kernel-no-netdev.patch`): route netlink and the interface
+ioctls describe `lo`, with `127.0.0.1`, and `eth0`, with the namespace's own
+address and a default route through `172.16.0.1`
+(`nix/patches/kernel-net-view.patch`); `/proc/net` has no interface, route,
+TCP or UDP files, `/sys/class/net` does not exist, there are no `net.ipv4`
+sysctls, and no port needs `CAP_NET_BIND_SERVICE`. A
 container runs in a network namespace of its own with no Docker network, and
 the kernel takes three settings of that namespace, which only the CVM's own
 root writes: its address, from `172.16.0.0/16`; the declared networks it is

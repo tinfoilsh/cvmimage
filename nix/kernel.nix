@@ -66,6 +66,7 @@ let
       ./patches/kernel-unix-inet-reuseport.patch
       ./patches/kernel-unix-inet-multicast.patch
       ./patches/kernel-unix-inet6.patch
+      ./patches/kernel-net-view.patch
     ];
   };
 

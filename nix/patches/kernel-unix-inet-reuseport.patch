@@ -1,0 +1,347 @@
+Share a port among the AF_INET sockets that af_unix serves, as SO_REUSEPORT
+and SO_REUSEADDR do.
+
+SO_REUSEADDR and SO_REUSEPORT are kept and read back. Two sockets at a port
+whose addresses overlap share it, as with TCP and UDP, when both have
+SO_REUSEPORT and one owner, or both have SO_REUSEADDR and the one there is
+not a TCP listener; a TCP socket that starts to listen is checked again
+against the listeners. What comes to an address goes to the UDP socket there
+that is connected to where it comes from, else, among those that share the
+address, to one its source picks when they share it with SO_REUSEPORT and to
+the one bound last when they do not, so that one flow stays with one socket.
+A group is at most 1024 sockets, as a bucket of names is. A connect is
+refused with EADDRNOTAVAIL when another socket of the namespace already has
+its source and destination, as TCP refuses a 4-tuple it has.
+
+Not done: a bind to port zero by a socket with SO_REUSEADDR or SO_REUSEPORT
+may take a port that sockets sharing it already hold, where Linux first looks
+for one no socket holds. Two concurrent listens on a shared name, or two
+concurrent connects from sharing sockets to one destination, can both pass
+the checks, which Linux serializes under its hash locks; only the program
+that raced itself sees it.
+
+--- a/include/net/af_unix.h
++++ b/include/net/af_unix.h
+@@ -67,6 +67,8 @@ struct unix_sock {
+ 	int			inet_charged;
+ 	/* Its readers that are peeking. */
+ 	int			inet_peeking;
++	/* What it shares its port with, as SO_REUSEADDR and SO_REUSEPORT say. */
++	u8			inet_share;
+ 	int			inet_opt[UNIX_INET_OPTS];
+ #if IS_ENABLED(CONFIG_AF_UNIX_OOB)
+ 	struct sk_buff		*oob_skb;
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -90,6 +90,7 @@
+ #include <linux/inet.h>
+ #include <linux/init.h>
+ #include <linux/ip.h>
++#include <linux/jhash.h>
+ #include <linux/kernel.h>
+ #include <linux/mount.h>
+ #include <linux/namei.h>
+@@ -223,11 +224,16 @@ static unsigned int unix_bsd_hash(struct inode *i)
+ #if IS_ENABLED(CONFIG_INET)
+ #define unix_inet_named(sun, len)	false
+ #define unix_inet_hash(sun, len)	0
++#define unix_inet_find(net, sun, len, type, from)	ERR_PTR(-ECONNREFUSED)
+ #else
+ static bool unix_inet_named(const struct sockaddr_un *sun, int len);
+ static unsigned int unix_inet_hash(const struct sockaddr_un *sun, int len);
+ static bool unix_inet_taken(const struct sock *sk,
+-			    const struct unix_address *addr, unsigned int hash);
++			    const struct unix_address *addr, unsigned int hash,
++			    bool listen);
++static struct sock *unix_inet_find(struct net *net, struct sockaddr_un *sun,
++				   int len, int type,
++				   const struct unix_inet_hdr *from);
+ #endif
+ 
+ static unsigned int unix_abstract_hash(struct sockaddr_un *sunaddr,
+@@ -1468,10 +1474,10 @@ static int unix_bind_abstract(struct sock *sk, struct sockaddr_un *sunaddr,
+ 	new_hash = unix_abstract_hash(addr->name, addr->len, sk->sk_type);
+ 	unix_table_double_lock(net, old_hash, new_hash);
+ 
+-	if (__unix_find_socket_byname(net, addr->name, addr->len, new_hash))
++	if (!u->inet && __unix_find_socket_byname(net, addr->name, addr->len, new_hash))
+ 		goto out_spin;
+ #if !IS_ENABLED(CONFIG_INET)
+-	if (unix_inet_taken(sk, addr, new_hash))
++	if (unix_inet_taken(sk, addr, new_hash, false))
+ 		goto out_spin;
+ #endif
+ 
+@@ -1733,8 +1739,9 @@ create:
+ 
+ restart:
+ 	/*  Find listening sock. */
+-	other = unix_find_other(inet ? inet->net : net, sunaddr, addr_len,
+-				sk->sk_type, flags);
++	other = inet ? unix_inet_find(inet->net, sunaddr, addr_len, sk->sk_type,
++				      &inet->end[0]) :
++		       unix_find_other(net, sunaddr, addr_len, sk->sk_type, flags);
+ 	if (IS_ERR(other)) {
+ 		err = PTR_ERR(other);
+ 		goto out_free_skb;
+@@ -2257,8 +2264,10 @@ static int unix_dgram_sendmsg_net(struct net *where,
+ 
+ 	if (msg->msg_namelen) {
+ lookup:
+-		other = unix_find_other(where, msg->msg_name,
+-					msg->msg_namelen, sk->sk_type, 0);
++		other = from ? unix_inet_find(where, msg->msg_name,
++					      msg->msg_namelen, sk->sk_type, from) :
++			       unix_find_other(where, msg->msg_name,
++					       msg->msg_namelen, sk->sk_type, 0);
+ 		if (IS_ERR(other)) {
+ 			err = PTR_ERR(other);
+ 			goto out_free;
+@@ -3983,6 +3992,10 @@ static const struct net_proto_family unix_family_ops = {
+ /* The largest payload a UDP datagram carries over IPv4. */
+ #define UNIX_INET_MAX_DGRAM	65507
+ 
++/* What a socket shares its port with. */
++#define UNIX_INET_REUSEADDR	BIT(0)
++#define UNIX_INET_REUSEPORT	BIT(1)
++
+ /* Where the buckets of this family's names start, after af_unix's own. */
+ #define UNIX_INET_HASH_FIRST	(2 * (UNIX_HASH_MOD + 1))
+ /* The most names a bucket holds, so that a walk over one stays short while a thousand sockets can share a port. */
+@@ -4032,6 +4045,17 @@ static bool unix_inet_has_port(struct sock *sk)
+ 	return has;
+ }
+ 
++/* The bucket of a socket's own name, which an accepted or unbound socket has none of. */
++static int unix_inet_bucket(const struct sock *sk,
++			    const struct unix_address **addr)
++{
++	*addr = smp_load_acquire(&unix_sk(sk)->addr);
++	if (!*addr)
++		return -ENOENT;
++	return unix_abstract_hash((struct sockaddr_un *)(*addr)->name,
++				  (*addr)->len, sk->sk_type);
++}
++
+ /* A name says the port and then the address, which a socket at no address in particular leaves out. */
+ static int unix_inet_name(const struct sock *sk, struct sockaddr_un *sun,
+ 			  enum unix_inet_scope scope, __be32 addr, __be16 port)
+@@ -4092,27 +4116,92 @@ static unsigned int unix_inet_hash(const struct sockaddr_un *sun, int len)
+ 	       (jhash(sun, unix_inet_hash_len(sun, len), key) & UNIX_HASH_MOD);
+ }
+ 
+-/* As with TCP and UDP, a socket at no address in particular and one at an address take a port from each other. */
++/*
++ * As with TCP and UDP, two sockets at a port, at one address or one of them at
++ * none in particular, take it from each other unless both share it: with
++ * SO_REUSEPORT and one owner, or with SO_REUSEADDR when the other is not a TCP
++ * listener. A socket that starts to listen is checked against the listeners.
++ */
+ static bool unix_inet_taken(const struct sock *sk,
+-			    const struct unix_address *addr, unsigned int hash)
++			    const struct unix_address *addr, unsigned int hash,
++			    bool listen)
+ {
+ 	int len = unix_inet_hash_len(addr->name, addr->len), members = 0;
++	u8 share = READ_ONCE(unix_sk(sk)->inet_share), both;
+ 	struct sock *other;
++	bool listens;
+ 
+ 	if (!unix_sk(sk)->inet)
+ 		return false;
+ 	sk_for_each(other, &sock_net(sk)->unx.table.buckets[hash]) {
+ 		const struct unix_address *at = unix_sk(other)->addr;
+ 
+-		if (++members >= UNIX_INET_BUCKET_MAX)
+-			return true;
+-		if (at->len >= len && !memcmp(at->name, addr->name, len) &&
+-		    (at->len == len || addr->len == len))
++		if (!listen && ++members >= UNIX_INET_BUCKET_MAX)
+ 			return true;
++		if (other == sk || at->len < len || memcmp(at->name, addr->name, len) ||
++		    (at->len != len && addr->len != len &&
++		     (at->len != addr->len || memcmp(at->name, addr->name, at->len))))
++			continue;
++		listens = READ_ONCE(other->sk_state) == TCP_LISTEN;
++		if (listen && !listens)
++			continue;
++		both = share & READ_ONCE(unix_sk(other)->inet_share);
++		if (both & UNIX_INET_REUSEPORT && uid_eq(sk_uid(sk), sk_uid(other)))
++			continue;
++		if (both & UNIX_INET_REUSEADDR &&
++		    (sk->sk_type == SOCK_DGRAM || !listens))
++			continue;
++		return true;
+ 	}
+ 	return false;
+ }
+ 
++/*
++ * As with TCP and UDP, what comes to an address goes to the socket there that
++ * is connected to where it comes from or else, of those that share the
++ * address, to one its source chooses when they share it with SO_REUSEPORT and
++ * to the one bound last when they do not.
++ */
++static struct sock *unix_inet_find(struct net *net, struct sockaddr_un *sun,
++				   int len, int type,
++				   const struct unix_inet_hdr *from)
++{
++	unsigned int hash = unix_abstract_hash(sun, len, type);
++	u32 flow = jhash(from, sizeof(*from), 0);
++	struct sock *s, *found = NULL;
++	struct unix_inet_hdr peer;
++	bool spread = false;
++	u32 n = 0;
++
++	spin_lock(&net->unx.table.locks[hash]);
++	sk_for_each(s, &net->unx.table.buckets[hash]) {
++		if (unix_sk(s)->addr->len != len ||
++		    memcmp(unix_sk(s)->addr->name, sun, len) ||
++		    (type == SOCK_STREAM && READ_ONCE(s->sk_state) != TCP_LISTEN))
++			continue;
++		unix_state_lock(s);
++		peer = unix_sk(s)->inet_end[1];
++		unix_state_unlock(s);
++		if (type == SOCK_DGRAM && peer.addr) {
++			if (!unix_inet_is_peer(&peer, from))
++				continue;
++			found = s;
++			break;
++		}
++		if (!n++) {
++			found = s;
++			spread = READ_ONCE(unix_sk(s)->inet_share) &
++				 UNIX_INET_REUSEPORT;
++		} else if (spread && !reciprocal_scale(jhash_2words(flow, n, 0), n)) {
++			found = s;
++		}
++	}
++	if (found)
++		sock_hold(found);
++	spin_unlock(&net->unx.table.locks[hash]);
++	return found ?: ERR_PTR(-ECONNREFUSED);
++}
++
+ /* The first namespace reaches every other, and any two reach each other over a network that both are on. */
+ static bool unix_inet_reaches(const struct net *from, const struct net *to)
+ {
+@@ -4228,6 +4317,8 @@ static int unix_inet_bind(struct socket *sock, struct sockaddr_unsized *uaddr,
+ 
+ static int unix_inet_autobind(struct socket *sock,
+ 			      const struct unix_inet_hdr *at);
++static bool unix_inet_tuple_taken(struct sock *sk,
++				  const struct unix_inet_hdr *end);
+ 
+ static void unix_inet_answered(struct sock *sk, u8 answer)
+ {
+@@ -4334,6 +4425,10 @@ static int unix_inet_stream_connect(struct socket *sock,
+ 		return err == -EADDRINUSE ? -EADDRNOTAVAIL : err;
+ 	}
+ 	c.end[0].port = bound.port;
++	if (unix_inet_tuple_taken(sk, c.end)) {
++		put_net(c.net);
++		return -EADDRNOTAVAIL;
++	}
+ 	c.timeo = sock_sndtimeo(sk, flags & O_NONBLOCK);
+ 	if (c.timeo == MAX_SCHEDULE_TIMEOUT)
+ 		c.timeo = UNIX_INET_CONNECT_WAIT;
+@@ -4555,6 +4650,30 @@ static int unix_inet_opt_get(struct sock *sk, int level, int optname)
+ 	return val;
+ }
+ 
++/* SO_REUSEADDR and SO_REUSEPORT, which sock_setsockopt takes the second of only for a socket of IP's own. */
++static int unix_inet_reuse(struct sock *sk, int optname, sockptr_t optval,
++			   unsigned int optlen)
++{
++	u8 bit = optname == SO_REUSEPORT ? UNIX_INET_REUSEPORT :
++					   UNIX_INET_REUSEADDR;
++	u8 share;
++	int val;
++
++	if (optlen < sizeof(val))
++		return -EINVAL;
++	if (copy_from_sockptr(&val, optval, sizeof(val)))
++		return -EFAULT;
++	lock_sock(sk);
++	if (optname == SO_REUSEPORT)
++		sk->sk_reuseport = !!val;
++	else
++		sk->sk_reuse = val ? SK_CAN_REUSE : SK_NO_REUSE;
++	share = unix_sk(sk)->inet_share;
++	WRITE_ONCE(unix_sk(sk)->inet_share, val ? share | bit : share & ~bit);
++	release_sock(sk);
++	return 0;
++}
++
+ static int unix_inet_cc_index(sockptr_t optval, unsigned int optlen)
+ {
+ 	char name[TCP_CA_NAME_MAX];
+@@ -4701,6 +4820,9 @@ static int unix_inet_setsockopt(struct socket *sock, int level, int optname,
+ 	if (level == SOL_SOCKET &&
+ 	    (optname == SO_BINDTODEVICE || optname == SO_BINDTOIFINDEX))
+ 		return unix_inet_bind_iface(sock->sk, optname, optval, optlen);
++	if (level == SOL_SOCKET &&
++	    (optname == SO_REUSEADDR || optname == SO_REUSEPORT))
++		return unix_inet_reuse(sock->sk, optname, optval, optlen);
+ 	/* As on TCP and UDP sockets, nothing but payload comes from a peer. */
+ 	if (level == SOL_SOCKET &&
+ 	    (optname == SO_PASSCRED || optname == SO_PASSSEC ||
+@@ -5067,6 +5189,50 @@ static int unix_inet_autobind(struct socket *sock,
+ 	return err == -EADDRINUSE && sk->sk_type == SOCK_DGRAM ? -EAGAIN : err;
+ }
+ 
++/* As with TCP, a connection takes a source and destination that no other from the namespace has. */
++static bool unix_inet_tuple_taken(struct sock *sk,
++				  const struct unix_inet_hdr *end)
++{
++	const struct unix_address *addr, *at;
++	int len, hash = unix_inet_bucket(sk, &addr);
++	struct net *net = sock_net(sk);
++	struct sock *other;
++	bool taken = false;
++
++	if (hash < 0)
++		return false;
++	len = unix_inet_hash_len(addr->name, addr->len);
++	spin_lock(&net->unx.table.locks[hash]);
++	sk_for_each(other, &net->unx.table.buckets[hash]) {
++		at = unix_sk(other)->addr;
++		if (other == sk || at->len < len || memcmp(at->name, addr->name, len))
++			continue;
++		unix_state_lock(other);
++		taken = !memcmp(unix_sk(other)->inet_end, end,
++				sizeof(unix_sk(other)->inet_end));
++		unix_state_unlock(other);
++		if (taken)
++			break;
++	}
++	spin_unlock(&net->unx.table.locks[hash]);
++	return taken;
++}
++
++static int unix_inet_listen_taken(struct sock *sk)
++{
++	const struct unix_address *addr;
++	int hash = unix_inet_bucket(sk, &addr);
++	struct net *net = sock_net(sk);
++	bool taken;
++
++	if (hash < 0)
++		return hash;
++	spin_lock(&net->unx.table.locks[hash]);
++	taken = unix_inet_taken(sk, addr, hash, true);
++	spin_unlock(&net->unx.table.locks[hash]);
++	return taken ? -EADDRINUSE : 0;
++}
++
+ /* As with TCP, an unbound socket listens at a port of its own, and connections past the backlog wait their turn. */
+ static int unix_inet_listen(struct socket *sock, int backlog)
+ {
+@@ -5079,6 +5245,7 @@ static int unix_inet_listen(struct socket *sock, int backlog)
+ 		WRITE_ONCE(sock->sk->sk_shutdown, 0);
+ 	unix_state_unlock(sock->sk);
+ 	return unix_inet_autobind(sock, NULL) ?:
++	       unix_inet_listen_taken(sock->sk) ?:
+ 	       unix_listen(sock, READ_ONCE(sock_net(sock->sk)->core.sysctl_somaxconn));
+ }
+ 

@@ -63,6 +63,7 @@ let
       ./patches/kernel-no-netdev.patch
       ./patches/kernel-unix-inet-options.patch
       ./patches/kernel-unix-inet-stream.patch
+      ./patches/kernel-unix-inet-reuseport.patch
     ];
   };
 

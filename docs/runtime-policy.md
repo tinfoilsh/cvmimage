@@ -164,43 +164,63 @@ also admits any name on port 443.
 
 The kernel itself gives a process IPv4 TCP and UDP sockets, as Unix sockets
 under other addresses and without packets
-(`nix/patches/kernel-unix-inet.patch`). IPv6 sockets do not exist. Nor do
-network devices (`nix/patches/kernel-no-netdev.patch`): route netlink and the
-interface ioctls describe one link, `lo`, that is always up and has the
-loopback address and the namespace's own, and `/sys/class/net` and
-`/proc/net/dev` are absent. A
+(`nix/patches/kernel-unix-inet.patch`). IPv6 sockets reach `::1` and, as
+`::ffff:a.b.c.d`, the IPv4 addresses, and no other IPv6 address
+(`nix/patches/kernel-unix-inet6.patch`). Network devices do not exist
+(`nix/patches/kernel-no-netdev.patch`): route netlink, the interface ioctls,
+`/sys/class/net` and `/proc/net` describe `lo`, with the loopback addresses,
+and `eth0`, with the namespace's own address and routes, and list the
+namespace's own sockets (`nix/patches/kernel-net-view.patch`,
+`nix/patches/kernel-net-proc.patch`); each namespace has its own
+`net.ipv4` sysctls (`nix/patches/kernel-net-sysctl.patch`). A
 container runs in a network namespace of its own with no Docker network, and
 the kernel takes three settings of that namespace, which only the CVM's own
 root writes: its address, from `172.16.0.0/16`; the declared networks it is
 on; and whether it has a relay. Its hostname is its name, and the hosts file
 gives its own and its peers' addresses. A socket binds to its namespace's
-address, to a loopback one or to none in particular, and to no other, and
-whoever takes a connection or a
+address, to a loopback one, to none in particular or, to take what is sent to
+a group or to everyone, to that address, and to no other; it shares a port
+only as `SO_REUSEPORT` and `SO_REUSEADDR` let it, and whoever takes a
+connection or a
 datagram sees the address of the namespace it came from, which the kernel
 states. A container reaches the containers it shares a declared network with
 and no others. The CVM's own services, the shim and the relay among them,
 reach every container from `172.16.0.1`, and no container reaches a listener
 of theirs. A network namespace a workload makes for itself has no address and
-reaches nothing.
+reaches nothing. A datagram is dropped when the socket it is for has no room
+or that socket's container is at its memory limit.
 
 A container whose networks are all closed reaches its peers and nothing else.
 On an `egress: allowlist` network the hosts file maps each listed host to an
-address in `198.18.0.0/15`, and no resolver answers. The kernel hands
-each stream or datagram for an address that is neither a loopback one nor a
-reachable container's to the relay, with the container's address and the
-destination; the relay refuses any destination not listed.
+address in `198.18.0.0/15`, and no resolver answers: there and on a closed
+network, looking up any other name fails at once. The kernel hands
+each stream or datagram for an address that is neither a loopback one, a
+group's or everyone's, nor a reachable container's to the relay, with the
+container's address and the destination; the relay refuses any destination
+not listed. A datagram to a group or to everyone reaches its sender's
+namespace and, unless its sender keeps it on `lo`, the containers its sender
+reaches, and never the relay.
 A TCP `connect` to such an address succeeds once the relay has reached it and
-fails once the relay has refused it; on a non-blocking socket it returns
-`EINPROGRESS` until then. A UDP `connect` only sets where the socket's
-datagrams go, and the relay takes each datagram on its own.
+fails once the relay has refused it or, after 30 seconds, given up on it; on a
+non-blocking socket it returns `EINPROGRESS` until then. A UDP `connect` only
+sets where the socket's datagrams go, and the relay takes each datagram on its
+own. It gives each pair of a container socket and a destination a host socket
+of its own, so to peer-to-peer hole punching the CVM is a symmetric NAT, holds
+up to 256 such flows per container, makes room by ending the one its container
+has been silent on longest, and ends any after two minutes without a datagram.
 For a bare host or `tls://host:port` entry, the relay makes the TLS 1.3
 connection itself, verifies the host's certificate against the image's roots,
 and answers the container with a certificate from a CA it creates when it
 starts; the CA's key never leaves the relay, and its certificate is
-constrained to the listed hosts. Those containers find the CA beside the
+constrained to the listed hosts. A host that does not speak TLS 1.3 fails the
+container's handshake with an `internal_error` alert, and a host that
+redirects elsewhere, as `huggingface.co` does for model files, needs the hosts
+it redirects to listed too. Those containers find the CA beside the
 image's roots at `/run/tinfoil/egress-ca/ca-bundle.pem`, also named by
-`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and
-`NODE_EXTRA_CA_CERTS`. `tcp://` and `udp://` entries pass through unchanged.
+`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+`NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH`;
+Java reads none of them and needs the CA imported into a copy of its trust
+store. `tcp://` and `udp://` entries pass through unchanged.
 On an `egress: open` network the relay carries TCP and UDP to any public IPv4
 address, and DNS is an ordinary UDP flow to `1.1.1.1` and `1.0.0.1`.
 

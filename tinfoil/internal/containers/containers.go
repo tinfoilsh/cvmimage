@@ -37,7 +37,7 @@ const (
 )
 
 // trustStoreVariables point the usual TLS libraries at the egress bundle.
-var trustStoreVariables = []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"}
+var trustStoreVariables = []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"}
 
 // containerLogsOff keeps no container output. Nothing in the CVM reads it
 // outside debug mode, and it can hold whatever a workload prints about the

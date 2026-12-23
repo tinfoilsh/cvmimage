@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"fmt"
 	"log"
 	"net"
 	"net/netip"
@@ -184,7 +185,7 @@ func (r *relay) intercept(ctx context.Context, name string, conn, raw net.Conn, 
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			upstream = tls.Client(raw, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS13, NextProtos: hello.SupportedProtos})
 			if err := upstream.HandshakeContext(ctx); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("TLS 1.3 handshake with the host: %w", err)
 			}
 			leaf, err := r.authority.leaf(host)
 			if err != nil {

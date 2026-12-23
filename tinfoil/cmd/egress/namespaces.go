@@ -23,7 +23,7 @@ import (
 const (
 	datagramIdle    = 2 * time.Minute
 	hostDialTimeout = 30 * time.Second
-	// maxDatagramSessions bounds the host channels one network's containers hold open for datagrams.
+	// maxDatagramSessions bounds the host channels one container holds open for datagrams.
 	maxDatagramSessions = 256
 	// maxWaitingDatagrams bounds what one session keeps for a host channel that is still opening.
 	maxWaitingDatagrams = 16
@@ -33,7 +33,7 @@ type namespace struct {
 	name    string
 	link    runtimeconfig.Link
 	allowed map[string]runtimeconfig.Allowed
-	// sessions is shared by the containers of the network.
+	// sessions are this container's alone, so another container's cannot end them.
 	sessions *sessionTable
 }
 
@@ -52,7 +52,7 @@ type hostChannel struct {
 	end     context.CancelFunc
 }
 
-// sessionTable holds a network's sessions. A full one ends the session whose container has been silent longest: a container's closed socket leaves nothing else to tell its sessions by.
+// sessionTable holds a container's sessions. A full one ends the session whose container has been silent longest: a container's closed socket leaves nothing else to tell its sessions by.
 type sessionTable struct {
 	mu   sync.Mutex
 	open map[session]*hostChannel

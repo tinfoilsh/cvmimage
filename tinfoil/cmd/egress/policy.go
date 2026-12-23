@@ -137,14 +137,10 @@ func loadPolicy() (*policy, error) {
 	if err != nil {
 		return nil, err
 	}
-	sessions := map[string]*sessionTable{}
 	for _, container := range config.Containers {
 		link := links[container.Name]
 		if link.Egress != "closed" {
-			if sessions[link.Network] == nil {
-				sessions[link.Network] = &sessionTable{open: map[session]*hostChannel{}}
-			}
-			n := &namespace{name: container.Name, link: link, allowed: map[string]runtimeconfig.Allowed{}, sessions: sessions[link.Network]}
+			n := &namespace{name: container.Name, link: link, allowed: map[string]runtimeconfig.Allowed{}, sessions: &sessionTable{open: map[session]*hostChannel{}}}
 			if link.Egress == "allowlist" {
 				allowed, err := runtimeconfig.Allowlist(config.Networks[link.Network])
 				if err != nil {

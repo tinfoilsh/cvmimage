@@ -1,0 +1,499 @@
+Deliver the datagrams of the AF_INET sockets that af_unix serves to a group
+or to everyone, as multicast and broadcast do.
+
+A UDP socket joins at most 20 groups, as net.ipv4.igmp_max_memberships
+starts, with IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP, MCAST_JOIN_GROUP and
+MCAST_LEAVE_GROUP on an interface the interface ioctls know, at a loopback
+address or the namespace's, and IP_MULTICAST_IF names the address or
+interface it sends to a group from; IP_MULTICAST_ALL is kept, and the options
+that filter by source are refused with ENOPROTOOPT. A socket binds a group's
+address or 255.255.255.255 and sends from its route's address. A datagram to
+224.0.0.0/4, or to 255.255.255.255 from a socket with SO_BROADCAST (EACCES
+without), is copied to every UDP socket at its port, at no address in
+particular or at the one it is for, that joined the group or, with
+IP_MULTICAST_ALL, while another there did: in the sender's namespace unless
+IP_MULTICAST_LOOP is off, and, unless it goes on lo or IP_MULTICAST_TTL is
+zero, in every namespace with an address that the sender reaches. It goes on
+lo from a loopback address, or when SO_BINDTODEVICE or else IP_MULTICAST_IF
+names lo, and then comes from 127.0.0.1 unless the socket is at an address;
+a socket that joined a group on lo, and not elsewhere, takes only its own
+namespace's copies, with or without IP_MULTICAST_ALL.
+It never goes to the relay, and a TCP connect to such an address fails with
+ENETUNREACH. Each copy carries the source, destination, TTL and TOS fixed
+when it was sent, is charged to the socket that holds it and is dropped when
+that socket's receive buffer is full, as with UDP; its control messages say
+it arrived at the interface with the namespace's address unless it came from
+a loopback address, and IP_PKTINFO's local address is that interface's.
+
+Not done: a broadcast to a network's own broadcast address and the options
+that filter by source. With IP_MULTICAST_LOOP off the sender's namespace gets
+no copy, where Linux's lo delivers one anyway, and IP_MULTICAST_TTL counts
+only as zero or not. A socket that joined a group on eth0 also takes the
+copies its namespace sends on lo, and one that joined it on lo alone takes no
+copy from another namespace through IP_MULTICAST_ALL, where Linux gives it
+one when another socket joined the group on eth0.
+
+--- a/include/net/af_unix.h
++++ b/include/net/af_unix.h
+@@ -38,7 +38,9 @@ struct unix_inet_hdr {
+ 	__be16	port;
+ } __packed;
+ 
+-#define UNIX_INET_OPTS	35
++#define UNIX_INET_OPTS	36
++/* The groups a socket joins at most, as net.ipv4.igmp_max_memberships starts. */
++#define UNIX_INET_GROUPS	20
+ 
+ /* The AF_UNIX socket */
+ struct unix_sock {
+@@ -69,6 +71,11 @@ struct unix_sock {
+ 	int			inet_peeking;
+ 	/* What it shares its port with, as SO_REUSEADDR and SO_REUSEPORT say. */
+ 	u8			inet_share;
++	/* The groups it has joined and which on lo, and the address and interface it sends to a group from. */
++	__be32			inet_groups[UNIX_INET_GROUPS];
++	DECLARE_BITMAP(inet_groups_lo, UNIX_INET_GROUPS);
++	__be32			inet_mcast_if;
++	bool			inet_mcast_lo;
+ 	int			inet_opt[UNIX_INET_OPTS];
+ #if IS_ENABLED(CONFIG_AF_UNIX_OOB)
+ 	struct sk_buff		*oob_skb;
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -1502,8 +1502,9 @@ static bool unix_inet_reserved(const struct sock *sk,
+ static bool unix_inet_may_send(const struct sk_buff *skb,
+ 			       const struct sock *other);
+ static int unix_inet_queue(struct sk_buff *skb, struct sock *other);
++static bool unix_inet_member(struct sock *sk, __be32 group, bool local);
+ static bool unix_inet_may_reach(struct sock *sk, struct sock *other,
+-				const struct unix_inet_hdr *from);
++				const struct unix_inet_hdr *from, __be32 to);
+ static void unix_inet_from(const struct sk_buff *skb, struct msghdr *msg);
+ static void unix_inet_cmsgs(struct sock *sk, const struct sk_buff *skb,
+ 			    struct msghdr *msg);
+@@ -1764,7 +1765,7 @@ restart:
+ 	}
+ 
+ #if !IS_ENABLED(CONFIG_INET)
+-	if (inet && !unix_inet_may_reach(sk, other, &inet->end[0])) {
++	if (inet && !unix_inet_may_reach(sk, other, &inet->end[0], 0)) {
+ 		err = -ECONNREFUSED;
+ 		goto out_unlock;
+ 	}
+@@ -4034,6 +4035,12 @@ static bool unix_inet_is_peer(const struct unix_inet_hdr *peer,
+ 	       (!peer->port || from->port == peer->port);
+ }
+ 
++/* A group's address or everyone's, which no namespace has and the relay never takes. */
++static bool unix_inet_many(__be32 addr)
++{
++	return ipv4_is_multicast(addr) || ipv4_is_lbcast(addr);
++}
++
+ /* Whether a socket has a port of its own: bound, autobound, connected or accepted. */
+ static bool unix_inet_has_port(struct sock *sk)
+ {
+@@ -4229,6 +4236,9 @@ static struct net *unix_inet_route(const struct sock *sk,
+ 	if (!unix_inet_iface_ok(sk, to->addr))
+ 		return ERR_PTR(-ENETUNREACH);
+ 	*len = unix_inet_name(sk, sun, UNIX_INET_PUBLIC, to->addr, to->port);
++	/* As with IP, a socket at a group's address or everyone's sends from the route's. */
++	if (unix_inet_many(from->addr))
++		from->addr = 0;
+ 	if (!unix_inet_source_ok(sk, from->addr))
+ 		return ERR_PTR(-ENETUNREACH);
+ 	if (ipv4_is_loopback(to->addr)) {
+@@ -4236,7 +4246,7 @@ static struct net *unix_inet_route(const struct sock *sk,
+ 		return get_net(net);
+ 	}
+ 	from->addr = from->addr ?: unix_inet_own(sk);
+-	if (to->addr == unix_inet_own(sk))
++	if (to->addr == unix_inet_own(sk) || unix_inet_many(to->addr))
+ 		return get_net(net);
+ 
+ 	rcu_read_lock();
+@@ -4287,7 +4297,8 @@ static int unix_inet_bind(struct socket *sock, struct sockaddr_unsized *uaddr,
+ 	/* A socket has its namespace's addresses, and a transparent one any. */
+ 	if (READ_ONCE(u->inet_transparent))
+ 		scope = UNIX_INET_RELAY;
+-	else if (addr && !ipv4_is_loopback(addr) && addr != unix_inet_own(sk))
++	else if (addr && !ipv4_is_loopback(addr) && addr != unix_inet_own(sk) &&
++		 !unix_inet_many(addr))
+ 		return -EADDRNOTAVAIL;
+ 	/* As with IPv4, a port below net.ipv4.ip_unprivileged_port_start takes CAP_NET_BIND_SERVICE. */
+ 	if (sin->sin_port &&
+@@ -4408,6 +4419,8 @@ static int unix_inet_stream_connect(struct socket *sock,
+ 
+ 	c.end[1].addr = sin->sin_addr.s_addr ?: htonl(INADDR_LOOPBACK);
+ 	c.end[1].port = sin->sin_port;
++	if (unix_inet_many(c.end[1].addr))
++		return -ENETUNREACH;
+ 	c.net = unix_inet_route(sk, &c.end[0], &c.end[1], &sun, &len, &c.asking);
+ 	if (IS_ERR(c.net))
+ 		return PTR_ERR(c.net);
+@@ -4417,7 +4430,7 @@ static int unix_inet_stream_connect(struct socket *sock,
+ 	bound = unix_sk(sk)->inet_end[0];
+ 	unix_state_unlock(sk);
+ 	/* Another thread may have bound it first, and elsewhere. */
+-	if (!err && bound.addr &&
++	if (!err && bound.addr && !unix_inet_many(bound.addr) &&
+ 	    bound.addr != c.end[0].addr)
+ 		err = -EINVAL;
+ 	if (err) {
+@@ -4533,6 +4546,7 @@ static const struct unix_inet_opt {
+ 	{ SOL_IP, IP_BIND_ADDRESS_NO_PORT },
+ 	{ SOL_IP, IP_MULTICAST_TTL, 1, 0, MAXTTL },
+ 	{ SOL_IP, IP_MULTICAST_LOOP, 1 },
++	{ SOL_IP, IP_MULTICAST_ALL, 1 },
+ 	{ SOL_TCP, TCP_NODELAY },
+ 	{ SOL_TCP, TCP_MAXSEG, 0, 0, MAX_TCP_WINDOW },
+ 	{ SOL_TCP, TCP_CORK },
+@@ -4674,6 +4688,95 @@ static int unix_inet_reuse(struct sock *sk, int optname, sockptr_t optval,
+ 	return 0;
+ }
+ 
++/* The options of IP's multicast that a socket does not merely keep, or that it refuses: those that filter by source. */
++static bool unix_inet_mcast_option(int optname)
++{
++	return optname >= IP_MULTICAST_IF && optname <= MCAST_MSFILTER &&
++	       optname != IP_MULTICAST_TTL && optname != IP_MULTICAST_LOOP;
++}
++
++/*
++ * As IP does for a datagram socket: the groups it joins, at most
++ * UNIX_INET_GROUPS, on lo or on the interface with the namespace's address,
++ * and the address and interface it sends to a group from. As with IP, an
++ * index names the interface, or else an address, or else the default route.
++ */
++static int unix_inet_mcast_setsockopt(struct sock *sk, int optname,
++				      sockptr_t optval, unsigned int optlen)
++{
++	struct unix_sock *u = unix_sk(sk);
++	int i, slot = -1, free = -1, err = 0;
++	struct ip_mreqn mreq = {};
++	struct group_req greq;
++	bool lo;
++
++	if (optname > IP_DROP_MEMBERSHIP && optname != MCAST_JOIN_GROUP &&
++	    optname != MCAST_LEAVE_GROUP)
++		return -ENOPROTOOPT;
++	if (sk->sk_type == SOCK_STREAM)
++		return optname == IP_MULTICAST_IF ? -EINVAL : -EPROTO;
++	if (optname == MCAST_JOIN_GROUP || optname == MCAST_LEAVE_GROUP) {
++		if (optlen < sizeof(greq))
++			return -EINVAL;
++		if (copy_from_sockptr(&greq, optval, sizeof(greq)))
++			return -EFAULT;
++		if (greq.gr_group.ss_family != AF_INET)
++			return -EINVAL;
++		mreq.imr_multiaddr = ((struct sockaddr_in *)&greq.gr_group)->sin_addr;
++		mreq.imr_ifindex = greq.gr_interface;
++		optname = optname == MCAST_JOIN_GROUP ? IP_ADD_MEMBERSHIP :
++							IP_DROP_MEMBERSHIP;
++	} else if (optlen < sizeof(struct in_addr) ||
++		   (optname != IP_MULTICAST_IF && optlen < sizeof(struct ip_mreq))) {
++		return -EINVAL;
++	} else if (optlen < sizeof(struct ip_mreq)) {
++		if (copy_from_sockptr(&mreq.imr_address, optval,
++				      sizeof(mreq.imr_address)))
++			return -EFAULT;
++	} else if (copy_from_sockptr(&mreq, optval,
++				     min_t(unsigned int, optlen, sizeof(mreq)))) {
++		return -EFAULT;
++	}
++	if (optname == IP_ADD_MEMBERSHIP &&
++	    !ipv4_is_multicast(mreq.imr_multiaddr.s_addr))
++		return -EINVAL;
++	if ((mreq.imr_ifindex &&
++	     !unix_inet_ifindex_exists(sock_net(sk), mreq.imr_ifindex)) ||
++	    (mreq.imr_address.s_addr && !ipv4_is_loopback(mreq.imr_address.s_addr) &&
++	     mreq.imr_address.s_addr != unix_inet_own(sk)))
++		return optname == IP_MULTICAST_IF ? -EADDRNOTAVAIL : -ENODEV;
++	lo = mreq.imr_ifindex ? mreq.imr_ifindex == LOOPBACK_IFINDEX :
++				ipv4_is_loopback(mreq.imr_address.s_addr);
++
++	unix_state_lock(sk);
++	if (optname == IP_MULTICAST_IF) {
++		u->inet_mcast_if = mreq.imr_address.s_addr;
++		u->inet_mcast_lo = lo;
++		goto out;
++	}
++	for (i = 0; i < UNIX_INET_GROUPS; i++) {
++		if (u->inet_groups[i] == mreq.imr_multiaddr.s_addr &&
++		    test_bit(i, u->inet_groups_lo) == lo)
++			slot = i;
++		else if (!u->inet_groups[i])
++			free = i;
++	}
++	if (optname == IP_DROP_MEMBERSHIP) {
++		err = slot >= 0 && u->inet_groups[slot] ? 0 : -EADDRNOTAVAIL;
++		if (!err)
++			u->inet_groups[slot] = 0;
++	} else {
++		err = slot >= 0 ? -EADDRINUSE : free >= 0 ? 0 : -ENOBUFS;
++		if (!err) {
++			u->inet_groups[free] = mreq.imr_multiaddr.s_addr;
++			__assign_bit(free, u->inet_groups_lo, lo);
++		}
++	}
++out:
++	unix_state_unlock(sk);
++	return err;
++}
++
+ static int unix_inet_cc_index(sockptr_t optval, unsigned int optlen)
+ {
+ 	char name[TCP_CA_NAME_MAX];
+@@ -4772,6 +4875,8 @@ static int unix_inet_setsockopt(struct socket *sock, int level, int optname,
+ 	int err, val, kept = unix_inet_kept(sock->sk, level, optname);
+ 	u8 byte;
+ 
++	if (level == SOL_IP && unix_inet_mcast_option(optname))
++		return unix_inet_mcast_setsockopt(sock->sk, optname, optval, optlen);
+ 	if (level == SOL_IP && optname == IP_TRANSPARENT) {
+ 		if (optlen < sizeof(val))
+ 			return -EINVAL;
+@@ -4919,6 +5024,10 @@ static int unix_inet_getsockopt(struct socket *sock, int level, int optname,
+ 		val = READ_ONCE(unix_sk(sk)->inet_transparent);
+ 	} else if (level == SOL_TCP && optname == TCP_MAXSEG) {
+ 		val = unix_inet_mss(sk, val);
++	} else if (level == SOL_IP && optname == IP_MULTICAST_IF) {
++		unix_state_lock(sk);
++		val = (__force int)unix_sk(sk)->inet_mcast_if;
++		unix_state_unlock(sk);
+ 	} else if (kept < 0) {
+ 		return -ENOPROTOOPT;
+ 	}
+@@ -5354,6 +5463,147 @@ static int unix_inet_send_relay(struct net *net, struct socket *sock,
+ 	return err < 0 && err != -EAGAIN ? err : len;
+ }
+ 
++static bool unix_inet_named_as(const struct sock *sk,
++			       const struct sockaddr_un *sun, int len)
++{
++	const struct unix_address *addr = unix_sk(sk)->addr;
++
++	return addr->len == len && !memcmp(addr->name, sun, len);
++}
++
++/* A membership on lo takes only what comes from the member's own namespace. */
++static bool unix_inet_member(struct sock *sk, __be32 group, bool local)
++{
++	struct unix_sock *u = unix_sk(sk);
++	int i;
++
++	lockdep_assert_held(&u->lock);
++	for (i = 0; i < UNIX_INET_GROUPS; i++)
++		if (u->inet_groups[i] == group &&
++		    (local || !test_bit(i, u->inet_groups_lo)))
++			return true;
++	return false;
++}
++
++/*
++ * Each socket at the port, at no address in particular or at the one a
++ * datagram is for, takes a copy of one for everyone, and of one for a group
++ * that it joined or, with IP_MULTICAST_ALL, that a socket at the port joined.
++ */
++static void unix_inet_deliver(struct net *net, struct sk_buff *skb,
++			      const struct unix_inet_hdr *to)
++{
++	bool group = ipv4_is_multicast(to->addr), joined = !group, takes;
++	int anylen, atlen, all = unix_inet_kept(skb->sk, SOL_IP, IP_MULTICAST_ALL);
++	struct sock *sk = skb->sk, *other;
++	bool local = net_eq(net, sock_net(sk));
++	struct sockaddr_un any, at;
++	struct sk_buff *copy;
++	unsigned int hash;
++
++	anylen = unix_inet_name(sk, &any, UNIX_INET_PUBLIC, 0, to->port);
++	atlen = unix_inet_name(sk, &at, UNIX_INET_PUBLIC, to->addr, to->port);
++	hash = unix_abstract_hash(&any, anylen, SOCK_DGRAM);
++	spin_lock(&net->unx.table.locks[hash]);
++	sk_for_each(other, &net->unx.table.buckets[hash]) {
++		if (joined)
++			break;
++		if (!unix_inet_named_as(other, &any, anylen) &&
++		    !unix_inet_named_as(other, &at, atlen))
++			continue;
++		unix_state_lock(other);
++		joined = unix_inet_member(other, to->addr, local);
++		unix_state_unlock(other);
++	}
++	sk_for_each(other, &net->unx.table.buckets[hash]) {
++		if (!joined ||
++		    (!unix_inet_named_as(other, &any, anylen) &&
++		     !unix_inet_named_as(other, &at, atlen)))
++			continue;
++		unix_state_lock(other);
++		takes = !group || unix_inet_member(other, to->addr, local) ||
++			(unix_sk(other)->inet_opt[all] &&
++			 !unix_inet_member(other, to->addr, true));
++		copy = takes ? skb_clone(skb, GFP_ATOMIC) : NULL;
++		if (copy) {
++			skb_set_owner_w(copy, sk);
++			if (sk_filter(other, copy) || unix_inet_queue(copy, other)) {
++				kfree_skb(copy);
++				copy = NULL;
++			}
++		}
++		unix_state_unlock(other);
++		if (copy)
++			READ_ONCE(other->sk_data_ready)(other);
++	}
++	spin_unlock(&net->unx.table.locks[hash]);
++}
++
++/*
++ * As with UDP, a datagram to a group or to everyone goes to the sender's own
++ * namespace unless IP_MULTICAST_LOOP is off, and, but on lo or with an
++ * IP_MULTICAST_TTL of zero, to every namespace with an address that it
++ * reaches. It goes on lo from a loopback address, or when SO_BINDTODEVICE or
++ * else IP_MULTICAST_IF names lo. It never goes to the relay, and comes from the
++ * address IP_MULTICAST_IF names or else lo's or the namespace's.
++ */
++static int unix_inet_send_many(struct socket *sock, struct msghdr *msg,
++			       size_t len, struct unix_inet_hdr *from,
++			       const struct unix_inet_ip *ip,
++			       const struct unix_inet_hdr *to)
++{
++	struct sock *sk = sock->sk;
++	struct unix_sock *u = unix_sk(sk);
++	bool group = ipv4_is_multicast(to->addr), loop, far, lo;
++	int bound = READ_ONCE(sk->sk_bound_dev_if);
++	struct net *net = sock_net(sk), *each;
++	unsigned long index;
++	struct sk_buff *skb;
++	int err;
++
++	if (!group && !sock_flag(sk, SOCK_BROADCAST))
++		return -EACCES;
++	unix_state_lock(sk);
++	loop = !group || u->inet_opt[unix_inet_kept(sk, SOL_IP, IP_MULTICAST_LOOP)];
++	far = !group || u->inet_opt[unix_inet_kept(sk, SOL_IP, IP_MULTICAST_TTL)];
++	lo = bound ? bound == LOOPBACK_IFINDEX : group && u->inet_mcast_lo;
++	if (!from->addr || unix_inet_many(from->addr))
++		from->addr = (group ? u->inet_mcast_if : 0) ?:
++			     lo ? htonl(INADDR_LOOPBACK) : unix_inet_own(sk);
++	unix_state_unlock(sk);
++	if (!unix_inet_source_ok(sk, from->addr))
++		return -ENETUNREACH;
++	far = far && !lo && !ipv4_is_loopback(from->addr);
++
++	skb = sock_alloc_send_pskb(sk, 0, len, MSG_DONTWAIT, &err,
++				   PAGE_ALLOC_COSTLY_ORDER);
++	if (!skb)
++		return err == -EAGAIN ? len : err;
++	skb->data_len = len;
++	skb->len = len;
++	err = skb_copy_datagram_from_iter(skb, 0, &msg->msg_iter, len);
++	if (err)
++		goto out;
++	UNIXCB(skb).inet = *from;
++	UNIXCB(skb).inet_ip = *ip;
++	if (loop)
++		unix_inet_deliver(net, skb, to);
++	rcu_read_lock();
++	xa_for_each(&unix_inet_nets, index, each) {
++		if (!far)
++			break;
++		if (each != net && unix_inet_reaches(net, each) &&
++		    maybe_get_net(each)) {
++			unix_inet_deliver(each, skb, to);
++			put_net(each);
++		}
++	}
++	rcu_read_unlock();
++	err = len;
++out:
++	consume_skb(skb);
++	return err;
++}
+ /*
+  * As with UDP, IP_TTL and IP_TOS set a datagram's TTL and TOS, and IP_PKTINFO
+  * its source, which must be an address the socket could bind, and an
+@@ -5403,6 +5653,7 @@ static int unix_inet_dgram_ip(struct sock *sk, struct msghdr *msg,
+ 	}
+ 	return 0;
+ }
++
+ /*
+  * A datagram carries the source it is sent from. The relay states its own
+  * behind the six bytes that start what it sends, which are not sent.
+@@ -5459,6 +5710,10 @@ static int unix_inet_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
+ 		to.addr = htonl(INADDR_LOOPBACK);
+ 	ip.to = to.addr;
+ 	connected = to.addr == peer.addr && to.port == peer.port;
++	if (unix_inet_many(to.addr)) {
++		err = unix_inet_send_many(sock, msg, len, &from, &ip, &to);
++		return err < 0 ? err : err + stated;
++	}
+ 	net = unix_inet_route(sk, &from, &to, &sun, &namelen, &relayed);
+ 	if (IS_ERR(net))
+ 		return PTR_ERR(net);
+@@ -5518,7 +5773,7 @@ static bool unix_inet_may_send(const struct sk_buff *skb,
+  * call explains is a bug, which test kernels report.
+  */
+ static bool unix_inet_may_reach(struct sock *sk, struct sock *other,
+-				const struct unix_inet_hdr *from)
++				const struct unix_inet_hdr *from, __be32 to)
+ {
+ 	const struct unix_inet_hdr *at = &unix_sk(other)->inet_end[0];
+ 	struct net *net = sock_net(sk), *there = sock_net(other);
+@@ -5530,6 +5785,9 @@ static bool unix_inet_may_reach(struct sock *sk, struct sock *other,
+ 	scoped = ipv4_is_loopback(at->addr) ||
+ 		 READ_ONCE(sk->sk_bound_dev_if) == LOOPBACK_IFINDEX ||
+ 		 READ_ONCE(other->sk_bound_dev_if) == LOOPBACK_IFINDEX;
++	scoped = scoped || (ipv4_is_multicast(to) &&
++			    unix_inet_member(other, to, true) &&
++			    !unix_inet_member(other, to, false));
+ 	return !bug && unix_inet_source_ok(sk, from->addr) &&
+ 	       (!far || (!scoped &&
+ 			 (unix_inet_reaches(net, there) ||
+@@ -5569,7 +5827,8 @@ static int unix_inet_queue(struct sk_buff *skb, struct sock *other)
+ 
+ 	if (!unix_inet_may_send(skb, other))
+ 		return -ECONNREFUSED;
+-	if (!unix_inet_may_reach(skb->sk, other, &UNIXCB(skb).inet))
++	if (!unix_inet_may_reach(skb->sk, other, &UNIXCB(skb).inet,
++				 UNIXCB(skb).inet_ip.to))
+ 		return -EAGAIN;
+ 	if (sock_flag(other, SOCK_DEAD) || other->sk_shutdown & RCV_SHUTDOWN ||
+ 	    unix_recvq_full_lockless(other) ||
+@@ -5610,12 +5869,13 @@ static void unix_inet_from(const struct sk_buff *skb, struct msghdr *msg)
+ 	}
+ }
+ 
+-/* Where a datagram arrived: over loopback from this namespace, else at the interface with the namespace's address. */
+-static int unix_inet_arrived(const struct sock *sk, __be32 from)
++/* Where a datagram arrived: over loopback from a loopback address or, unless sent to many, from this namespace; else at the interface with the namespace's address. */
++static int unix_inet_arrived(const struct sock *sk, __be32 from, __be32 to)
+ {
+ 	struct ifreq ifr = { .ifr_name = UNIX_INET_IFNAME };
+ 
+-	if (unix_inet_local(sk, from) ||
++	if (ipv4_is_loopback(from) ||
++	    (unix_inet_local(sk, from) && !unix_inet_many(to)) ||
+ 	    dev_ioctl(sock_net(sk), SIOCGIFINDEX, &ifr, NULL, NULL))
+ 		return LOOPBACK_IFINDEX;
+ 	return ifr.ifr_ifindex;
+@@ -5626,7 +5886,7 @@ static void unix_inet_cmsgs(struct sock *sk, const struct sk_buff *skb,
+ 			    struct msghdr *msg)
+ {
+ 	const struct unix_inet_ip *ip = &UNIXCB(skb).inet_ip;
+-	int ifindex = unix_inet_arrived(sk, UNIXCB(skb).inet.addr);
++	int ifindex = unix_inet_arrived(sk, UNIXCB(skb).inet.addr, ip->to);
+ 	struct in_pktinfo info = {
+ 		.ipi_ifindex = ifindex,
+ 		.ipi_spec_dst.s_addr = ip->to,
+@@ -5642,6 +5902,10 @@ static void unix_inet_cmsgs(struct sock *sk, const struct sk_buff *skb,
+ 	unix_state_lock(sk);
+ 	to.sin_port = unix_sk(sk)->inet_end[0].port;
+ 	unix_state_unlock(sk);
++	/* As with IP, what is sent to many is for the address of the interface it arrived at. */
++	if (unix_inet_many(ip->to))
++		info.ipi_spec_dst.s_addr = ifindex == LOOPBACK_IFINDEX ?
++					   htonl(INADDR_LOOPBACK) : unix_inet_own(sk);
+ 	if (unix_inet_opt_get(sk, SOL_IP, IP_PKTINFO))
+ 		put_cmsg(msg, SOL_IP, IP_PKTINFO, sizeof(info), &info);
+ 	if (unix_inet_opt_get(sk, SOL_IP, IP_RECVTTL))

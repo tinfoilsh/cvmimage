@@ -3,63 +3,142 @@ Serve AF_INET sockets from af_unix on a kernel built without an IP stack.
 With CONFIG_INET off, af_unix registers PF_INET. A TCP socket is a stream
 socket of af_unix and a UDP socket a datagram one, each behind proto_ops that
 take and give IPv4 addresses. A bound socket has an abstract name in its
-network namespace that says its protocol and port, inet/tcp/<port> or
-inet/udp/<port>, with lo/ before the port when it is bound to a loopback
-address. No socket of af_unix's own family binds a name that starts with
-inet/.
+network namespace that says its protocol, port and address:
+inet/tcp/<port>/<address> or inet/udp/<port>/<address>, with no address for
+a socket at none in particular. No socket of af_unix's own family binds a
+name that starts with inet/. As with TCP and UDP, two sockets at a port take
+it from each other when they are at one address or one of them is at none in
+particular, and what comes to an address goes to the socket at that address
+or, when there is none, to the one at no address in particular. A port of a
+socket's own is drawn from 32768 to 60999; as with UDP, a datagram socket
+that finds none free fails to connect or send with EAGAIN. A namespace keeps
+these names in 256 buckets of their own, which a keyed hash of what precedes
+the address picks, and at most 1024 names in each, so that any walk over one
+is short: a bind that would add another fails with EADDRINUSE.
 
 A network namespace has three settings, sysctls that only a writer with
 CAP_NET_ADMIN in the initial user namespace changes: net.unix.inet_address,
-its IPv4 address, which no two namespaces share; net.unix.inet_networks, a
-bit for each network it is on; and net.unix.inet_relay, the port of its
-relay, zero for none. A socket binds to its namespace's address, to a
-loopback one or to none.
+its IPv4 address, not a loopback one, which a write takes from any namespace
+that had it;
+net.unix.inet_networks, a bit for each network it is on; and
+net.unix.inet_relay, the port of its relay, zero for none. A socket binds
+to its namespace's address, to a loopback one or to none, and, as with IPv4
+once an address is gone, one at an address its namespace has lost fails to
+connect or send with ENETUNREACH.
 
 An address leads to the namespace that has it, when that is the caller's own,
 has a network in common with the caller's, or the caller's is the initial
 namespace; the socket is looked up there by name. Any other address leads to
 the relay, when the caller's namespace has one: the socket in the initial
 namespace that was bound to the relay's port after IP_TRANSPARENT was set on
-it, which takes CAP_NET_RAW or CAP_NET_ADMIN and the initial namespace. A stream the relay
-accepts has the address that was connected to as its local address and the
-caller's as its peer. The first byte the relay writes to it is not data but
-the answer to the caller's connect, zero or the errno; until then a
-non-blocking connect has returned EINPROGRESS and its socket is not writable. A datagram reaches the relay behind the
-six bytes of the address and port it was sent to, and one the relay sends
-starts with the six bytes of its source. Every other datagram comes from the
-address of its sender's socket or, without one, of its sender's namespace,
-and a connected UDP socket takes datagrams from where it is connected and no
-others. As with UDP, a sender does not wait for the socket a datagram is for:
-one that there is no room for is dropped.
+it, which takes CAP_NET_RAW or CAP_NET_ADMIN and the initial namespace. A
+stream the relay accepts has the address that was connected to as its local
+address and the caller's as its peer. The first byte the relay writes to it
+is not data but the answer to the caller's connect, zero or the errno, which,
+as with TCP, the connect returns, or the next one when a signal or
+O_NONBLOCK ended it early; until then a non-blocking connect has returned
+EINPROGRESS, its socket is not writable, a write waits for the answer or
+fails with EAGAIN, and it has no peer to name. A datagram reaches the relay
+behind the six bytes of the address and port it was sent to, and one the
+relay sends starts with the six bytes of its source, which are taken off as
+it is sent. Every other connection and datagram comes from the address its
+sender's socket is bound to or, without one, from a loopback address to a
+loopback one and from its sender's namespace's address to any other. A
+socket at a loopback address reaches nothing beyond its namespace: as with
+IPv4, a connect or a send that would leave it fails with EINVAL. A
+datagram's source is fixed when it is sent. As with TCP, a connecting socket
+that is not bound is bound first to its route's source address and a port of
+its own, which it keeps until it closes. As with UDP, connecting a socket at
+no address gives it the source its connection's route chose until it
+disconnects, and a connected socket takes datagrams from where it is
+connected, as its sender or the relay states it, and no others, from any
+port of the address when it connected to port zero; a sender
+does not wait for the socket a datagram is for, which is charged for it, in
+its memory cgroup too, and drops it when it has no room, its cgroup has none
+at once, or it has shut down reading, and the send succeeds
+whether a socket takes it or not.
+
+Reach is checked twice: by that lookup, and again where a connection or a
+datagram is handed to a socket, from what neither end can forge: the two
+namespaces, the source the connection or datagram was given, and the
+sender's transparency and its namespace's address, with either socket's own
+loopback address or interface as a further reason to refuse. A kernel with
+CONFIG_DEBUG_NET warns when the second check refuses for a reason no system
+call can bring about: a socket of another family, or a loopback source from
+another namespace.
+
+A blocking connect to a full listener waits up to five seconds for room and
+a non-blocking one is refused. The socket a listener accepts is made in the
+listener's namespace once the listener has room for it, so a connection
+between namespaces has one end in each, and each end keeps its own
+namespace alive and, through its peer, the other's: a client that keeps its
+socket open keeps a server's namespace, with the address and networks set in
+it, until the client closes or another namespace takes the address.
+
+As with TCP and UDP, a call that a socket's state rules out fails before it
+does anything: bind on a socket that has a port, which an accepted one has,
+with EINVAL; listen on a connected, accepted or connecting one with EINVAL;
+connect on a connected, accepted or listening one with EISCONN. A socket that
+is not bound listens at a port of its own.
+
+Nothing crosses from one such socket to another but payload, its source and,
+as with TCP and UDP, word that a connection was reset: as TCP and UDP ignore
+SCM_RIGHTS and SCM_CREDENTIALS, a control message that a program sends is
+ignored; SO_PASSCRED, SO_PASSSEC, SO_PASSPIDFD and SO_PASSRIGHTS are refused;
+and SO_PEERCRED, SO_PEERPIDFD and SO_PEERGROUPS answer as they do for a TCP
+socket. These sockets and those of af_unix's own family do not reach each
+other.
 
 SO_DOMAIN and SO_PROTOCOL answer for the family and protocol such a socket
-stands for; options of the IP, TCP and UDP levels are otherwise taken and
-have no effect, but for UDP_SEGMENT, which is refused as an option and as a
-control message: a program that has it sends several datagrams as one.
+stands for. Options of the IP, TCP and UDP levels are taken and have no
+effect, and none is given back (ENOPROTOOPT). UDP_SEGMENT is refused as an
+option and as a control message, and TCP_ULP as an option: a program that
+has one sends several datagrams as one, and one that has the other leaves its
+encryption to the kernel.
 
-Not done: AF_INET6; EINPROGRESS from a listener whose queue is full, which a
-non-blocking connect waits for as a blocking one does; a second connect of a
-stream socket the relay has refused, which returns EISCONN; a lock for the
-addresses a stream socket keeps.
+Not done: kernel-unix-inet-options.patch keeps options, kernel-unix-inet-
+stream.patch gives TCP's and UDP's answers where they are not about where a
+socket's traffic goes, and port sharing, multicast and AF_INET6 are their
+own patches. The TIME_WAIT state. Connecting again a stream socket that the
+relay has refused returns EISCONN where TCP tries again. A UDP socket keeps
+the port that bind or connect chose for it after connect(AF_UNSPEC), and a
+port is odd or even whatever took it, where Linux releases the one and gives
+connect even ports and bind odd ones: af_unix gives a socket its name once.
 
 --- a/include/net/af_unix.h
 +++ b/include/net/af_unix.h
-@@ -49,6 +49,12 @@
+@@ -32,6 +32,13 @@ struct scm_stat {
+ 	unsigned long nr_unix_fds;
+ };
+ 
++/* An IPv4 address and port, as an AF_INET socket of this family shows them. */
++struct unix_inet_hdr {
++	__be32	addr;
++	__be16	port;
++} __packed;
++
++
+ /* The AF_UNIX socket */
+ struct unix_sock {
+ 	/* WARNING: sk has to be the first member */
+@@ -49,6 +56,14 @@ struct unix_sock {
  	struct scm_stat		scm_stat;
  	int			inq_len;
  	bool			recvmsg_inq;
 +	/* An AF_INET socket's local and remote address, as it shows them. */
-+	__be32			inet_addr[2];
-+	__be16			inet_port[2];
++	struct unix_inet_hdr	inet_end[2];
 +	bool			inet;
 +	bool			inet_asking;
 +	bool			inet_transparent;
++	bool			inet_chosen;
++	/* Pages of its memory cgroup that its receive queue holds, under that queue's lock. */
++	int			inet_charged;
  #if IS_ENABLED(CONFIG_AF_UNIX_OOB)
  	struct sk_buff		*oob_skb;
  #endif
 --- a/include/net/netns/unix.h
 +++ b/include/net/netns/unix.h
-@@ -16,6 +16,9 @@
+@@ -16,6 +16,9 @@ struct ctl_table_header;
  struct netns_unix {
  	struct unix_table	table;
  	int			sysctl_max_dgram_qlen;
@@ -79,11 +158,11 @@ addresses a stream socket keeps.
  #include <net/net_namespace.h>
  #include <net/request_sock.h>
  #include <net/sock.h>
-@@ -1719,6 +1720,13 @@
+@@ -1719,6 +1720,13 @@ static int groups_to_user(sockptr_t dst, const struct group_info *src)
  	return 0;
  }
  
-+/* An AF_INET socket that af_unix serves says what it stands for. */
++/* An AF_INET socket that af_unix serves says what it stands for and, like a TCP or UDP socket, names no peer process. */
 +static bool sk_stands_for_inet(const struct sock *sk)
 +{
 +	return IS_ENABLED(CONFIG_UNIX) && !IS_ENABLED(CONFIG_INET) &&
@@ -93,7 +172,20 @@ addresses a stream socket keeps.
  int sk_getsockopt(struct sock *sk, int level, int optname,
  		  sockptr_t optval, sockptr_t optlen)
  {
-@@ -1785,10 +1793,15 @@
+@@ -1746,6 +1754,12 @@ int sk_getsockopt(struct sock *sk, int level, int optname,
+ 
+ 	memset(&v, 0, sizeof(v));
+ 
++	/* As on a TCP or UDP socket, the options for what a peer passes along are refused. */
++	if (sk_stands_for_inet(sk) &&
++	    (optname == SO_PASSCRED || optname == SO_PASSSEC ||
++	     optname == SO_PASSPIDFD || optname == SO_PASSRIGHTS))
++		return -EOPNOTSUPP;
++
+ 	switch (optname) {
+ 	case SO_DEBUG:
+ 		v.val = sock_flag(sk, SOCK_DBG);
+@@ -1785,10 +1799,15 @@ int sk_getsockopt(struct sock *sk, int level, int optname,
  
  	case SO_PROTOCOL:
  		v.val = sk->sk_protocol;
@@ -109,18 +201,50 @@ addresses a stream socket keeps.
  		break;
  
  	case SO_ERROR:
+@@ -1897,7 +1916,10 @@ int sk_getsockopt(struct sock *sk, int level, int optname,
+ 			len = sizeof(peercred);
+ 
+ 		spin_lock(&sk->sk_peer_lock);
+-		cred_to_ucred(sk->sk_peer_pid, sk->sk_peer_cred, &peercred);
++		if (sk_stands_for_inet(sk))
++			cred_to_ucred(NULL, NULL, &peercred);
++		else
++			cred_to_ucred(sk->sk_peer_pid, sk->sk_peer_cred, &peercred);
+ 		spin_unlock(&sk->sk_peer_lock);
+ 
+ 		if (copy_to_sockptr(optval, &peercred, len))
+@@ -1916,7 +1938,7 @@ int sk_getsockopt(struct sock *sk, int level, int optname,
+ 			len = sizeof(pidfd);
+ 
+ 		spin_lock(&sk->sk_peer_lock);
+-		peer_pid = get_pid(sk->sk_peer_pid);
++		peer_pid = sk_stands_for_inet(sk) ? NULL : get_pid(sk->sk_peer_pid);
+ 		spin_unlock(&sk->sk_peer_lock);
+ 
+ 		if (!peer_pid)
+@@ -1951,7 +1973,7 @@ int sk_getsockopt(struct sock *sk, int level, int optname,
+ 		const struct cred *cred;
+ 		int ret, n;
+ 
+-		cred = sk_get_peer_cred(sk);
++		cred = sk_stands_for_inet(sk) ? NULL : sk_get_peer_cred(sk);
+ 		if (!cred)
+ 			return -ENODATA;
+ 
 --- a/net/unix/af_unix.c
 +++ b/net/unix/af_unix.c
-@@ -86,6 +86,8 @@
+@@ -86,7 +86,10 @@
  #include <linux/filter.h>
  #include <linux/fs.h>
  #include <linux/fs_struct.h>
 +#include <linux/in.h>
 +#include <linux/inet.h>
  #include <linux/init.h>
++#include <linux/ip.h>
  #include <linux/kernel.h>
  #include <linux/mount.h>
-@@ -99,6 +101,7 @@
+ #include <linux/namei.h>
+@@ -99,6 +102,7 @@
  #include <linux/seq_file.h>
  #include <linux/skbuff.h>
  #include <linux/slab.h>
@@ -128,8 +252,11 @@ addresses a stream socket keeps.
  #include <linux/socket.h>
  #include <linux/splice.h>
  #include <linux/string.h>
-@@ -108,6 +111,8 @@
+@@ -106,15 +110,18 @@
+ #include <net/af_unix.h>
+ #include <net/net_namespace.h>
  #include <net/scm.h>
++#include <net/tcp.h>
  #include <net/tcp_states.h>
  #include <uapi/linux/sockios.h>
 +#include <uapi/linux/tcp.h>
@@ -137,7 +264,53 @@ addresses a stream socket keeps.
  #include <uapi/linux/termios.h>
  
  #include "af_unix.h"
-@@ -1457,6 +1462,15 @@
+ 
+ static atomic_long_t unix_nr_socks;
+-static struct hlist_head bsd_socket_buckets[UNIX_HASH_SIZE / 2];
+-static spinlock_t bsd_socket_locks[UNIX_HASH_SIZE / 2];
++static struct hlist_head bsd_socket_buckets[UNIX_HASH_MOD + 1];
++static spinlock_t bsd_socket_locks[UNIX_HASH_MOD + 1];
+ 
+ /* SMP locking strategy:
+  *    hash table is protected with spinlock.
+@@ -212,6 +219,16 @@ static unsigned int unix_bsd_hash(struct inode *i)
+ 	return i->i_ino & UNIX_HASH_MOD;
+ }
+ 
++#if IS_ENABLED(CONFIG_INET)
++#define unix_inet_named(sun, len)	false
++#define unix_inet_hash(sun, len)	0
++#else
++static bool unix_inet_named(const struct sockaddr_un *sun, int len);
++static unsigned int unix_inet_hash(const struct sockaddr_un *sun, int len);
++static bool unix_inet_taken(const struct sock *sk,
++			    const struct unix_address *addr, unsigned int hash);
++#endif
++
+ static unsigned int unix_abstract_hash(struct sockaddr_un *sunaddr,
+ 				       int addr_len, int type)
+ {
+@@ -222,6 +239,8 @@ static unsigned int unix_abstract_hash(struct sockaddr_un *sunaddr,
+ 	hash ^= hash >> 8;
+ 	hash ^= type;
+ 
++	if (unix_inet_named(sunaddr, addr_len))
++		return unix_inet_hash(sunaddr, addr_len);
+ 	return UNIX_HASH_MOD + 1 + (hash & UNIX_HASH_MOD);
+ }
+ 
+@@ -1441,6 +1460,10 @@ static int unix_bind_abstract(struct sock *sk, struct sockaddr_un *sunaddr,
+ 
+ 	if (__unix_find_socket_byname(net, addr->name, addr->len, new_hash))
+ 		goto out_spin;
++#if !IS_ENABLED(CONFIG_INET)
++	if (unix_inet_taken(sk, addr, new_hash))
++		goto out_spin;
++#endif
+ 
+ 	__unix_set_addr_hash(net, sk, addr, new_hash);
+ 	unix_table_double_unlock(net, old_hash, new_hash);
+@@ -1457,6 +1480,17 @@ out:
  	return err;
  }
  
@@ -146,14 +319,16 @@ addresses a stream socket keeps.
 +			       const struct sockaddr_un *sun, int len);
 +static bool unix_inet_may_send(const struct sk_buff *skb,
 +			       const struct sock *other);
-+static int unix_inet_from(struct sock *sk, struct sk_buff *skb,
-+			  struct msghdr *msg);
++static int unix_inet_queue(struct sk_buff *skb, struct sock *other);
++static bool unix_inet_may_reach(struct sock *sk, struct sock *other,
++				const struct unix_inet_hdr *from);
++static void unix_inet_from(const struct sk_buff *skb, struct msghdr *msg);
 +#endif
 +
  static int unix_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int addr_len)
  {
  	struct sockaddr_un *sunaddr = (struct sockaddr_un *)uaddr;
-@@ -1471,6 +1485,11 @@
+@@ -1471,6 +1505,11 @@ static int unix_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int ad
  	if (err)
  		return err;
  
@@ -165,53 +340,153 @@ addresses a stream socket keeps.
  	if (sunaddr->sun_path[0])
  		err = unix_bind_bsd(sk, sunaddr, addr_len);
  	else
-@@ -1622,8 +1641,9 @@
+@@ -1622,8 +1661,9 @@ static long unix_wait_for_peer(struct sock *other, long timeo)
  	return timeo;
  }
  
 -static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uaddr,
 -			       int addr_len, int flags)
-+static int unix_stream_connect_net(struct net *where, struct socket *sock,
-+				   struct sockaddr_unsized *uaddr,
-+				   int addr_len, int flags)
++static int unix_stream_connect_net(struct socket *sock,
++				   struct sockaddr_unsized *uaddr, int addr_len,
++				   int flags, const struct unix_inet_conn *inet)
  {
  	struct sockaddr_un *sunaddr = (struct sockaddr_un *)uaddr;
  	struct sock *sk = sock->sk, *newsk = NULL, *other = NULL;
-@@ -1671,7 +1691,7 @@
+@@ -1649,18 +1689,22 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
+ 			goto out;
+ 	}
+ 
+-	timeo = sock_sndtimeo(sk, flags & O_NONBLOCK);
++	timeo = inet ? inet->timeo : sock_sndtimeo(sk, flags & O_NONBLOCK);
+ 
+ 	err = prepare_peercred(&peercred);
+ 	if (err)
+ 		goto out;
++	if (inet)
++		goto restart;
+ 
++create:
+ 	/* create new sock for complete connection */
+-	newsk = unix_create1(net, NULL, 0, sock->type);
++	newsk = unix_create1(inet ? inet->net : net, NULL, 0, sock->type);
+ 	if (IS_ERR(newsk)) {
+ 		err = PTR_ERR(newsk);
+ 		goto out;
+ 	}
++	unix_sk(newsk)->inet = inet;
+ 
+ 	/* Allocate skb for sending to listening sock */
+ 	skb = sock_wmalloc(newsk, 1, 0, GFP_KERNEL);
+@@ -1671,7 +1715,8 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
  
  restart:
  	/*  Find listening sock. */
 -	other = unix_find_other(net, sunaddr, addr_len, sk->sk_type, flags);
-+	other = unix_find_other(where, sunaddr, addr_len, sk->sk_type, flags);
++	other = unix_find_other(inet ? inet->net : net, sunaddr, addr_len,
++				sk->sk_type, flags);
  	if (IS_ERR(other)) {
  		err = PTR_ERR(other);
  		goto out_free_skb;
-@@ -1802,6 +1822,13 @@
+@@ -1687,10 +1732,17 @@ restart:
+ 	}
+ 
+ 	if (other->sk_state != TCP_LISTEN ||
+-	    other->sk_shutdown & RCV_SHUTDOWN) {
++	    other->sk_shutdown & RCV_SHUTDOWN || !inet != !unix_sk(other)->inet) {
++		err = -ECONNREFUSED;
++		goto out_unlock;
++	}
++
++#if !IS_ENABLED(CONFIG_INET)
++	if (inet && !unix_inet_may_reach(sk, other, &inet->end[0])) {
+ 		err = -ECONNREFUSED;
+ 		goto out_unlock;
+ 	}
++#endif
+ 
+ 	if (unix_recvq_full_lockless(other)) {
+ 		if (!timeo) {
+@@ -1708,6 +1760,13 @@ restart:
+ 		goto restart;
+ 	}
+ 
++	/* An AF_INET connection's socket is made in the listener's namespace once the listener has room for it. */
++	if (!newsk) {
++		unix_state_unlock(other);
++		sock_put(other);
++		goto create;
++	}
++
+ 	/* self connect and simultaneous connect are eliminated
+ 	 * by rejecting TCP_LISTEN socket to avoid deadlock.
+ 	 */
+@@ -1742,6 +1801,13 @@ restart:
+ 
+ 	newu = unix_sk(newsk);
+ 	newu->listener = other;
++	if (inet) {
++		u->inet_end[0] = inet->end[0];
++		u->inet_end[1] = inet->end[1];
++		u->inet_asking = inet->asking;
++		newu->inet_end[0] = inet->end[1];
++		newu->inet_end[1] = inet->end[0];
++	}
+ 	RCU_INIT_POINTER(newsk->sk_wq, &newu->peer_wq);
+ 	otheru = unix_sk(other);
+ 
+@@ -1772,7 +1838,7 @@ restart:
+ 	/* Set credentials */
+ 	copy_peercred(sk, other);
+ 
+-	sock->state	= SS_CONNECTED;
++	sock->state	= inet && inet->asking ? SS_CONNECTING : SS_CONNECTED;
+ 	WRITE_ONCE(sk->sk_state, TCP_ESTABLISHED);
+ 	sock_hold(newsk);
+ 
+@@ -1796,12 +1862,19 @@ out_unlock:
+ out_free_skb:
+ 	consume_skb(skb);
+ out_free_sk:
+-	unix_release_sock(newsk, 0);
++	if (newsk)
++		unix_release_sock(newsk, 0);
+ out:
+ 	drop_peercred(&peercred);
  	return err;
  }
  
 +static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uaddr,
 +			       int addr_len, int flags)
 +{
-+	return unix_stream_connect_net(sock_net(sock->sk), sock, uaddr,
-+				       addr_len, flags);
++	return unix_stream_connect_net(sock, uaddr, addr_len, flags, NULL);
 +}
 +
  static int unix_socketpair(struct socket *socka, struct socket *sockb)
  {
  	struct unix_peercred ska_peercred = {}, skb_peercred = {};
-@@ -2081,8 +2108,8 @@
+@@ -2081,8 +2154,10 @@ static void unix_orphan_scm(struct sock *sk, struct sk_buff *skb)
   *	Send AF_UNIX data.
   */
  
 -static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
 -			      size_t len)
-+static int unix_dgram_sendmsg_net(struct net *where, struct socket *sock,
-+				  struct msghdr *msg, size_t len)
++static int unix_dgram_sendmsg_net(struct net *where,
++				  const struct unix_inet_hdr *from,
++				  struct socket *sock, struct msghdr *msg,
++				  size_t len)
  {
  	struct sock *sk = sock->sk, *other = NULL;
  	struct unix_sock *u = unix_sk(sk);
-@@ -2156,7 +2183,7 @@
+@@ -2144,6 +2219,8 @@ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
+ 	err = unix_scm_to_skb(&scm, skb, true);
+ 	if (err < 0)
+ 		goto out_free;
++	if (from)
++		UNIXCB(skb).inet = *from;
+ 
+ 	skb_put(skb, len - data_len);
+ 	skb->data_len = data_len;
+@@ -2156,7 +2233,7 @@ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
  
  	if (msg->msg_namelen) {
  lookup:
@@ -220,7 +495,25 @@ addresses a stream socket keeps.
  					msg->msg_namelen, sk->sk_type, 0);
  		if (IS_ERR(other)) {
  			err = PTR_ERR(other);
-@@ -2190,6 +2217,13 @@
+@@ -2185,11 +2262,31 @@ restart:
+ 	unix_state_lock(other);
+ restart_locked:
+ 
++#if !IS_ENABLED(CONFIG_INET)
++	if (from) {
++		err = unix_inet_queue(skb, other);
++		unix_state_unlock(other);
++		if (err)
++			goto out_sock_put;
++		READ_ONCE(other->sk_data_ready)(other);
++		sock_put(other);
++		scm_destroy(&scm);
++		return len;
++	}
++#endif
++
+ 	if (!unix_may_send(sk, other)) {
+ 		err = -EPERM;
  		goto out_unlock;
  	}
  
@@ -234,32 +527,41 @@ addresses a stream socket keeps.
  	if (unlikely(sock_flag(other, SOCK_DEAD))) {
  		/* Check with 1003.1g - what should datagram error */
  
-@@ -2309,6 +2343,12 @@
+@@ -2309,6 +2406,12 @@ out:
  	return err;
  }
  
 +static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
 +			      size_t len)
 +{
-+	return unix_dgram_sendmsg_net(sock_net(sock->sk), sock, msg, len);
++	return unix_dgram_sendmsg_net(sock_net(sock->sk), NULL, sock, msg, len);
 +}
 +
  /* We use paged skbs for stream sockets, and limit occupancy to 32768
   * bytes, and a minimum of a full page.
   */
-@@ -2610,6 +2650,11 @@
+@@ -2610,6 +2713,11 @@ int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size,
  						EPOLLOUT | EPOLLWRNORM |
  						EPOLLWRBAND);
  
 +#if !IS_ENABLED(CONFIG_INET)
-+	if (u->inet) {
-+		skip += unix_inet_from(sk, skb, msg);
-+	} else
++	if (u->inet)
++		unix_inet_from(skb, msg);
++	else
 +#endif
  	if (msg->msg_name) {
  		unix_copy_addr(msg, skb->sk);
  
-@@ -3807,6 +3852,773 @@
+@@ -3463,7 +3571,7 @@ static __poll_t unix_dgram_poll(struct file *file, struct socket *sock,
+ 
+ #ifdef CONFIG_PROC_FS
+ 
+-#define BUCKET_SPACE (BITS_PER_LONG - (UNIX_HASH_BITS + 1) - 1)
++#define BUCKET_SPACE (BITS_PER_LONG - (UNIX_HASH_BITS + 2) - 1)
+ 
+ #define get_bucket(x) ((x) >> BUCKET_SPACE)
+ #define get_offset(x) ((x) & ((1UL << BUCKET_SPACE) - 1))
+@@ -3807,6 +3915,1001 @@ static const struct net_proto_family unix_family_ops = {
  	.owner	= THIS_MODULE,
  };
  
@@ -275,7 +577,8 @@ addresses a stream socket keeps.
 + * leads to the namespace that has it, when that is the caller's own, shares a
 + * network with it, or the caller's is the first. Any other address leads to
 + * the relay: a socket of the first namespace that was made transparent, which
-+ * alone speaks for the addresses that are no namespace's.
++ * alone speaks for the addresses that are no namespace's. A socket's addresses
++ * are kept under its lock, and a datagram carries the source it was sent from.
 + */
 +#define UNIX_INET_NAME		"inet/"
 +#define UNIX_INET_BIND_TRIES	64
@@ -285,52 +588,134 @@ addresses a stream socket keeps.
 +/* The largest payload a UDP datagram carries over IPv4. */
 +#define UNIX_INET_MAX_DGRAM	65507
 +
++/* Where the buckets of this family's names start, after af_unix's own. */
++#define UNIX_INET_HASH_FIRST	(2 * (UNIX_HASH_MOD + 1))
++/* The most names a bucket holds, so that a walk over one stays short while a thousand sockets can share a port. */
++#define UNIX_INET_BUCKET_MAX	1024
++/* Where in a name its port starts. */
++#define UNIX_INET_PORT_AT	(offsetof(struct sockaddr_un, sun_path) + \
++				 sizeof(UNIX_INET_NAME "tcp/"))
++
 +/* Which of a namespace's sockets a name is among. */
 +enum unix_inet_scope {
 +	UNIX_INET_PUBLIC,
-+	UNIX_INET_LOOPBACK,
 +	UNIX_INET_RELAY,
 +};
 +
-+struct unix_inet_hdr {
-+	__be32	addr;
-+	__be16	port;
-+} __packed;
-+
 +static DEFINE_MUTEX(unix_inet_address_lock);
++/* Each namespace given an address, by that address, under unix_inet_address_lock. */
++static DEFINE_XARRAY(unix_inet_nets);
 +
 +static __be32 unix_inet_own(const struct sock *sk)
 +{
 +	return READ_ONCE(sock_net(sk)->unx.inet_address);
 +}
 +
++/* As with IP, a socket sends from no address its namespace does not have, unless it is transparent. */
++static bool unix_inet_source_ok(const struct sock *sk, __be32 addr)
++{
++	return !addr || ipv4_is_loopback(addr) || addr == unix_inet_own(sk) ||
++	       READ_ONCE(unix_sk(sk)->inet_transparent);
++}
++
++/* As with UDP, a socket connected to an address takes from it alone, and from its one port unless that is zero. */
++static bool unix_inet_is_peer(const struct unix_inet_hdr *peer,
++			      const struct unix_inet_hdr *from)
++{
++	return from->addr == peer->addr &&
++	       (!peer->port || from->port == peer->port);
++}
++
++/* Whether a socket has a port of its own: bound, autobound, connected or accepted. */
++static bool unix_inet_has_port(struct sock *sk)
++{
++	bool has;
++
++	unix_state_lock(sk);
++	has = unix_sk(sk)->inet_end[0].port;
++	unix_state_unlock(sk);
++	return has;
++}
++
++/* A name says the port and then the address, which a socket at no address in particular leaves out. */
 +static int unix_inet_name(const struct sock *sk, struct sockaddr_un *sun,
-+			  enum unix_inet_scope scope, __be16 port)
++			  enum unix_inet_scope scope, __be32 addr, __be16 port)
 +{
 +	static const char * const scopes[] = {
 +		[UNIX_INET_PUBLIC] = "",
-+		[UNIX_INET_LOOPBACK] = "lo/",
 +		[UNIX_INET_RELAY] = "relay/",
 +	};
++	int len;
 +
 +	sun->sun_family = AF_UNIX;
 +	sun->sun_path[0] = '\0';
-+	return offsetof(struct sockaddr_un, sun_path) + 1 +
-+	       scnprintf(sun->sun_path + 1, sizeof(sun->sun_path) - 1,
-+			 UNIX_INET_NAME "%s%s%u",
-+			 sk->sk_type == SOCK_DGRAM ? "udp/" : "tcp/",
-+			 scopes[scope], ntohs(port));
++	len = 1 + scnprintf(sun->sun_path + 1, sizeof(sun->sun_path) - 1,
++			    UNIX_INET_NAME "%s%s%u/",
++			    sk->sk_type == SOCK_DGRAM ? "udp/" : "tcp/",
++			    scopes[scope], ntohs(port));
++	if (addr && scope == UNIX_INET_PUBLIC)
++		len += scnprintf(sun->sun_path + len, sizeof(sun->sun_path) - len,
++				 "%pI4", &addr);
++	return offsetof(struct sockaddr_un, sun_path) + len;
++}
++
++static bool unix_inet_named(const struct sockaddr_un *sun, int len)
++{
++	return !sun->sun_path[0] &&
++	       len >= offsetof(struct sockaddr_un, sun_path) +
++		      sizeof(UNIX_INET_NAME) &&
++	       !memcmp(sun->sun_path + 1, UNIX_INET_NAME,
++		       sizeof(UNIX_INET_NAME) - 1);
 +}
 +
 +/* The names of this family's sockets are no other socket's to take. */
 +static bool unix_inet_reserved(const struct sock *sk,
 +			       const struct sockaddr_un *sun, int len)
 +{
-+	return !unix_sk(sk)->inet && !sun->sun_path[0] &&
-+	       len >= offsetof(struct sockaddr_un, sun_path) +
-+		      sizeof(UNIX_INET_NAME) &&
-+	       !memcmp(sun->sun_path + 1, UNIX_INET_NAME,
-+		       sizeof(UNIX_INET_NAME) - 1);
++	return !unix_sk(sk)->inet && unix_inet_named(sun, len);
++}
++
++/* A name hashes by what precedes its address, so that the names at one port are in one bucket; a relay's name hashes whole. */
++static int unix_inet_hash_len(const struct sockaddr_un *sun, int len)
++{
++	const char *slash;
++
++	if (len <= UNIX_INET_PORT_AT || !unix_inet_named(sun, len))
++		return len;
++	slash = memchr((const char *)sun + UNIX_INET_PORT_AT, '/',
++		       len - UNIX_INET_PORT_AT);
++	return slash && isdigit(slash[-1]) ? slash + 1 - (const char *)sun : len;
++}
++
++/* This family's names have buckets of their own, which a keyed hash picks so that no name can aim at another's. */
++static unsigned int unix_inet_hash(const struct sockaddr_un *sun, int len)
++{
++	static u32 key __read_mostly;
++
++	net_get_random_once(&key, sizeof(key));
++	return UNIX_INET_HASH_FIRST +
++	       (jhash(sun, unix_inet_hash_len(sun, len), key) & UNIX_HASH_MOD);
++}
++
++/* As with TCP and UDP, a socket at no address in particular and one at an address take a port from each other. */
++static bool unix_inet_taken(const struct sock *sk,
++			    const struct unix_address *addr, unsigned int hash)
++{
++	int len = unix_inet_hash_len(addr->name, addr->len), members = 0;
++	struct sock *other;
++
++	if (!unix_sk(sk)->inet)
++		return false;
++	sk_for_each(other, &sock_net(sk)->unx.table.buckets[hash]) {
++		const struct unix_address *at = unix_sk(other)->addr;
++
++		if (++members >= UNIX_INET_BUCKET_MAX)
++			return true;
++		if (at->len >= len && !memcmp(at->name, addr->name, len) &&
++		    (at->len == len || addr->len == len))
++			return true;
++	}
++	return false;
 +}
 +
 +/* The first namespace reaches every other, and any two reach each other over a network that both are on. */
@@ -343,9 +728,12 @@ addresses a stream socket keeps.
 +
 +/*
 + * The namespace that an address leads a socket to, for the caller to put, and
-+ * the name of the socket there. Without a route there is none.
++ * the name of the socket there. A socket at no address in particular sends
++ * from a loopback address to a loopback one and from its namespace's to any
++ * other, and one at a loopback address reaches nothing beyond its namespace.
 + */
 +static struct net *unix_inet_route(const struct sock *sk,
++				   struct unix_inet_hdr *from,
 +				   const struct unix_inet_hdr *to,
 +				   struct sockaddr_un *sun, int *len,
 +				   bool *relayed)
@@ -354,28 +742,34 @@ addresses a stream socket keeps.
 +	unsigned int relay = READ_ONCE(net->unx.inet_relay);
 +
 +	*relayed = false;
++	*len = unix_inet_name(sk, sun, UNIX_INET_PUBLIC, to->addr, to->port);
++	if (!unix_inet_source_ok(sk, from->addr))
++		return ERR_PTR(-ENETUNREACH);
 +	if (ipv4_is_loopback(to->addr)) {
-+		*len = unix_inet_name(sk, sun, UNIX_INET_LOOPBACK, to->port);
++		from->addr = from->addr ?: htonl(INADDR_LOOPBACK);
 +		return get_net(net);
 +	}
-+	*len = unix_inet_name(sk, sun, UNIX_INET_PUBLIC, to->port);
++	from->addr = from->addr ?: unix_inet_own(sk);
 +	if (to->addr == unix_inet_own(sk))
 +		return get_net(net);
 +
 +	rcu_read_lock();
-+	for_each_net_rcu(peer) {
-+		if (READ_ONCE(peer->unx.inet_address) == to->addr &&
-+		    unix_inet_reaches(net, peer) && maybe_get_net(peer)) {
-+			rcu_read_unlock();
-+			return peer;
-+		}
-+	}
++	peer = xa_load(&unix_inet_nets, (__force u32)to->addr);
++	if (peer && !(unix_inet_reaches(net, peer) && maybe_get_net(peer)))
++		peer = NULL;
 +	rcu_read_unlock();
 +
-+	if (!relay)
-+		return NULL;
++	if (!peer && !relay)
++		return ERR_PTR(-ENETUNREACH);
++	if (ipv4_is_loopback(from->addr)) {
++		if (peer)
++			put_net(peer);
++		return ERR_PTR(-EINVAL);
++	}
++	if (peer)
++		return peer;
 +	*relayed = true;
-+	*len = unix_inet_name(sk, sun, UNIX_INET_RELAY, htons(relay));
++	*len = unix_inet_name(sk, sun, UNIX_INET_RELAY, 0, htons(relay));
 +	return get_net(&init_net);
 +}
 +
@@ -407,14 +801,15 @@ addresses a stream socket keeps.
 +	/* A socket has its namespace's addresses, and a transparent one any. */
 +	if (READ_ONCE(u->inet_transparent))
 +		scope = UNIX_INET_RELAY;
-+	else if (ipv4_is_loopback(addr))
-+		scope = UNIX_INET_LOOPBACK;
-+	else if (addr && addr != unix_inet_own(sk))
++	else if (addr && !ipv4_is_loopback(addr) && addr != unix_inet_own(sk))
 +		return -EADDRNOTAVAIL;
++	/* As with IP, a socket with a port of its own, accepted ones too, takes no other. */
++	if (unix_inet_has_port(sk))
++		return -EINVAL;
 +
 +	for (tries = 0; tries < UNIX_INET_BIND_TRIES; tries++) {
 +		port = sin->sin_port ?: unix_inet_ephemeral();
-+		len = unix_inet_name(sk, &sun, scope, port);
++		len = unix_inet_name(sk, &sun, scope, addr, port);
 +		err = unix_bind(sock, (struct sockaddr_unsized *)&sun, len);
 +		if (err != -EADDRINUSE || sin->sin_port)
 +			break;
@@ -422,26 +817,15 @@ addresses a stream socket keeps.
 +	if (err)
 +		return err;
 +
-+	u->inet_addr[0] = addr;
-+	u->inet_port[0] = port;
++	unix_state_lock(sk);
++	u->inet_end[0].addr = addr;
++	u->inet_end[0].port = port;
++	unix_state_unlock(sk);
 +	return 0;
 +}
 +
-+/* A full listener holds a connection back, as TCP's does, where this family's refuses it at once. */
-+static int unix_inet_connect(struct net *net, struct socket *sock,
-+			     struct sockaddr_un *sun, int len, int flags)
-+{
-+	struct sock *sk = sock->sk;
-+	long timeo = READ_ONCE(sk->sk_sndtimeo);
-+	int err;
-+
-+	if (timeo == MAX_SCHEDULE_TIMEOUT)
-+		WRITE_ONCE(sk->sk_sndtimeo, UNIX_INET_CONNECT_WAIT);
-+	err = unix_stream_connect_net(net, sock, (struct sockaddr_unsized *)sun,
-+				      len, flags & ~O_NONBLOCK);
-+	WRITE_ONCE(sk->sk_sndtimeo, timeo);
-+	return err == -EAGAIN ? -ETIMEDOUT : err;
-+}
++static int unix_inet_autobind(struct socket *sock,
++			      const struct unix_inet_hdr *at);
 +
 +static void unix_inet_answered(struct sock *sk, u8 answer)
 +{
@@ -459,15 +843,19 @@ addresses a stream socket keeps.
 +/* A relay that closes a connection it has not answered refuses it. */
 +static bool unix_inet_asking(struct sock *sk)
 +{
-+	if (!READ_ONCE(unix_sk(sk)->inet_asking))
++	bool asking;
++
++	unix_state_lock(sk);
++	asking = unix_sk(sk)->inet_asking;
++	unix_state_unlock(sk);
++	if (asking && READ_ONCE(sk->sk_shutdown) == SHUTDOWN_MASK) {
++		unix_inet_answered(sk, ECONNREFUSED);
 +		return false;
-+	if (READ_ONCE(sk->sk_shutdown) != SHUTDOWN_MASK)
-+		return true;
-+	unix_inet_answered(sk, ECONNREFUSED);
-+	return false;
++	}
++	return asking;
 +}
 +
-+/* The relay's first byte to a connection is its answer: zero, or the error of the connect. */
++/* The relay's first byte to a connection is its answer: zero, or the error of the connect, which one connect returns, as with TCP. */
 +static int unix_inet_answer(struct socket *sock, int flags, int pending)
 +{
 +	struct sock *sk = sock->sk;
@@ -479,125 +867,130 @@ addresses a stream socket keeps.
 +		return sock_intr_errno(timeo);
 +	if (unix_inet_asking(sk))
 +		return pending;
++	unix_state_lock(sk);
++	if (READ_ONCE(sk->sk_state) != TCP_ESTABLISHED) {
++		sock->state = SS_UNCONNECTED;
++		unix_state_unlock(sk);
++		return sock_error(sk) ?: -ECONNABORTED;
++	}
 +	sock->state = SS_CONNECTED;
++	unix_state_unlock(sk);
 +	if (READ_ONCE(sk->sk_shutdown) == SHUTDOWN_MASK)
 +		return sock_error(sk) ?: -ECONNABORTED;
 +	return sock_error(sk);
 +}
 +
++/* A full listener holds a connection back, as TCP's does, and refuses one that may not wait. */
 +static int unix_inet_stream_connect(struct socket *sock,
 +				    struct sockaddr_unsized *uaddr, int len,
 +				    int flags)
 +{
 +	struct sockaddr_in *sin = (struct sockaddr_in *)uaddr;
 +	struct sock *sk = sock->sk;
-+	struct unix_sock *u = unix_sk(sk);
-+	struct unix_inet_hdr to;
++	struct unix_inet_conn c = {};
++	struct unix_inet_hdr bound;
 +	struct sockaddr_un sun;
-+	struct net *net;
-+	__be32 addr[2];
-+	__be16 port[2];
-+	bool relayed;
++	bool connected;
 +	int err;
 +
 +	if (len < sizeof(*sin))
 +		return -EINVAL;
 +	if (sin->sin_family != AF_INET)
 +		return -EAFNOSUPPORT;
-+	if (sock->state == SS_CONNECTING)
++	unix_state_lock(sk);
++	c.asking = sock->state == SS_CONNECTING;
++	connected = sock->state == SS_CONNECTED || sk->sk_state != TCP_CLOSE;
++	c.end[0] = unix_sk(sk)->inet_end[0];
++	unix_state_unlock(sk);
++	if (c.asking)
 +		return unix_inet_answer(sock, flags, -EALREADY);
++	/* As with TCP, a socket that is connected, accepted or listening connects no more. */
++	if (connected)
++		return -EISCONN;
 +
-+	to.addr = sin->sin_addr.s_addr ?: htonl(INADDR_LOOPBACK);
-+	to.port = sin->sin_port;
-+	net = unix_inet_route(sk, &to, &sun, &len, &relayed);
-+	if (!net)
++	c.end[1].addr = sin->sin_addr.s_addr ?: htonl(INADDR_LOOPBACK);
++	c.end[1].port = sin->sin_port;
++	c.net = unix_inet_route(sk, &c.end[0], &c.end[1], &sun, &len, &c.asking);
++	if (IS_ERR(c.net))
++		return PTR_ERR(c.net);
++	/* As with TCP, a connecting socket's port is its own until it closes. */
++	err = unix_inet_autobind(sock, &c.end[0]);
++	unix_state_lock(sk);
++	bound = unix_sk(sk)->inet_end[0];
++	unix_state_unlock(sk);
++	/* Another thread may have bound it first, and elsewhere. */
++	if (!err && bound.addr &&
++	    bound.addr != c.end[0].addr)
++		err = -EINVAL;
++	if (err) {
++		put_net(c.net);
++		return err == -EADDRINUSE ? -EADDRNOTAVAIL : err;
++	}
++	c.end[0].port = bound.port;
++	c.timeo = sock_sndtimeo(sk, flags & O_NONBLOCK);
++	if (c.timeo == MAX_SCHEDULE_TIMEOUT)
++		c.timeo = UNIX_INET_CONNECT_WAIT;
++
++	err = unix_stream_connect_net(sock, (struct sockaddr_unsized *)&sun,
++				      len, flags, &c);
++	/* As with TCP, a listener at no address in particular takes what none at the address does. */
++	if (err == -ECONNREFUSED && !c.asking) {
++		len = unix_inet_name(sk, &sun, UNIX_INET_PUBLIC, 0, c.end[1].port);
++		err = unix_stream_connect_net(sock, (struct sockaddr_unsized *)&sun,
++					      len, flags, &c);
++	}
++	put_net(c.net);
++	if (err == -EAGAIN)
++		err = flags & O_NONBLOCK ? -ECONNREFUSED : -ETIMEDOUT;
++	if (c.asking && err == -ECONNREFUSED)
 +		return -ENETUNREACH;
-+
-+	memcpy(addr, u->inet_addr, sizeof(addr));
-+	memcpy(port, u->inet_port, sizeof(port));
-+	if (READ_ONCE(sk->sk_state) == TCP_CLOSE) {
-+		if (!u->inet_addr[0])
-+			u->inet_addr[0] = ipv4_is_loopback(to.addr) ?
-+				htonl(INADDR_LOOPBACK) : unix_inet_own(sk);
-+		if (!u->inet_port[0])
-+			u->inet_port[0] = unix_inet_ephemeral();
-+		u->inet_addr[1] = to.addr;
-+		u->inet_port[1] = to.port;
-+		WRITE_ONCE(u->inet_asking, relayed);
-+	}
-+
-+	err = unix_inet_connect(net, sock, &sun, len, flags);
-+	/* A listener at no address in particular takes loopback connections too. */
-+	if (err == -ECONNREFUSED && ipv4_is_loopback(to.addr)) {
-+		len = unix_inet_name(sk, &sun, UNIX_INET_PUBLIC, to.port);
-+		err = unix_inet_connect(net, sock, &sun, len, flags);
-+	}
-+	put_net(net);
-+	if (relayed && err == -ECONNREFUSED)
-+		err = -ENETUNREACH;
-+	if (relayed && !err) {
-+		sock->state = SS_CONNECTING;
-+		err = unix_inet_answer(sock, flags, -EINPROGRESS);
-+	}
-+	if (err && sock->state != SS_CONNECTING) {
-+		WRITE_ONCE(u->inet_asking, false);
-+		memcpy(u->inet_addr, addr, sizeof(addr));
-+		memcpy(u->inet_port, port, sizeof(port));
-+	}
++	if (c.asking && !err)
++		return unix_inet_answer(sock, flags, -EINPROGRESS);
 +	return err;
 +}
 +
++/* An accepted socket's addresses and its listener's options were set when it was connected; as with TCP, it has its listener's buffer sizes. */
 +static int unix_inet_accept(struct socket *sock, struct socket *newsock,
 +			    struct proto_accept_arg *arg)
 +{
-+	struct unix_sock *u = unix_sk(sock->sk), *newu;
-+	struct sock *peer;
 +	int err;
 +
++	set_bit(SOCK_CUSTOM_SOCKOPT, &newsock->flags);
 +	err = unix_accept(sock, newsock, arg);
 +	if (err)
 +		return err;
-+
-+	newu = unix_sk(newsock->sk);
-+	newu->inet = true;
-+	peer = unix_peer_get(newsock->sk);
-+	if (peer && unix_sk(peer)->inet) {
-+		newu->inet_addr[0] = unix_sk(peer)->inet_addr[1];
-+		newu->inet_port[0] = unix_sk(peer)->inet_port[1];
-+		newu->inet_addr[1] = unix_sk(peer)->inet_addr[0];
-+		newu->inet_port[1] = unix_sk(peer)->inet_port[0];
-+	} else {
-+		newu->inet_addr[0] = u->inet_addr[0] ?: unix_inet_own(sock->sk);
-+		newu->inet_port[0] = u->inet_port[0];
-+		newu->inet_addr[1] = peer ? unix_inet_own(peer) : 0;
-+		newu->inet_port[1] = htons(UNIX_INET_PORT_FIRST +
-+			(peer ? sock_gen_cookie(peer) : 0) %
-+			(UNIX_INET_PORT_LAST - UNIX_INET_PORT_FIRST));
-+	}
-+	if (peer)
-+		sock_put(peer);
++	WRITE_ONCE(newsock->sk->sk_sndbuf, READ_ONCE(sock->sk->sk_sndbuf));
++	WRITE_ONCE(newsock->sk->sk_rcvbuf, READ_ONCE(sock->sk->sk_rcvbuf));
 +	return 0;
 +}
 +
 +static int unix_inet_getname(struct socket *sock, struct sockaddr *uaddr,
 +			     int peer)
 +{
-+	struct unix_sock *u = unix_sk(sock->sk);
 +	DECLARE_SOCKADDR(struct sockaddr_in *, sin, uaddr);
++	struct sock *sk = sock->sk;
++	struct unix_inet_hdr end;
++	bool asking;
 +
-+	if (peer && !u->inet_port[1])
++	unix_state_lock(sk);
++	end = unix_sk(sk)->inet_end[!!peer];
++	asking = unix_sk(sk)->inet_asking;
++	unix_state_unlock(sk);
++	/* As with TCP, a socket has no peer until its connect completes. */
++	if (peer && (!end.port || asking))
 +		return -ENOTCONN;
 +	sin->sin_family = AF_INET;
-+	sin->sin_addr.s_addr = u->inet_addr[!!peer];
-+	sin->sin_port = u->inet_port[!!peer];
++	sin->sin_addr.s_addr = end.addr;
++	sin->sin_port = end.port;
 +	memset(sin->sin_zero, 0, sizeof(sin->sin_zero));
 +	return sizeof(*sin);
 +}
 +
-+/* An option is taken and ignored unless a program acts on having it: one that sets UDP_SEGMENT sends several datagrams as one. */
++/* Any option of the protocols is taken and ignored unless a program acts on having it: UDP_SEGMENT sends several datagrams as one, and TCP_ULP leaves encryption to the kernel. */
 +static bool unix_inet_option(int level, int optname)
 +{
-+	if (level == SOL_UDP && optname == UDP_SEGMENT)
++	if ((level == SOL_UDP && optname == UDP_SEGMENT) ||
++	    (level == SOL_TCP && optname == TCP_ULP))
 +		return false;
 +	return level == SOL_IP || level == SOL_TCP || level == SOL_UDP;
 +}
@@ -622,48 +1015,69 @@ addresses a stream socket keeps.
 +	if (unix_inet_option(level, optname) ||
 +	    (level == SOL_SOCKET && optname == SO_REUSEPORT))
 +		return 0;
++	/* As on TCP and UDP sockets, nothing but payload comes from a peer. */
++	if (level == SOL_SOCKET &&
++	    (optname == SO_PASSCRED || optname == SO_PASSSEC ||
++	     optname == SO_PASSPIDFD || optname == SO_PASSRIGHTS))
++		return -EOPNOTSUPP;
++	if (level != SOL_SOCKET)
++		return -ENOPROTOOPT;
 +	return unix_setsockopt(sock, level, optname, optval, optlen);
 +}
 +
++/* Nothing that the options of the protocols say is kept, so none is given back. */
 +static int unix_inet_getsockopt(struct socket *sock, int level, int optname,
 +				char __user *optval, int __user *optlen)
 +{
-+	int len, room = sizeof(int);
-+
-+	if (!unix_inet_option(level, optname))
-+		return -EOPNOTSUPP;
-+	if (level == SOL_TCP && optname == TCP_INFO)
-+		room = sizeof(struct tcp_info);
-+	if (get_user(len, optlen))
-+		return -EFAULT;
-+	if (len < 0)
-+		return -EINVAL;
-+	len = min(len, room);
-+	if (put_user(len, optlen) || clear_user(optval, len))
-+		return -EFAULT;
-+	return 0;
++	return unix_inet_option(level, optname) ? -ENOPROTOOPT : -EOPNOTSUPP;
 +}
 +
-+/* As with TCP, a stream takes no address and gives none. */
++static struct sock *unix_inet_peer(struct sock *sk)
++{
++	struct sock *peer;
++
++	unix_state_lock(sk);
++	peer = unix_peer(sk);
++	unix_state_unlock(sk);
++	return peer;
++}
++
++/* As with TCP, a stream takes no address and gives none, and no control message. */
 +static int unix_inet_stream_sendmsg(struct socket *sock, struct msghdr *msg,
 +				    size_t len)
 +{
-+	struct sock *peer = unix_peer(sock->sk);
++	struct sock *peer = unix_inet_peer(sock->sk);
++	int err = sock_error(sock->sk);
 +	u8 answer;
 +
-+	if (peer && len && READ_ONCE(unix_sk(peer)->inet_asking)) {
++	/* As with TCP, nothing is written before a connect that the relay is asked for completes. */
++	if (!err && unix_inet_asking(sock->sk))
++		err = unix_inet_answer(sock, msg->msg_flags & MSG_DONTWAIT ?
++				       O_NONBLOCK : 0, -EAGAIN);
++	if (err)
++		return err;
++	if (peer && len && unix_inet_asking(peer)) {
 +		if (!copy_from_iter_full(&answer, sizeof(answer), &msg->msg_iter))
 +			return -EFAULT;
 +		unix_inet_answered(peer, answer);
 +		return sizeof(answer);
 +	}
 +	msg->msg_namelen = 0;
++	msg->msg_controllen = 0;
 +	return unix_stream_sendmsg(sock, msg, len);
 +}
 +
 +static int unix_inet_stream_recvmsg(struct socket *sock, struct msghdr *msg,
 +				    size_t size, int flags)
 +{
++	bool connecting;
++
++	if (READ_ONCE(sock->sk->sk_state) != TCP_ESTABLISHED) {
++		unix_state_lock(sock->sk);
++		connecting = sock->state == SS_CONNECTING;
++		unix_state_unlock(sock->sk);
++		return connecting ? sock_error(sock->sk) : -ENOTCONN;
++	}
 +	msg->msg_name = NULL;
 +	return unix_stream_recvmsg(sock, msg, size, flags);
 +}
@@ -678,25 +1092,42 @@ addresses a stream socket keeps.
 +	return mask;
 +}
 +
-+static int unix_inet_autobind(struct socket *sock)
++static int unix_inet_autobind(struct socket *sock,
++			      const struct unix_inet_hdr *at)
 +{
-+	struct sockaddr_in any = { .sin_family = AF_INET };
++	struct sockaddr_in sin = { .sin_family = AF_INET, .sin_addr.s_addr = at ? at->addr : 0 };
++	struct sock *sk = sock->sk;
++	int err;
 +
-+	if (unix_sk(sock->sk)->inet_port[0])
++	if (unix_inet_has_port(sk))
 +		return 0;
-+	return unix_inet_bind(sock, (struct sockaddr_unsized *)&any,
-+			      sizeof(any));
++	err = unix_inet_bind(sock, (struct sockaddr_unsized *)&sin, sizeof(sin));
++	/* Another thread may have bound it first. */
++	if (unix_inet_has_port(sk))
++		return 0;
++	/* As with UDP, a datagram socket that finds no port free says EAGAIN. */
++	return err == -EADDRINUSE && sk->sk_type == SOCK_DGRAM ? -EAGAIN : err;
 +}
 +
-+/* A UDP socket's connection is only the address its datagrams go to. */
++/* As with TCP, an unbound socket listens at a port of its own, and connections past the backlog wait their turn. */
++static int unix_inet_listen(struct socket *sock, int backlog)
++{
++	/* As with TCP, a socket that is connected, accepted or connecting does not listen. */
++	if (READ_ONCE(sock->state) != SS_UNCONNECTED)
++		return -EINVAL;
++	return unix_inet_autobind(sock, NULL) ?:
++	       unix_listen(sock, backlog);
++}
++
++/* As with UDP, connecting gives a socket at no address the route's source, and disconnecting takes it back. */
 +static int unix_inet_dgram_connect(struct socket *sock,
 +				   struct sockaddr_unsized *uaddr, int len,
 +				   int flags)
 +{
 +	struct sockaddr_in *sin = (struct sockaddr_in *)uaddr;
++	struct unix_inet_hdr from = {}, to = {};
 +	struct sock *sk = sock->sk;
 +	struct unix_sock *u = unix_sk(sk);
-+	struct unix_inet_hdr to;
 +	struct sockaddr_un sun;
 +	struct net *net;
 +	bool relayed;
@@ -704,33 +1135,30 @@ addresses a stream socket keeps.
 +
 +	if (len < offsetofend(struct sockaddr, sa_family))
 +		return -EINVAL;
-+	if (uaddr->sa_family == AF_UNSPEC) {
++	if (uaddr->sa_family != AF_UNSPEC) {
++		if (len < sizeof(*sin))
++			return -EINVAL;
++		if (sin->sin_family != AF_INET)
++			return -EAFNOSUPPORT;
++		to.addr = sin->sin_addr.s_addr ?: htonl(INADDR_LOOPBACK);
++		to.port = sin->sin_port;
++		err = unix_inet_autobind(sock, NULL);
++		if (err)
++			return err;
 +		unix_state_lock(sk);
-+		u->inet_addr[1] = 0;
-+		u->inet_port[1] = 0;
++		from = u->inet_end[0];
 +		unix_state_unlock(sk);
-+		return 0;
++		net = unix_inet_route(sk, &from, &to, &sun, &len, &relayed);
++		if (IS_ERR(net))
++			return PTR_ERR(net);
++		put_net(net);
 +	}
-+	if (len < sizeof(*sin))
-+		return -EINVAL;
-+	if (sin->sin_family != AF_INET)
-+		return -EAFNOSUPPORT;
-+	to.addr = sin->sin_addr.s_addr ?: htonl(INADDR_LOOPBACK);
-+	to.port = sin->sin_port;
-+	net = unix_inet_route(sk, &to, &sun, &len, &relayed);
-+	if (!net)
-+		return -ENETUNREACH;
-+	put_net(net);
-+	err = unix_inet_autobind(sock);
-+	if (err)
-+		return err;
-+
 +	unix_state_lock(sk);
-+	if (!u->inet_addr[0])
-+		u->inet_addr[0] = ipv4_is_loopback(to.addr) ?
-+			htonl(INADDR_LOOPBACK) : unix_inet_own(sk);
-+	u->inet_addr[1] = to.addr;
-+	u->inet_port[1] = to.port;
++	u->inet_end[1] = to;
++	if (!u->inet_end[0].addr || u->inet_chosen) {
++		u->inet_end[0].addr = from.addr;
++		u->inet_chosen = from.addr != 0;
++	}
 +	unix_state_unlock(sk);
 +	return 0;
 +}
@@ -742,15 +1170,19 @@ addresses a stream socket keeps.
 + */
 +static int unix_inet_send(struct net *net, struct socket *sock,
 +			  struct msghdr *msg, size_t len,
++			  const struct unix_inet_hdr *from,
 +			  struct sockaddr_un *sun, int namelen)
 +{
 +	size_t left = msg_data_left(msg);
-+	int err;
++	int err, stated = msg->msg_namelen;
++	void *name = msg->msg_name;
 +
 +	msg->msg_name = sun;
 +	msg->msg_namelen = namelen;
 +	msg->msg_flags |= MSG_DONTWAIT;
-+	err = unix_dgram_sendmsg_net(net, sock, msg, len);
++	err = unix_dgram_sendmsg_net(net, from, sock, msg, len);
++	msg->msg_name = name;
++	msg->msg_namelen = stated;
 +	if (err == -EAGAIN)
 +		return len;
 +	if (err < 0)
@@ -761,6 +1193,7 @@ addresses a stream socket keeps.
 +/* The relay takes each datagram behind the six bytes of where it is to go. */
 +static int unix_inet_send_relay(struct net *net, struct socket *sock,
 +				struct msghdr *msg, size_t len,
++				const struct unix_inet_hdr *from,
 +				const struct unix_inet_hdr *to,
 +				struct sockaddr_un *sun, int namelen)
 +{
@@ -780,7 +1213,8 @@ addresses a stream socket keeps.
 +				&msg->msg_iter)) {
 +		iov_iter_kvec(&relayed.msg_iter, ITER_SOURCE, &vec, 1,
 +			      vec.iov_len);
-+		err = unix_dgram_sendmsg_net(net, sock, &relayed, vec.iov_len);
++		err = unix_dgram_sendmsg_net(net, from, sock, &relayed,
++					     vec.iov_len);
 +	}
 +	kvfree(vec.iov_base);
 +	if (err == -ECONNREFUSED)
@@ -788,15 +1222,19 @@ addresses a stream socket keeps.
 +	return err < 0 && err != -EAGAIN ? err : len;
 +}
 +
++/*
++ * A datagram carries the source it is sent from. The relay states its own
++ * behind the six bytes that start what it sends, which are not sent.
++ */
 +static int unix_inet_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
 +				   size_t len)
 +{
 +	DECLARE_SOCKADDR(struct sockaddr_in *, sin, msg->msg_name);
 +	struct sock *sk = sock->sk;
 +	struct unix_sock *u = unix_sk(sk);
-+	struct unix_inet_hdr to = { u->inet_addr[1], u->inet_port[1] };
-+	bool connected = !msg->msg_namelen, relayed;
-+	size_t most = UNIX_INET_MAX_DGRAM;
++	struct unix_inet_hdr from, to, peer;
++	bool relayed;
++	size_t stated = 0;
 +	struct sockaddr_un sun;
 +	struct cmsghdr *cmsg;
 +	struct net *net;
@@ -808,101 +1246,175 @@ addresses a stream socket keeps.
 +		     cmsg->cmsg_type == UDP_SEGMENT))
 +			return -EINVAL;
 +	}
++	msg->msg_controllen = 0;
 +	if (msg->msg_namelen) {
 +		if (msg->msg_namelen < sizeof(*sin))
 +			return -EINVAL;
 +		if (sin->sin_family != AF_INET && sin->sin_family != AF_UNSPEC)
 +			return -EAFNOSUPPORT;
-+		to.addr = sin->sin_addr.s_addr;
-+		to.port = sin->sin_port;
-+	} else if (!to.port) {
-+		return -EDESTADDRREQ;
 +	}
-+	if (READ_ONCE(u->inet_transparent))
-+		most += sizeof(to);
-+	if (len > most)
++	err = unix_inet_autobind(sock, NULL);
++	if (err)
++		return err;
++	unix_state_lock(sk);
++	from = u->inet_end[0];
++	peer = u->inet_end[1];
++	unix_state_unlock(sk);
++	to = msg->msg_namelen ?
++	     (struct unix_inet_hdr){ sin->sin_addr.s_addr, sin->sin_port } : peer;
++	if (!to.addr && !to.port)
++		return -EDESTADDRREQ;
++	if (READ_ONCE(u->inet_transparent)) {
++		stated = sizeof(from);
++		if (len < stated)
++			return -EINVAL;
++		if (!copy_from_iter_full(&from, stated, &msg->msg_iter))
++			return -EFAULT;
++		len -= stated;
++	}
++	if (len > UNIX_INET_MAX_DGRAM)
 +		return -EMSGSIZE;
 +	if (!to.addr)
 +		to.addr = htonl(INADDR_LOOPBACK);
-+	net = unix_inet_route(sk, &to, &sun, &namelen, &relayed);
-+	if (!net)
-+		return -ENETUNREACH;
-+	err = unix_inet_autobind(sock);
++	net = unix_inet_route(sk, &from, &to, &sun, &namelen, &relayed);
++	if (IS_ERR(net))
++		return PTR_ERR(net);
++	err = sock_error(sk);
 +	if (err)
 +		goto out;
 +
 +	if (relayed) {
-+		err = unix_inet_send_relay(net, sock, msg, len, &to, &sun,
++		err = unix_inet_send_relay(net, sock, msg, len, &from, &to, &sun,
 +					   namelen);
 +		goto out;
 +	}
-+	err = unix_inet_send(net, sock, msg, len, &sun, namelen);
-+	if (err == -ECONNREFUSED && ipv4_is_loopback(to.addr)) {
-+		namelen = unix_inet_name(sk, &sun, UNIX_INET_PUBLIC, to.port);
-+		err = unix_inet_send(net, sock, msg, len, &sun, namelen);
++	err = unix_inet_send(net, sock, msg, len, &from, &sun, namelen);
++	if (err == -ECONNREFUSED) {
++		namelen = unix_inet_name(sk, &sun, UNIX_INET_PUBLIC, 0, to.port);
++		err = unix_inet_send(net, sock, msg, len, &from, &sun, namelen);
 +	}
-+	/* As with UDP, only a connected socket hears that nothing took its datagram. */
-+	if (err == -ECONNREFUSED && !connected)
++	/* As with UDP, the send succeeds whether a socket takes the datagram or not. */
++	if (err == -ECONNREFUSED)
 +		err = len;
 +out:
 +	put_net(net);
-+	return err;
++	return err < 0 ? err : err + stated;
 +}
 +
 +/*
-+ * Where a datagram is from, as the socket it is for sees it, and how many
-+ * bytes at its start say so. Only a transparent socket states a source:
-+ * every other sender has the address of its socket or, without one, of its
-+ * namespace.
++ * Only this family's AF_INET sockets send to each other, and, as with UDP, a
++ * connected socket takes datagrams from where it is connected and no others.
 + */
-+static int unix_inet_source(const struct sock *sk, const struct sk_buff *skb,
-+			    struct unix_inet_hdr *from)
-+{
-+	const struct sock *sender = skb->sk;
-+	const struct unix_sock *u = unix_sk(sender);
-+
-+	if (READ_ONCE(u->inet_transparent) && skb->len >= sizeof(*from)) {
-+		skb_copy_bits(skb, 0, from, sizeof(*from));
-+		return sizeof(*from);
-+	}
-+	from->addr = u->inet_addr[0];
-+	from->port = u->inet_port[0];
-+	/* A socket at no address in particular sends from the one it sends to. */
-+	if (!from->addr && !net_eq(sock_net(sk), sock_net(sender)))
-+		from->addr = unix_inet_own(sender);
-+	else if (!from->addr)
-+		from->addr = unix_sk(sk)->inet_addr[0] ?: htonl(INADDR_LOOPBACK);
-+	return 0;
-+}
-+
-+/* As with UDP, a connected socket takes datagrams from where it is connected and no others. */
 +static bool unix_inet_may_send(const struct sk_buff *skb,
 +			       const struct sock *other)
 +{
 +	const struct unix_sock *u = unix_sk(other);
-+	struct unix_inet_hdr from;
 +
-+	if (!READ_ONCE(u->inet) || !u->inet_port[1])
-+		return true;
-+	unix_inet_source(other, skb, &from);
-+	return from.addr == u->inet_addr[1] && from.port == u->inet_port[1];
++	lockdep_assert_held(&u->lock);
++	if (u->inet != unix_sk(skb->sk)->inet)
++		return false;
++	return !u->inet || !u->inet_end[1].addr ||
++	       unix_inet_is_peer(&u->inet_end[1], &UNIXCB(skb).inet);
 +}
 +
-+static int unix_inet_from(struct sock *sk, struct sk_buff *skb,
-+			  struct msghdr *msg)
++/*
++ * Reach, checked again where a connection or a datagram is handed over, from
++ * what neither socket can forge: their namespaces, the source the datagram or
++ * connection was given, the sender's transparency and namespace's address, and,
++ * as ways to refuse only, each socket's own scope. A refusal that no system
++ * call explains is a bug, which test kernels report.
++ */
++static bool unix_inet_may_reach(struct sock *sk, struct sock *other,
++				const struct unix_inet_hdr *from)
++{
++	const struct unix_inet_hdr *at = &unix_sk(other)->inet_end[0];
++	struct net *net = sock_net(sk), *there = sock_net(other);
++	bool far = !net_eq(net, there), bug, scoped;
++
++	bug = !unix_sk(sk)->inet || !unix_sk(other)->inet ||
++	      (far && ipv4_is_loopback(from->addr));
++	DEBUG_NET_WARN_ON_ONCE(bug);
++	scoped = ipv4_is_loopback(at->addr) ||
++		 READ_ONCE(sk->sk_bound_dev_if) == LOOPBACK_IFINDEX ||
++		 READ_ONCE(other->sk_bound_dev_if) == LOOPBACK_IFINDEX;
++	return !bug && unix_inet_source_ok(sk, from->addr) &&
++	       (!far || (!scoped &&
++			 (unix_inet_reaches(net, there) ||
++			  (READ_ONCE(unix_sk(other)->inet_transparent) &&
++			   net_eq(there, &init_net) &&
++			   READ_ONCE(net->unx.inet_relay) == ntohs(at->port)))));
++}
++
++/* As with UDP, the pages a receive queue no longer holds go back to its memory cgroup. */
++static void unix_inet_rfree(struct sk_buff *skb)
++{
++	struct sock *sk = skb->sk;
++	unsigned long flags;
++	int give;
++
++	sock_rfree(skb);
++	spin_lock_irqsave(&sk->sk_receive_queue.lock, flags);
++	give = unix_sk(sk)->inet_charged - sk_mem_pages(atomic_read(&sk->sk_rmem_alloc));
++	if (give > 0)
++		unix_sk(sk)->inet_charged -= give;
++	spin_unlock_irqrestore(&sk->sk_receive_queue.lock, flags);
++	if (give > 0)
++		mem_cgroup_sk_uncharge(sk, give);
++}
++
++/*
++ * The one way a datagram reaches an AF_INET socket, called under its lock. As
++ * with UDP, it is charged to that socket and its memory cgroup, and dropped
++ * (-EAGAIN) when that socket stopped reading or has no room, or the cgroup
++ * has none at once, without telling the sender why.
++ */
++static int unix_inet_queue(struct sk_buff *skb, struct sock *other)
++{
++	struct unix_sock *u = unix_sk(other);
++	unsigned long flags;
++	int need;
++
++	if (!unix_inet_may_send(skb, other))
++		return -ECONNREFUSED;
++	if (!unix_inet_may_reach(skb->sk, other, &UNIXCB(skb).inet))
++		return -EAGAIN;
++	if (sock_flag(other, SOCK_DEAD) || other->sk_shutdown & RCV_SHUTDOWN ||
++	    unix_recvq_full_lockless(other) ||
++	    atomic_read(&other->sk_rmem_alloc) > READ_ONCE(other->sk_rcvbuf) ||
++	    security_unix_may_send(skb->sk->sk_socket, other->sk_socket))
++		return -EAGAIN;
++	skb_orphan(skb);
++	if (sock_flag(other, SOCK_RCVTSTAMP))
++		__net_timestamp(skb);
++	/* What the queue holds only grows under its lock, so the pages charged never fall short of it. */
++	spin_lock_irqsave(&other->sk_receive_queue.lock, flags);
++	need = sk_mem_pages(atomic_read(&other->sk_rmem_alloc) + skb->truesize) -
++	       u->inet_charged;
++	if (need > 0 && mem_cgroup_sk_enabled(other)) {
++		if (!mem_cgroup_sk_charge(other, need, GFP_NOWAIT)) {
++			spin_unlock_irqrestore(&other->sk_receive_queue.lock, flags);
++			return -EAGAIN;
++		}
++		u->inet_charged += need;
++	}
++	skb_set_owner_r(skb, other);
++	skb->destructor = unix_inet_rfree;
++	__skb_queue_tail(&other->sk_receive_queue, skb);
++	spin_unlock_irqrestore(&other->sk_receive_queue.lock, flags);
++	return 0;
++}
++
++static void unix_inet_from(const struct sk_buff *skb, struct msghdr *msg)
 +{
 +	DECLARE_SOCKADDR(struct sockaddr_in *, sin, msg->msg_name);
-+	struct unix_inet_hdr hdr;
-+	int skip = unix_inet_source(sk, skb, &hdr);
 +
 +	if (sin) {
 +		sin->sin_family = AF_INET;
-+		sin->sin_addr.s_addr = hdr.addr;
-+		sin->sin_port = hdr.port;
++		sin->sin_addr.s_addr = UNIXCB(skb).inet.addr;
++		sin->sin_port = UNIXCB(skb).inet.port;
 +		memset(sin->sin_zero, 0, sizeof(sin->sin_zero));
 +		msg->msg_namelen = sizeof(*sin);
 +	}
-+	return skip;
 +}
 +
 +/* Only who administers the whole system says what a namespace's address, networks and relay are. */
@@ -920,7 +1432,8 @@ addresses a stream socket keeps.
 +	char text[sizeof("255.255.255.255")];
 +	struct ctl_table string = { .data = text, .maxlen = sizeof(text) };
 +	__be32 *address = table->data, value;
-+	struct net *net;
++	struct net *net = container_of(address, struct net, unx.inet_address);
++	struct net *other;
 +	int err;
 +
 +	if (write && !capable(CAP_NET_ADMIN))
@@ -929,18 +1442,32 @@ addresses a stream socket keeps.
 +	err = proc_dostring(&string, write, buffer, lenp, ppos);
 +	if (err || !write)
 +		return err;
-+	if (!in4_pton(text, -1, (u8 *)&value, -1, NULL))
++	if (!in4_pton(text, -1, (u8 *)&value, -1, NULL) || ipv4_is_loopback(value))
 +		return -EINVAL;
 +
-+	/* An address is one namespace's. */
++	/* An address is one namespace's: it is taken from any other that has it. */
 +	guard(mutex)(&unix_inet_address_lock);
-+	guard(rcu)();
-+	for_each_net_rcu(net)
-+		if (value && &net->unx.inet_address != address &&
-+		    READ_ONCE(net->unx.inet_address) == value)
-+			return -EADDRINUSE;
++	if (!check_net(net))
++		return -ENOENT;
++	if (value) {
++		other = xa_store(&unix_inet_nets, (__force u32)value, net, GFP_KERNEL);
++		if (xa_is_err(other))
++			return xa_err(other);
++		if (other && other != net)
++			WRITE_ONCE(other->unx.inet_address, 0);
++	}
++	if (*address && *address != value)
++		xa_erase(&unix_inet_nets, (__force u32)*address);
 +	WRITE_ONCE(*address, value);
 +	return 0;
++}
++
++/* Before the grace period that cleanup_net() waits out, so no lookup finds a freed namespace. */
++static void __net_exit unix_inet_net_pre_exit(struct net *net)
++{
++	guard(mutex)(&unix_inet_address_lock);
++	if (net->unx.inet_address)
++		xa_erase(&unix_inet_nets, (__force u32)net->unx.inet_address);
 +}
 +
 +static const struct proto_ops unix_inet_stream_ops = {
@@ -954,7 +1481,7 @@ addresses a stream socket keeps.
 +	.getname =	unix_inet_getname,
 +	.poll =		unix_inet_poll,
 +	.ioctl =	unix_ioctl,
-+	.listen =	unix_listen,
++	.listen =	unix_inet_listen,
 +	.shutdown =	unix_shutdown,
 +	.setsockopt =	unix_inet_setsockopt,
 +	.getsockopt =	unix_inet_getsockopt,
@@ -1020,6 +1547,9 @@ addresses a stream socket keeps.
 +	sock->ops = ops;
 +	set_bit(SOCK_CUSTOM_SOCKOPT, &sock->flags);
 +	unix_sk(sock->sk)->inet = true;
++	/* As with UDP, a datagram's memory is charged to its reader once queued, not to its sender. */
++	if (sock->type == SOCK_DGRAM)
++		sock->sk->sk_allocation = GFP_KERNEL;
 +	return 0;
 +}
 +
@@ -1033,7 +1563,26 @@ addresses a stream socket keeps.
  
  static int __net_init unix_net_init(struct net *net)
  {
-@@ -3961,6 +4773,9 @@
+@@ -3861,6 +4964,9 @@ static void __net_exit unix_net_exit(struct net *net)
+ 
+ static struct pernet_operations unix_net_ops = {
+ 	.init = unix_net_init,
++#if !IS_ENABLED(CONFIG_INET)
++	.pre_exit = unix_inet_net_pre_exit,
++#endif
+ 	.exit = unix_net_exit,
+ };
+ 
+@@ -3942,7 +5048,7 @@ static int __init af_unix_init(void)
+ 
+ 	BUILD_BUG_ON(sizeof(struct unix_skb_parms) > sizeof_field(struct sk_buff, cb));
+ 
+-	for (i = 0; i < UNIX_HASH_SIZE / 2; i++) {
++	for (i = 0; i <= UNIX_HASH_MOD; i++) {
+ 		spin_lock_init(&bsd_socket_locks[i]);
+ 		INIT_HLIST_HEAD(&bsd_socket_buckets[i]);
+ 	}
+@@ -3961,6 +5067,9 @@ static int __init af_unix_init(void)
  	}
  
  	sock_register(&unix_family_ops);
@@ -1045,7 +1594,34 @@ addresses a stream socket keeps.
  
 --- a/net/unix/af_unix.h
 +++ b/net/unix/af_unix.h
-@@ -37,6 +37,13 @@
+@@ -5,7 +5,7 @@
+ #include <linux/uidgid.h>
+ 
+ #define UNIX_HASH_MOD	(256 - 1)
+-#define UNIX_HASH_SIZE	(256 * 2)
++#define UNIX_HASH_SIZE	(256 * (IS_ENABLED(CONFIG_INET) ? 2 : 3))
+ #define UNIX_HASH_BITS	8
+ 
+ struct sock *unix_peer_get(struct sock *sk);
+@@ -19,8 +19,17 @@ struct unix_skb_parms {
+ 	u32			secid;		/* Security ID		*/
+ #endif
+ 	u32			consumed;
++	struct unix_inet_hdr	inet;
+ } __randomize_layout;
+ 
++/* Where an AF_INET stream connects: the namespace, its two ends, how long it waits for a full listener and whether the relay is to answer it. */
++struct unix_inet_conn {
++	struct net		*net;
++	struct unix_inet_hdr	end[2];
++	long			timeo;
++	bool			asking;
++};
++
+ #define UNIXCB(skb)	(*(struct unix_skb_parms *)&((skb)->cb))
+ 
+ /* GC for SCM_RIGHTS */
+@@ -37,6 +46,13 @@ long unix_inq_len(struct sock *sk);
  long unix_outq_len(struct sock *sk);
  
  /* sysctl */
@@ -1072,7 +1648,7 @@ addresses a stream socket keeps.
  static struct ctl_table unix_table[] = {
  	{
  		.procname	= "max_dgram_qlen",
-@@ -23,6 +27,30 @@
+@@ -23,6 +27,30 @@ static struct ctl_table unix_table[] = {
  		.extra1		= SYSCTL_ZERO,
  		.extra2		= SYSCTL_INT_MAX,
  	},
@@ -1103,7 +1679,7 @@ addresses a stream socket keeps.
  };
  
  int __net_init unix_sysctl_register(struct net *net)
-@@ -37,6 +65,11 @@
+@@ -37,6 +65,11 @@ int __net_init unix_sysctl_register(struct net *net)
  			goto err_alloc;
  
  		table[0].data = &net->unx.sysctl_max_dgram_qlen;

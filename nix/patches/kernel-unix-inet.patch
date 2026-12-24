@@ -17,16 +17,16 @@ A bound socket has an abstract name in its namespace that says its type,
 whether it is the relay, and its address and port; the name is all the state
 an address needs. The name's family is AF_INET, which no name of af_unix's own
 sockets can have, so neither kind of socket binds or reaches the other's
-names, and such names hash with a key drawn at boot. A socket binds its
-namespace's address, a loopback one or none in particular; a port of its own
-is drawn from 32768 to 60999. Two sockets at one port take it from each other
-only when their names are the same: one at an address and one at none in
-particular share it, and what comes to the address goes to the first. A
-connecting TCP socket is named for its source and a port of its own under no
-type, so that no lookup finds it, and the socket a listener accepts is named
-for where its peer connected to. That socket is made in the namespace the
-route leads to before the listener is looked up, and only a listener in that
-namespace takes it: a route that changes in between refuses the connect.
+names. A socket binds its namespace's address, a loopback one or none in
+particular; a port of its own is drawn from 32768 to 60999. Two sockets at one
+port take it from each other only when their names are the same: one at an
+address and one at none in particular share it, and what comes to the address
+goes to the first. A connecting TCP socket is named for its source and a port
+of its own under no type, so that no lookup finds it, and the socket a
+listener accepts is named for where its peer connected to. That socket is made
+in the namespace the route leads to before the listener is looked up, and only
+a listener in that namespace takes it: a route that changes in between refuses
+the connect.
 
 What this file writes on a socket that is in a table, where every table walker
 sees it, and what covers each: the name, NULL to a name once, by af_unix's
@@ -39,42 +39,47 @@ af_unix's disconnect writes a datagram peer's; a datagram, queued under the
 receiver's state lock. Nothing else: no socket in a table is replaced or has
 its name taken, since the socket a listener accepts is made in the listener's
 namespace from the start. Besides: a stream's record of its peer's end,
-written once as it connects, under its state lock, or before it is queued; a
-released stream's peer's pointer to it, cleared under the peer's state lock,
-as af_unix clears the released socket's own, and the datagrams it left in the
-peer's queue, orphaned under the queue's lock (their credential pid goes with
-them, and is never read, since these sockets pass no credentials). The socket
-a listener will accept drops its memory-cgroup pointer when it is made and
-takes the listener's cgroup data before it is queued, while only the
+written once as it connects, under its state lock, or before it is queued. The
+socket a listener will accept drops its memory-cgroup pointer when it is made
+and takes the listener's cgroup data before it is queued, while only the
 connecting task can reach it. The peer's address and port, a UDP socket's
-connected filter and a stream's record, are kept in sock_common's skc_daddr
-and skc_dport, which no other code built without CONFIG_INET names: renamed,
-they break only three inet headers' inlines, which nothing built calls. A
+connected filter and a stream's record (a peer bound to no address in
+particular has none in its name), are kept in sock_common's skc_daddr and
+skc_dport, which no other code built without CONFIG_INET names: renamed, they
+break only three inet headers' inlines, which nothing built calls. A
 datagram's source is kept in its control block, past af_unix's own fields.
 
 The socket a listener will accept is charged, as in af_unix, to the memory
 cgroup of the task that connects, for its whole life. It keeps no
 memory-cgroup pointer and takes the listener's cgroup data before it is
-queued, so a server holding it pins its own cgroups, not its client's. A
-stream released lets go of its peer as a TCP reset would, and its peer lets go
-of it: its pointer and hold, and the data it sent and the peer has not read,
-which stays readable but no longer belongs to it; so a socket that is closed,
-with its namespace and its memory cgroup's charge, goes at once, whatever
-another namespace still holds. Plain af_unix sockets release as before: the
-hook acts only on sockets with an AF_INET name. Since af_unix's stream sendmsg
-reads the peer pointer without a lock, this file's sendmsg holds the peer
-across it, and the read is marked. After the other end has closed, a stream
-answers:
+queued, so the socket itself carries its server's cgroups, not its client's. A
+stream is released as af_unix releases one: its peer keeps its pointer to it,
+and the hold that goes with it, until the peer closes too. After the other end
+has closed, whichever end that was, a stream answers as below; TCP's answer on
+Linux is beside it where it differs:
 
-  call          answer
-  read          what was sent before the close, then ECONNRESET if the other
-                end closed with data of ours unread, then end of file
-  write         EPIPE, and SIGPIPE without MSG_NOSIGNAL; ECONNRESET first as
-                above
-  poll          readable, writable, HUP and RDHUP; ERR while ECONNRESET is
-                pending
-  getpeername   the address it had
-  SO_ERROR      ECONNRESET once if pending, else 0
+  call         answer                        TCP, where it differs
+  read         what was sent before the
+               close, then ECONNRESET if
+               the other end closed with
+               data of ours unread, then
+               end of file
+  write        EPIPE, and SIGPIPE without    after a close with nothing unread,
+               MSG_NOSIGNAL, from the first  the first write succeeds; after
+               write on; an ECONNRESET       one with data unread it says
+               pending stays for read and    ECONNRESET, without SIGPIPE
+               SO_ERROR
+  poll         readable, writable, HUP and   no HUP after a close with nothing
+               RDHUP; ERR while ECONNRESET   unread
+               is pending
+  getpeername  the address it had            ENOTCONN after a close with data
+                                             unread
+  SO_ERROR     ECONNRESET once if pending,   a write takes it first
+               else 0
+
+A connection still in a listener's queue when the listener closes answers as
+one whose other end closed with data unread (TCP: its first write says
+ECONNRESET), and one held past a full backlog is refused.
 
 A network namespace has two settings, kept in storage of this file's own that
 net_generic() finds, sysctls that only a writer with CAP_NET_ADMIN in the
@@ -240,21 +245,26 @@ relay closes. Data a datagram socket holds is charged to its senders' memory
 cgroups, within its receive buffer. Whether an unreachable address in the /16
 is held by some namespace still shows in the time ENETUNREACH takes: reading
 the other namespace's networks costs 6 to 17 ns. A server that keeps a
-connection open after its client has closed keeps that connection's socket,
-1.08 kB, charged to the client's memory cgroup until the server closes it, as
-plain af_unix does between any two cgroups; and with it whatever the client
-sent that the server has not read: about 234 kB per connection at the default
-send buffer, up to the client's SO_SNDBUF (8.2 MB per connection with 8 MB). A
+connection open after its client has closed keeps, until it closes it, both of
+the connection's sockets, 2.1 kB charged to the client's memory cgroup,
+whatever the client sent that the server has not read (about 234 kB per
+connection at the default send buffer, up to the client's SO_SNDBUF, 8.2 MB
+with 8 MB), and the client's network namespace, about 80 kB, whose address a
+new namespace can still take; plain af_unix pins the same between any two
+cgroups. A client that keeps its end after the server closed holds the
+server's socket, with the server's namespace and cgroups, the same way. A
 listener that never accepts holds its whole queue of such connections, 4,097
-of them with data, and pays nothing for them. Data the relay writes into a
-container's sockets is charged to no memory cgroup, because the relay runs in
-the root cgroup. These sockets count against af_unix's VM-wide limit on
-sockets, twice the file maximum, which a container with no memory limit
-reaches in about a second, plain AF_UNIX alike, and then no container can open
-a TCP or UDP socket until it stops; containers need a memory limit, which is
-the runtime's to set. Nothing but the VM's own services may run in the initial
-network namespace: there CAP_NET_RAW is enough to bind a container's address
-as its relay and state the sources of what it sends.
+of them with data, with their namespaces, and pays nothing for them. Names
+hash as af_unix's abstract ones do, with no key, so a container can crowd one
+bucket of its own namespace's table and slow every lookup into that namespace.
+Data the relay writes into a container's sockets is charged to no memory
+cgroup, because the relay runs in the root cgroup. These sockets count against
+af_unix's VM-wide limit on sockets, twice the file maximum, which a container
+with no memory limit reaches in about a second, plain AF_UNIX alike, and then
+no container can open a TCP or UDP socket until it stops; containers need a
+memory limit, which is the runtime's to set. Nothing but the VM's own services
+may run in the initial network namespace: there CAP_NET_RAW is enough to bind
+a container's address as its relay and state the sources of what it sends.
 
 --- /dev/null
 +++ b/include/net/unix_inet.h
@@ -288,16 +298,7 @@ as its relay and state the sources of what it sends.
  
  static atomic_long_t unix_nr_socks;
  static struct hlist_head bsd_socket_buckets[UNIX_HASH_SIZE / 2];
-@@ -221,6 +222,8 @@ static unsigned int unix_abstract_hash(struct sockaddr_un *sunaddr,
- 	hash = (__force unsigned int)csum_fold(csum);
- 	hash ^= hash >> 8;
- 	hash ^= type;
-+	if (!IS_ENABLED(CONFIG_INET) && sunaddr->sun_family == AF_INET)
-+		hash = unix_inet_hash(sunaddr, addr_len);
- 
- 	return UNIX_HASH_MOD + 1 + (hash & UNIX_HASH_MOD);
- }
-@@ -303,8 +306,8 @@ struct sock *unix_peer_get(struct sock *s)
+@@ -303,8 +304,8 @@ struct sock *unix_peer_get(struct sock *s)
  }
  EXPORT_SYMBOL_GPL(unix_peer_get);
  
@@ -308,16 +309,7 @@ as its relay and state the sources of what it sends.
  {
  	struct unix_address *addr;
  
-@@ -707,6 +710,8 @@ static void unix_release_sock(struct sock *sk, int embrion)
- 			WRITE_ONCE(skpair->sk_shutdown, SHUTDOWN_MASK);
- 			if (skb || embrion)
- 				WRITE_ONCE(skpair->sk_err, ECONNRESET);
-+			if (!IS_ENABLED(CONFIG_INET))
-+				unix_inet_unpeer(sk, skpair);
- 			unix_state_unlock(skpair);
- 			skpair->sk_state_change(skpair);
- 			sk_wake_async(skpair, SOCK_WAKE_WAITD, POLL_HUP);
-@@ -819,7 +824,7 @@ static int unix_listen(struct socket *sock, int backlog)
+@@ -819,7 +820,7 @@ static int unix_listen(struct socket *sock, int backlog)
  	err = -EINVAL;
  	if (!READ_ONCE(u->addr))
  		goto out;	/* No listens on an unbound socket */
@@ -326,7 +318,7 @@ as its relay and state the sources of what it sends.
  	if (err)
  		goto out;
  	unix_state_lock(sk);
-@@ -964,7 +969,7 @@ static int unix_setsockopt(struct socket *sock, int level, int optname,
+@@ -964,7 +965,7 @@ static int unix_setsockopt(struct socket *sock, int level, int optname,
  	return 0;
  }
  
@@ -335,7 +327,7 @@ as its relay and state the sources of what it sends.
  	.family =	PF_UNIX,
  	.owner =	THIS_MODULE,
  	.release =	unix_release,
-@@ -990,7 +995,7 @@ static const struct proto_ops unix_stream_ops = {
+@@ -990,7 +991,7 @@ static const struct proto_ops unix_stream_ops = {
  	.show_fdinfo =	unix_show_fdinfo,
  };
  
@@ -344,7 +336,7 @@ as its relay and state the sources of what it sends.
  	.family =	PF_UNIX,
  	.owner =	THIS_MODULE,
  	.release =	unix_release,
-@@ -1080,7 +1085,7 @@ struct proto unix_stream_proto = {
+@@ -1080,7 +1081,7 @@ struct proto unix_stream_proto = {
  #endif
  };
  
@@ -353,7 +345,7 @@ as its relay and state the sources of what it sends.
  {
  	struct unix_sock *u;
  	struct sock *sk;
-@@ -1249,9 +1254,8 @@ fail:
+@@ -1249,9 +1250,8 @@ fail:
  	return ERR_PTR(err);
  }
  
@@ -365,7 +357,7 @@ as its relay and state the sources of what it sends.
  {
  	unsigned int hash = unix_abstract_hash(sunaddr, addr_len, type);
  	struct dentry *dentry;
-@@ -1413,8 +1417,8 @@ out:
+@@ -1413,8 +1413,8 @@ out:
  	return err == -EEXIST ? -EADDRINUSE : err;
  }
  
@@ -376,7 +368,7 @@ as its relay and state the sources of what it sends.
  {
  	struct unix_sock *u = unix_sk(sk);
  	unsigned int new_hash, old_hash;
-@@ -1651,12 +1655,13 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
+@@ -1651,12 +1651,13 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
  
  	timeo = sock_sndtimeo(sk, flags & O_NONBLOCK);
  
@@ -392,7 +384,7 @@ as its relay and state the sources of what it sends.
  	if (IS_ERR(newsk)) {
  		err = PTR_ERR(newsk);
  		goto out;
-@@ -1671,7 +1676,8 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
+@@ -1671,7 +1672,8 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
  
  restart:
  	/*  Find listening sock. */
@@ -402,7 +394,7 @@ as its relay and state the sources of what it sends.
  	if (IS_ERR(other)) {
  		err = PTR_ERR(other);
  		goto out_free_skb;
-@@ -1692,7 +1698,8 @@ restart:
+@@ -1692,7 +1694,8 @@ restart:
  		goto out_unlock;
  	}
  
@@ -412,7 +404,7 @@ as its relay and state the sources of what it sends.
  		if (!timeo) {
  			err = -EAGAIN;
  			goto out_unlock;
-@@ -1725,7 +1732,7 @@ restart:
+@@ -1725,7 +1728,7 @@ restart:
  		goto out_unlock;
  	}
  
@@ -421,7 +413,7 @@ as its relay and state the sources of what it sends.
  	if (err) {
  		unix_state_unlock(sk);
  		goto out_unlock;
-@@ -1766,14 +1773,17 @@ restart:
+@@ -1766,14 +1769,17 @@ restart:
  		path_get(&otheru->path);
  		newu->path = otheru->path;
  	}
@@ -443,16 +435,7 @@ as its relay and state the sources of what it sends.
  	sock_hold(newsk);
  
  	smp_mb__after_atomic();	/* sock_hold() does an atomic_inc() */
-@@ -2405,7 +2415,7 @@ static int unix_stream_sendmsg(struct socket *sock, struct msghdr *msg,
- 		goto out_err;
- 	}
- 
--	other = unix_peer(sk);
-+	other = READ_ONCE(unix_peer(sk));
- 	if (!other) {
- 		err = -ENOTCONN;
- 		goto out_err;
-@@ -2611,7 +2621,7 @@ int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size,
+@@ -2611,7 +2617,7 @@ int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size,
  						EPOLLWRBAND);
  
  	if (msg->msg_name) {
@@ -463,7 +446,7 @@ as its relay and state the sources of what it sends.
  						      msg->msg_name,
 --- /dev/null
 +++ b/net/unix/inet.c
-@@ -0,0 +1,911 @@
+@@ -0,0 +1,877 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* AF_INET sockets served by af_unix on a kernel without an IP stack. */
 +
@@ -473,7 +456,6 @@ as its relay and state the sources of what it sends.
 +#include <linux/net.h>
 +#include <linux/random.h>
 +#include <linux/sched/signal.h>
-+#include <linux/siphash.h>
 +#include <linux/skbuff.h>
 +#include <linux/sysctl.h>
 +#include <linux/xarray.h>
@@ -518,7 +500,6 @@ as its relay and state the sources of what it sends.
 +
 +static DEFINE_XARRAY(unix_inet_hosts);
 +static DEFINE_MUTEX(unix_inet_lock);
-+static siphash_aligned_key_t unix_inet_key __ro_after_init;
 +static struct proto_ops unix_inet_stream_ops __ro_after_init;
 +static struct proto_ops unix_inet_dgram_ops __ro_after_init;
 +static unsigned int unix_inet_net_id __read_mostly;
@@ -580,11 +561,6 @@ as its relay and state the sources of what it sends.
 +	*addr = name->end.addr;
 +	*port = name->end.port;
 +	return name->relay;
-+}
-+
-+unsigned int unix_inet_hash(const struct sockaddr_un *sunaddr, int addr_len)
-+{
-+	return siphash(sunaddr, addr_len, &unix_inet_key);
 +}
 +
 +static bool unix_inet_relayed(const struct sock *listener)
@@ -894,15 +870,10 @@ as its relay and state the sources of what it sends.
 +static int unix_inet_accept(struct socket *sock, struct socket *new, struct proto_accept_arg *arg)
 +{
 +	int err = unix_stream_ops.accept(sock, new, arg);
-+	struct sock *peer = err || unix_inet_relayed(sock->sk) ? NULL : unix_peer_get(new->sk);
 +
-+	if (err)
-+		return err;
-+	if (peer) {
-+		unix_inet_answer(peer, 0);
-+		sock_put(peer);
-+	}
-+	return 0;
++	if (!err && !unix_inet_relayed(sock->sk))
++		unix_inet_answer(unix_peer(new->sk), 0);
++	return err;
 +}
 +
 +/* A non-blocking connect past a full backlog waits in the queue, connecting, as TCP's would. */
@@ -921,23 +892,6 @@ as its relay and state the sources of what it sends.
 +	WRITE_ONCE(sk->sk_dport, to->end.port);
 +	return unix_inet_relayed(other) || skb_queue_len_lockless(&other->sk_receive_queue) >
 +	       READ_ONCE(other->sk_max_ack_backlog) ? TCP_SYN_SENT : TCP_ESTABLISHED;
-+}
-+
-+/* A stream released leaves its peer, as a reset does, holding nothing of it, nor data it sent. */
-+void unix_inet_unpeer(struct sock *sk, struct sock *peer)
-+{
-+	struct sk_buff *skb;
-+
-+	if (!unix_sk(sk)->addr || unix_sk(sk)->addr->name->sun_family != AF_INET ||
-+	    unix_peer(peer) != sk)
-+		return;
-+	WRITE_ONCE(unix_peer(peer), NULL);
-+	__sock_put(sk);
-+	spin_lock(&peer->sk_receive_queue.lock);
-+	skb_queue_walk(&peer->sk_receive_queue, skb)
-+		if (skb->sk == sk)
-+			skb_orphan(skb);
-+	spin_unlock(&peer->sk_receive_queue.lock);
 +}
 +
 +static __poll_t unix_inet_stream_poll(struct file *file, struct socket *sock, poll_table *wait)
@@ -977,7 +931,7 @@ as its relay and state the sources of what it sends.
 +	return 0;
 +}
 +
-+/* Only payload crosses, but the relay's first byte answers; a peer released lets go of us. */
++/* Only payload crosses, but the relay's first byte answers. */
 +static int unix_inet_stream_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 +{
 +	struct sock *sk = sock->sk, *peer;
@@ -987,23 +941,19 @@ as its relay and state the sources of what it sends.
 +
 +	if (err)
 +		return err;
-+	peer = unix_peer_get(sk);
++	peer = READ_ONCE(unix_peer(sk));
 +	if (!peer)
 +		return READ_ONCE(sk->sk_state) == TCP_CLOSE ? -ENOTCONN :
 +		       sk_stream_error(sk, msg->msg_flags, -EPIPE);
 +	if (!len || READ_ONCE(peer->sk_state) != TCP_SYN_SENT)
-+		err = unix_stream_ops.sendmsg(sock, msg, len);
-+	else if (msg->msg_flags & MSG_OOB)
-+		err = -EOPNOTSUPP;
-+	else if (!copy_from_iter_full(&answer, sizeof(answer), &msg->msg_iter))
-+		err = -EFAULT;
-+	else {
-+		unix_inet_answer(peer, answer);
-+		err = len == sizeof(answer) ? len : sizeof(answer) +
-+		      max(unix_stream_ops.sendmsg(sock, msg, len - sizeof(answer)), 0);
-+	}
-+	sock_put(peer);
-+	return err == -ENOTCONN ? sk_stream_error(sk, msg->msg_flags, -EPIPE) : err;
++		return unix_stream_ops.sendmsg(sock, msg, len);
++	if (msg->msg_flags & MSG_OOB)
++		return -EOPNOTSUPP;
++	if (!copy_from_iter_full(&answer, sizeof(answer), &msg->msg_iter))
++		return -EFAULT;
++	unix_inet_answer(peer, answer);
++	return len == sizeof(answer) ? len : sizeof(answer) +
++	       max(unix_stream_ops.sendmsg(sock, msg, len - sizeof(answer)), 0);
 +}
 +
 +static int unix_inet_recvmsg(struct socket *sock, struct msghdr *msg, size_t size, int flags)
@@ -1360,7 +1310,6 @@ as its relay and state the sources of what it sends.
 +{
 +	int err;
 +
-+	get_random_bytes(&unix_inet_key, sizeof(unix_inet_key));
 +	unix_inet_ops(&unix_inet_stream_ops, &unix_stream_ops);
 +	unix_inet_stream_ops.connect = unix_inet_stream_connect;
 +	unix_inet_stream_ops.listen = unix_inet_listen;
@@ -1377,7 +1326,7 @@ as its relay and state the sources of what it sends.
 +fs_initcall(unix_inet_init);
 --- /dev/null
 +++ b/net/unix/inet.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,23 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __UNIX_INET_H
 +#define __UNIX_INET_H
@@ -1388,12 +1337,10 @@ as its relay and state the sources of what it sends.
 +	       READ_ONCE(sk->sk_socket->ops)->family == PF_INET;
 +}
 +
-+unsigned int unix_inet_hash(const struct sockaddr_un *sunaddr, int addr_len);
 +struct sock *unix_inet_embryo(struct sock *sk, struct sockaddr_un *sunaddr, int addr_len);
 +struct sock *unix_inet_find(struct sock *sk, struct sock *newsk, struct sockaddr_un *sunaddr);
 +int unix_inet_connected(struct sock *sk, const struct sock *other, const struct sockaddr_un *sun);
 +bool unix_inet_held(const struct sock *listener, long timeo);
-+void unix_inet_unpeer(struct sock *sk, struct sock *peer);
 +void unix_inet_from(struct msghdr *msg, const struct sk_buff *skb);
 +
 +extern const struct proto_ops unix_stream_ops, unix_dgram_ops;

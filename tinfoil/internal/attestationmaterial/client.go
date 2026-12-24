@@ -4,20 +4,36 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	wire "github.com/tinfoilsh/tinfoil-go/collaterals"
+
+	"tinfoil/internal/retry"
 )
 
 const (
 	maxResponseSize       = 20 << 20
 	RegistryTokenSecret   = "CONFIG_REGISTRY_TOKEN"
 	maxRegistryTokenBytes = 8 << 10
+	assemblyFailureBody   = "Failed to assemble attestation collaterals"
 )
+
+// ErrAssemblyFailed matches the service's 400 answer when it could not
+// assemble collateral. Service versions that lack distinct statuses for
+// upstream outages give that answer for outages and bad requests alike.
+var ErrAssemblyFailed = errors.New("attestation service could not assemble collateral")
+
+type assemblyFailure struct{ err error }
+
+func (e assemblyFailure) Error() string      { return e.err.Error() }
+func (e assemblyFailure) Unwrap() error      { return e.err }
+func (assemblyFailure) Is(target error) bool { return target == ErrAssemblyFailed }
 
 type Client struct {
 	endpoint      string
@@ -84,18 +100,22 @@ func (c *Client) Fetch(ctx context.Context, request Request) (wire.Response, err
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return wire.Response{}, fmt.Errorf("POST %s: %w", c.endpoint, err)
+		return wire.Response{}, retry.Transport(fmt.Errorf("POST %s: %w", c.endpoint, err))
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
 	if err != nil {
-		return wire.Response{}, fmt.Errorf("reading collaterals response: %w", err)
+		return wire.Response{}, retry.Transient(fmt.Errorf("reading collaterals response: %w", err), 0)
 	}
 	if len(respBody) > maxResponseSize {
 		return wire.Response{}, fmt.Errorf("collaterals response exceeds %d bytes", maxResponseSize)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return wire.Response{}, fmt.Errorf("POST %s: %s: %s", c.endpoint, resp.Status, string(respBody))
+		err := fmt.Errorf("POST %s: %s: %s", c.endpoint, resp.Status, string(respBody))
+		if resp.StatusCode == http.StatusBadRequest && strings.TrimSpace(string(respBody)) == assemblyFailureBody {
+			err = assemblyFailure{err}
+		}
+		return wire.Response{}, retry.Status(resp.StatusCode, resp.Header, err)
 	}
 
 	response, err := ParseResponse(respBody, wire.FormatV3)

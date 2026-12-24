@@ -175,7 +175,7 @@ func TestLocalAttestationAllowsConcurrentRequests(t *testing.T) {
 
 func TestLocalAttestationFollowsReadinessAndPreservesSocket(t *testing.T) {
 	var current atomic.Value
-	current.Store(http.HandlerFunc(bootStagesHandler().ServeHTTP))
+	current.Store(http.HandlerFunc(bootStagesHandler(refuseSignal).ServeHTTP))
 	handler := newLocalAttestationHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		current.Load().(http.Handler).ServeHTTP(w, r)
 	}))
@@ -264,7 +264,7 @@ func TestLocalAttestationFailureStopsPublicServer(t *testing.T) {
 	}
 	server := &http.Server{
 		Addr:      "127.0.0.1:0",
-		Handler:   bootStagesHandler(),
+		Handler:   bootStagesHandler(refuseSignal),
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
 	}
 	t.Cleanup(func() { server.Close() })

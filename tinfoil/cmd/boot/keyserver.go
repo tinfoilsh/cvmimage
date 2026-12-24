@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -21,12 +22,37 @@ import (
 	"tinfoil/internal/attestationmaterial"
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
+	"tinfoil/internal/retry"
 )
 
 const (
 	keyserverFetchTimeout     = 60 * time.Second
 	maxKeyserverChallengeBody = 1024
 	maxKeyserverResponseBody  = 8 << 20
+
+	bootFetchRetryInitial     = time.Second
+	bootFetchRetryMax         = 30 * time.Second
+	collateralFetchDeadline   = 3 * time.Minute
+	keyserverRequestDeadline  = 2 * time.Minute
+	maxAssemblyFailedAttempts = 3
+)
+
+var (
+	// Spaces the few retries of an assembly failure so they can outlast a
+	// short upstream outage.
+	assemblyFailedRetryDelay = 15 * time.Second
+	collateralRetry          = retry.Policy{
+		Name:            "Attestation collateral fetch",
+		InitialInterval: bootFetchRetryInitial,
+		MaxInterval:     bootFetchRetryMax,
+		Deadline:        collateralFetchDeadline,
+	}
+	keyserverRetry = retry.Policy{
+		Name:            "Keyserver secret request",
+		InitialInterval: bootFetchRetryInitial,
+		MaxInterval:     bootFetchRetryMax,
+		Deadline:        keyserverRequestDeadline,
+	}
 )
 
 type keyserverChallengeResponse struct {
@@ -74,32 +100,35 @@ func fetchKeyserverSecrets(
 	}
 
 	client := keyserverClient(cert)
-	nonce, err := keyserverChallenge(ctx, client, config.KeyserverURL)
-	if err != nil {
-		return nil, fmt.Errorf("requesting keyserver challenge: %w", err)
-	}
-	var nonce32 [envelope.NonceSize]byte
-	copy(nonce32[:], nonce)
-	deviceEvidence, err := attestation.CollectDeviceEvidence(nonce32, config.GPUs)
-	if err != nil {
-		return nil, fmt.Errorf("collecting keyserver device evidence: %w", err)
-	}
-
 	identityBody := nodeID.attestationBody()
-	document, err := attestation.BuildAttestation(
-		identityBody.CryptoMaterial(),
-		nonce,
-		deviceEvidence,
-		collateral,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("building keyserver attestation: %w", err)
-	}
-	secrets, err := keyserverFetch(ctx, client, config.KeyserverURL, keyserverFetchRequest{
-		Repo:       ext.Metadata.Repo,
-		SecretRefs: names,
-		Nonce:      hex.EncodeToString(nonce),
-		Document:   document,
+	// Each attempt takes a fresh challenge because a nonce admits one fetch.
+	secrets, err := retry.Do(ctx, keyserverRetry, func(ctx context.Context) (map[string]string, error) {
+		nonce, err := keyserverChallenge(ctx, client, config.KeyserverURL)
+		if err != nil {
+			return nil, fmt.Errorf("requesting keyserver challenge: %w", err)
+		}
+		var nonce32 [envelope.NonceSize]byte
+		copy(nonce32[:], nonce)
+		deviceEvidence, err := attestation.CollectDeviceEvidence(nonce32, config.GPUs)
+		if err != nil {
+			return nil, fmt.Errorf("collecting keyserver device evidence: %w", err)
+		}
+
+		document, err := attestation.BuildAttestation(
+			identityBody.CryptoMaterial(),
+			nonce,
+			deviceEvidence,
+			collateral,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("building keyserver attestation: %w", err)
+		}
+		return keyserverFetch(ctx, client, config.KeyserverURL, keyserverFetchRequest{
+			Repo:       ext.Metadata.Repo,
+			SecretRefs: names,
+			Nonce:      hex.EncodeToString(nonce),
+			Document:   document,
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -124,7 +153,19 @@ func prefetchKeyserverCollateral(
 	if err := client.UseRegistryCredential(registryToken); err != nil {
 		return wire.Response{}, err
 	}
-	response, err := client.Fetch(ctx, request)
+	assemblyFailures := 0
+	response, err := retry.Do(ctx, collateralRetry, func(ctx context.Context) (wire.Response, error) {
+		response, err := client.Fetch(ctx, request)
+		// A 400 assembly failure may be an upstream outage, so a few attempts
+		// are allowed before it is treated as a bad request.
+		if errors.Is(err, attestationmaterial.ErrAssemblyFailed) {
+			assemblyFailures++
+			if assemblyFailures < maxAssemblyFailedAttempts {
+				return response, retry.Transient(err, assemblyFailedRetryDelay)
+			}
+		}
+		return response, err
+	})
 	if err != nil {
 		return wire.Response{}, fmt.Errorf("prefetching keyserver collateral: %w", err)
 	}
@@ -181,7 +222,7 @@ func keyserverChallenge(ctx context.Context, client *http.Client, base string) (
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, retry.Transport(err)
 	}
 	defer resp.Body.Close()
 	var challenge keyserverChallengeResponse
@@ -214,7 +255,7 @@ func keyserverFetch(ctx context.Context, client *http.Client, base string, reque
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, retry.Transport(err)
 	}
 	defer resp.Body.Close()
 	var secrets map[string]string
@@ -243,13 +284,14 @@ func keyserverBaseURL(base string) (*url.URL, error) {
 func decodeKeyserverResponse(response *http.Response, limit int64, target any) error {
 	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
-		return fmt.Errorf("reading keyserver response: %w", err)
+		return retry.Transient(fmt.Errorf("reading keyserver response: %w", err), 0)
+	}
+	if response.StatusCode != http.StatusOK {
+		body = body[:min(int64(len(body)), limit)]
+		return retry.Status(response.StatusCode, response.Header, fmt.Errorf("%s: %s", response.Status, strings.TrimSpace(string(body))))
 	}
 	if int64(len(body)) > limit {
 		return fmt.Errorf("keyserver response exceeds %d bytes", limit)
-	}
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: %s", response.Status, strings.TrimSpace(string(body)))
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()

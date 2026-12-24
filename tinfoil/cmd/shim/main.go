@@ -70,7 +70,7 @@ func main() {
 	cert.Store(&ephemeral)
 
 	var handler atomic.Value
-	handler.Store(http.HandlerFunc(bootStagesHandler().ServeHTTP))
+	handler.Store(http.HandlerFunc(bootStagesHandler(signalInit).ServeHTTP))
 
 	tlsConfig := &tls.Config{
 		GetCertificate: func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -122,9 +122,10 @@ func main() {
 }
 
 // bootStagesHandler returns a minimal handler that only serves the
-// boot-stages endpoint, returning 503 for everything else.
-func bootStagesHandler() http.Handler {
+// boot-stages and shutdown endpoints, returning 503 for everything else.
+func bootStagesHandler(signalInit func() error) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc(shutdownPath, pendingShutdownHandler(loadShutdownToken, signalInit))
 	mux.HandleFunc("/.well-known/tinfoil-boot-stages", func(w http.ResponseWriter, r *http.Request) {
 		state, err := boot.Load()
 		if err != nil {

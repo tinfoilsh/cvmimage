@@ -60,7 +60,7 @@ succeeds even with NLM_F_EXCL, where Linux says EEXIST.
 +#include <linux/inetdevice.h>
 +#include <linux/netdevice.h>
 +#include <linux/rtnetlink.h>
-+#include <net/af_unix.h>
++#include <net/unix_inet.h>
 +#include <net/net_namespace.h>
 +#include <net/netlink.h>
 +#include <net/pkt_sched.h>

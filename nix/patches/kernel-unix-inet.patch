@@ -1,11 +1,17 @@
 Serve AF_INET sockets from af_unix on a kernel built without an IP stack.
 
-With CONFIG_INET off, net/unix/inet.c registers PF_INET. A TCP socket is a
-stream socket of af_unix and a UDP socket a datagram one, behind af_unix's own
-proto_ops with bind, connect, getname, poll, listen, sendmsg, recvmsg and the
-option calls replaced. Their sk_family and sk_protocol stay af_unix's, so
-nothing that keys on them takes one for an inet_sock; SO_DOMAIN and
-SO_PROTOCOL answer AF_INET and TCP or UDP.
+With CONFIG_INET off, net/unix/Makefile builds net/unix/inet.c, which
+registers PF_INET. A TCP socket is a stream socket of af_unix and a UDP socket
+a datagram one, behind af_unix's own proto_ops with bind, connect, getname,
+poll, listen, sendmsg, recvmsg and the option calls replaced. Their sk_family
+and sk_protocol stay af_unix's, so nothing that keys on them takes one for an
+inet_sock, and SO_DOMAIN and SO_PROTOCOL read them, AF_UNIX and 0: a program
+that takes a socket's family from SO_DOMAIN takes one for AF_UNIX, and
+Python's socket(fileno=), which takes the family from getsockname(), reads the
+protocol as 0. Of the kernel's existing files, besides that Makefile, only
+af_unix.c changes, for the hooks it calls and the functions it shares,
+declared in net/unix/inet.h; netns_ipv4_address() is declared in
+include/net/unix_inet.h.
 
 A bound socket has an abstract name in its namespace that says its type,
 whether it is the relay, and its address and port; the name is all the state
@@ -29,19 +35,22 @@ accept, with smp_store_release() before the connection is queued, as af_unix
 names its own; a relayed caller's sk_state, sk_err and sk_shutdown, with
 WRITE_ONCE() under its state lock; a UDP socket's connected filter, under its
 state lock, and its own sk_err, with WRITE_ONCE() and an error report, as
-af_unix's disconnect writes a datagram peer's; IP_TRANSPARENT's flag, with
-WRITE_ONCE(); a datagram, queued under the receiver's state lock. Nothing
-else: no socket in a table is replaced or has its name taken, since the socket
-a listener accepts is made in the listener's namespace from the start.
-Besides: a stream's record of its peer's end, written once as it connects,
-under its state lock, or before it is queued; a released stream's peer's
-pointer to it, cleared under the peer's state lock, as af_unix clears the
-released socket's own, and the datagrams it left in the peer's queue, orphaned
-under the queue's lock (their credential pid goes with them, and is never
-read, since these sockets pass no credentials). The socket a listener will
-accept drops its memory-cgroup pointer when it is made and takes the
-listener's cgroup data before it is queued, while only the connecting task can
-reach it.
+af_unix's disconnect writes a datagram peer's; a datagram, queued under the
+receiver's state lock. Nothing else: no socket in a table is replaced or has
+its name taken, since the socket a listener accepts is made in the listener's
+namespace from the start. Besides: a stream's record of its peer's end,
+written once as it connects, under its state lock, or before it is queued; a
+released stream's peer's pointer to it, cleared under the peer's state lock,
+as af_unix clears the released socket's own, and the datagrams it left in the
+peer's queue, orphaned under the queue's lock (their credential pid goes with
+them, and is never read, since these sockets pass no credentials). The socket
+a listener will accept drops its memory-cgroup pointer when it is made and
+takes the listener's cgroup data before it is queued, while only the
+connecting task can reach it. The peer's address and port, a UDP socket's
+connected filter and a stream's record, are kept in sock_common's skc_daddr
+and skc_dport, which no other code built without CONFIG_INET names: renamed,
+they break only three inet headers' inlines, which nothing built calls. A
+datagram's source is kept in its control block, past af_unix's own fields.
 
 The socket a listener will accept is charged, as in af_unix, to the memory
 cgroup of the task that connects, for its whole life. It keeps no
@@ -67,22 +76,27 @@ answers:
   getpeername   the address it had
   SO_ERROR      ECONNRESET once if pending, else 0
 
-A network namespace has two settings, sysctls that only a writer with
-CAP_NET_ADMIN in the initial user namespace changes: net.unix.inet_address,
-its IPv4 address, which a write takes from any namespace that had it, and
-net.unix.inet_networks, a bit for each network it is on. A table of addresses
-leads to the namespace that has each, and holds no reference. Its writers, the
-sysctl handler and the namespace's exit method, hold unix_inet_lock; the exit
-method first unregisters the namespace's sysctl table, which waits for writes
-in progress, and only then removes the namespace's entry, so no write can add
-it again. A lookup runs under RCU and takes a reference with maybe_get_net(),
-which fails once the namespace's count is zero. A reader may still hold an
-entry the exit method has just removed; what keeps that namespace's memory
-valid is that cleanup_net() never frees a namespace in the run that called its
-exit methods: net_passive_dec() puts it on a list that net_complete_free()
-empties only in a later run, after that run's synchronize_rcu() in
-ops_undo_list(), so a full grace period separates the removal from the free.
-rcu_barrier() plays no part in this.
+A network namespace has two settings, kept in storage of this file's own that
+net_generic() finds, sysctls that only a writer with CAP_NET_ADMIN in the
+initial user namespace changes: net.unix.inet_address, its IPv4 address, which
+a write takes from any namespace that had it, and net.unix.inet_networks, a
+bit for each network it is on. A table of addresses leads to the namespace
+that has each, and holds no reference. Its writers, the sysctl handler and the
+namespace's pre_exit method, hold unix_inet_lock; pre_exit first unregisters
+the namespace's sysctl table, which waits for writes in progress, and only
+then removes the namespace's entry, so no write can add it again. A lookup
+runs under RCU, reads the namespace's networks and takes a reference with
+maybe_get_net(), which fails once the namespace's count is zero. A reader may
+still hold an entry pre_exit has just removed. The pernet core frees this
+file's storage with kfree() right after the exit methods, in the same run of
+cleanup_net(), and net->gen, through which net_generic() finds it, in
+net_passive_dec() at the end of that run; but ops_undo_list() calls every
+pre_exit method, then synchronize_rcu(), and only then the exit methods and
+those frees, so a full grace period separates the removal from each free, and
+the namespace itself goes later still, in a later run's net_complete_free().
+rcu_barrier() plays no part in this. A write that takes an address from
+another namespace finds it in the table under unix_inet_lock, before that
+namespace's pre_exit removes it, so its storage is still there.
 
 A loopback address and the namespace's own lead to the namespace itself. An
 address another namespace has leads to it when the caller's is the initial
@@ -92,9 +106,11 @@ the /16 of the caller's own (UNIX_INET_PREFIXLEN, which must agree with the
 /16 the view gives eth0) fails with ENETUNREACH at once, whether a namespace
 holds it or not, so that no answer tells which addresses exist. Only an
 address outside that /16 that no reachable namespace has leads to the relay
-for the caller's address: a socket in the initial namespace that bound that
-address after IP_TRANSPARENT, which takes CAP_NET_ADMIN or CAP_NET_RAW and a
-caller in the initial namespace. Without one the connect or send fails with
+for the caller's address: a socket in the initial namespace bound at that
+address and port 0 by a caller there with CAP_NET_ADMIN or CAP_NET_RAW. Any
+other bind of an address not the namespace's, or of that address at another
+port, fails with EADDRNOTAVAIL; IP_TRANSPARENT asks the same of its caller
+(EPERM) and changes nothing. Without one the connect or send fails with
 ENETUNREACH. The socket is looked up where the address leads, at the address,
 then at none in particular. What the relay refuses, such as a private range or
 a host an allowlist does not list, a stream learns from its answer and a
@@ -170,10 +186,14 @@ or send returns once, poll shows and SO_ERROR reads, as with UDP. A datagram
 sent to port 0 fails with EINVAL; one sent on a socket connected to port 0
 finds nobody, and getpeername says ENOTCONN, as on Linux. It passes the
 receiver's socket filter first, as af_unix's own datagrams do, already
-orphaned, so the filter sees no sending socket. A connected UDP socket takes
-datagrams from where it is connected and no others; the filter is written and
-read under the receiver's state lock, so a datagram meets the filter in force
-when it is queued, and one queued before a connect stays, as with UDP.
+orphaned, so the filter sees no sending socket. That socket filter can only be
+classic BPF: the no-netdev patch registers BPF_PROG_TYPE_SOCKET_FILTER, and
+builds net/core/filter.c's eBPF context conversions, only with CONFIG_INET, so
+no eBPF program that SO_ATTACH_BPF would take can be loaded. A connected UDP
+socket takes datagrams from where it is connected and no others; the filter is
+written and read under the receiver's state lock, so a datagram meets the
+filter in force when it is queued, and one queued before a connect stays, as
+with UDP.
 
 Nothing crosses from one such socket to another but payload and its source.
 Control messages a program sends are ignored, except that those that would
@@ -219,7 +239,7 @@ another namespace is seen to close at once, and a relayed one only when the
 relay closes. Data a datagram socket holds is charged to its senders' memory
 cgroups, within its receive buffer. Whether an unreachable address in the /16
 is held by some namespace still shows in the time ENETUNREACH takes: reading
-the other namespace's networks costs 6 to 10 ns. A server that keeps a
+the other namespace's networks costs 6 to 17 ns. A server that keeps a
 connection open after its client has closed keeps that connection's socket,
 1.08 kB, charged to the client's memory cgroup until the server closes it, as
 plain af_unix does between any two cgroups; and with it whatever the client
@@ -233,107 +253,51 @@ sockets, twice the file maximum, which a container with no memory limit
 reaches in about a second, plain AF_UNIX alike, and then no container can open
 a TCP or UDP socket until it stops; containers need a memory limit, which is
 the runtime's to set. Nothing but the VM's own services may run in the initial
-network namespace: there CAP_NET_RAW is enough to make a socket transparent
-and state the sources of what it sends.
+network namespace: there CAP_NET_RAW is enough to bind a container's address
+as its relay and state the sources of what it sends.
 
---- a/include/net/af_unix.h
-+++ b/include/net/af_unix.h
-@@ -49,6 +49,8 @@ struct unix_sock {
- 	struct scm_stat		scm_stat;
- 	int			inq_len;
- 	bool			recvmsg_inq;
-+	bool			inet_transparent;
-+	u64			inet_peer;
- #if IS_ENABLED(CONFIG_AF_UNIX_OOB)
- 	struct sk_buff		*oob_skb;
- #endif
-@@ -60,4 +62,16 @@ struct unix_sock {
- #define unix_state_lock(s)	spin_lock(&unix_sk(s)->lock)
- #define unix_state_unlock(s)	spin_unlock(&unix_sk(s)->lock)
- 
-+/* An AF_INET socket that af_unix serves; its sk_family and sk_protocol stay af_unix's. */
-+static inline bool unix_inet_sk(const struct sock *sk)
-+{
-+	return IS_ENABLED(CONFIG_UNIX_INET) && sk->sk_family == AF_UNIX && sk->sk_socket &&
-+	       READ_ONCE(sk->sk_socket->ops)->family == PF_INET;
-+}
+--- /dev/null
++++ b/include/net/unix_inet.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _NET_UNIX_INET_H
++#define _NET_UNIX_INET_H
 +
-+static inline __be32 netns_ipv4_address(const struct net *net)
-+{
-+	return READ_ONCE(net->unx.inet_address);
-+}
-+
- #endif
---- a/include/net/netns/unix.h
-+++ b/include/net/netns/unix.h
-@@ -16,7 +16,10 @@ struct ctl_table_header;
- struct netns_unix {
- 	struct unix_table	table;
- 	int			sysctl_max_dgram_qlen;
-+	__be32			inet_address;
-+	unsigned int		inet_networks;
- 	struct ctl_table_header	*ctl;
-+	struct ctl_table_header	*inet_ctl;
- };
- 
- #endif /* __NETNS_UNIX_H__ */
---- a/net/core/sock.c
-+++ b/net/core/sock.c
-@@ -125,6 +125,7 @@
- #include <net/protocol.h>
- #include <linux/skbuff.h>
- #include <linux/skbuff_ref.h>
-+#include <net/af_unix.h>
- #include <net/net_namespace.h>
- #include <net/request_sock.h>
- #include <net/sock.h>
-@@ -1784,11 +1785,12 @@ int sk_getsockopt(struct sock *sk, int level, int optname,
- 		break;
- 
- 	case SO_PROTOCOL:
--		v.val = sk->sk_protocol;
-+		v.val = !unix_inet_sk(sk) ? sk->sk_protocol :
-+			sk->sk_type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
- 		break;
- 
- 	case SO_DOMAIN:
--		v.val = sk->sk_family;
-+		v.val = unix_inet_sk(sk) ? AF_INET : sk->sk_family;
- 		break;
- 
- 	case SO_ERROR:
---- a/net/unix/Kconfig
-+++ b/net/unix/Kconfig
-@@ -16,6 +16,9 @@ config UNIX
- 
- 	  Say Y unless you know what you are doing.
- 
-+config UNIX_INET
-+	def_bool UNIX && !INET
-+
- config	AF_UNIX_OOB
- 	bool "UNIX: out-of-bound messages"
- 	depends on UNIX
++#include <linux/types.h>
++struct net;
++__be32 netns_ipv4_address(const struct net *net);
++#endif
 --- a/net/unix/Makefile
 +++ b/net/unix/Makefile
-@@ -13,3 +13,5 @@ endif
+@@ -9,6 +9,8 @@ unix-y			:= af_unix.o garbage.o
+ unix-$(CONFIG_SYSCTL)	+= sysctl_net_unix.o
+ ifeq ($(CONFIG_INET),y)
+ unix-$(CONFIG_BPF_SYSCALL) += unix_bpf.o
++else
++unix-y			+= inet.o
+ endif
  
  obj-$(CONFIG_UNIX_DIAG)	+= unix_diag.o
- unix_diag-y		:= diag.o
-+
-+unix-$(CONFIG_UNIX_INET) += inet.o
 --- a/net/unix/af_unix.c
 +++ b/net/unix/af_unix.c
-@@ -221,6 +221,8 @@ static unsigned int unix_abstract_hash(struct sockaddr_un *sunaddr,
+@@ -111,6 +111,7 @@
+ #include <uapi/linux/termios.h>
+ 
+ #include "af_unix.h"
++#include "inet.h"
+ 
+ static atomic_long_t unix_nr_socks;
+ static struct hlist_head bsd_socket_buckets[UNIX_HASH_SIZE / 2];
+@@ -221,6 +222,8 @@ static unsigned int unix_abstract_hash(struct sockaddr_un *sunaddr,
  	hash = (__force unsigned int)csum_fold(csum);
  	hash ^= hash >> 8;
  	hash ^= type;
-+	if (IS_ENABLED(CONFIG_UNIX_INET) && sunaddr->sun_family == AF_INET)
++	if (!IS_ENABLED(CONFIG_INET) && sunaddr->sun_family == AF_INET)
 +		hash = unix_inet_hash(sunaddr, addr_len);
  
  	return UNIX_HASH_MOD + 1 + (hash & UNIX_HASH_MOD);
  }
-@@ -303,8 +305,8 @@ struct sock *unix_peer_get(struct sock *s)
+@@ -303,8 +306,8 @@ struct sock *unix_peer_get(struct sock *s)
  }
  EXPORT_SYMBOL_GPL(unix_peer_get);
  
@@ -344,16 +308,16 @@ and state the sources of what it sends.
  {
  	struct unix_address *addr;
  
-@@ -707,6 +709,8 @@ static void unix_release_sock(struct sock *sk, int embrion)
+@@ -707,6 +710,8 @@ static void unix_release_sock(struct sock *sk, int embrion)
  			WRITE_ONCE(skpair->sk_shutdown, SHUTDOWN_MASK);
  			if (skb || embrion)
  				WRITE_ONCE(skpair->sk_err, ECONNRESET);
-+			if (IS_ENABLED(CONFIG_UNIX_INET))
++			if (!IS_ENABLED(CONFIG_INET))
 +				unix_inet_unpeer(sk, skpair);
  			unix_state_unlock(skpair);
  			skpair->sk_state_change(skpair);
  			sk_wake_async(skpair, SOCK_WAKE_WAITD, POLL_HUP);
-@@ -819,7 +823,7 @@ static int unix_listen(struct socket *sock, int backlog)
+@@ -819,7 +824,7 @@ static int unix_listen(struct socket *sock, int backlog)
  	err = -EINVAL;
  	if (!READ_ONCE(u->addr))
  		goto out;	/* No listens on an unbound socket */
@@ -362,7 +326,7 @@ and state the sources of what it sends.
  	if (err)
  		goto out;
  	unix_state_lock(sk);
-@@ -964,7 +968,7 @@ static int unix_setsockopt(struct socket *sock, int level, int optname,
+@@ -964,7 +969,7 @@ static int unix_setsockopt(struct socket *sock, int level, int optname,
  	return 0;
  }
  
@@ -371,7 +335,7 @@ and state the sources of what it sends.
  	.family =	PF_UNIX,
  	.owner =	THIS_MODULE,
  	.release =	unix_release,
-@@ -990,7 +994,7 @@ static const struct proto_ops unix_stream_ops = {
+@@ -990,7 +995,7 @@ static const struct proto_ops unix_stream_ops = {
  	.show_fdinfo =	unix_show_fdinfo,
  };
  
@@ -380,7 +344,7 @@ and state the sources of what it sends.
  	.family =	PF_UNIX,
  	.owner =	THIS_MODULE,
  	.release =	unix_release,
-@@ -1080,7 +1084,7 @@ struct proto unix_stream_proto = {
+@@ -1080,7 +1085,7 @@ struct proto unix_stream_proto = {
  #endif
  };
  
@@ -389,7 +353,7 @@ and state the sources of what it sends.
  {
  	struct unix_sock *u;
  	struct sock *sk;
-@@ -1249,9 +1253,8 @@ fail:
+@@ -1249,9 +1254,8 @@ fail:
  	return ERR_PTR(err);
  }
  
@@ -401,7 +365,7 @@ and state the sources of what it sends.
  {
  	unsigned int hash = unix_abstract_hash(sunaddr, addr_len, type);
  	struct dentry *dentry;
-@@ -1413,8 +1416,8 @@ out:
+@@ -1413,8 +1417,8 @@ out:
  	return err == -EEXIST ? -EADDRINUSE : err;
  }
  
@@ -412,7 +376,7 @@ and state the sources of what it sends.
  {
  	struct unix_sock *u = unix_sk(sk);
  	unsigned int new_hash, old_hash;
-@@ -1651,12 +1654,13 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
+@@ -1651,12 +1655,13 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
  
  	timeo = sock_sndtimeo(sk, flags & O_NONBLOCK);
  
@@ -428,7 +392,7 @@ and state the sources of what it sends.
  	if (IS_ERR(newsk)) {
  		err = PTR_ERR(newsk);
  		goto out;
-@@ -1671,7 +1675,8 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
+@@ -1671,7 +1676,8 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
  
  restart:
  	/*  Find listening sock. */
@@ -438,7 +402,7 @@ and state the sources of what it sends.
  	if (IS_ERR(other)) {
  		err = PTR_ERR(other);
  		goto out_free_skb;
-@@ -1692,7 +1697,8 @@ restart:
+@@ -1692,7 +1698,8 @@ restart:
  		goto out_unlock;
  	}
  
@@ -448,7 +412,7 @@ and state the sources of what it sends.
  		if (!timeo) {
  			err = -EAGAIN;
  			goto out_unlock;
-@@ -1725,7 +1731,7 @@ restart:
+@@ -1725,7 +1732,7 @@ restart:
  		goto out_unlock;
  	}
  
@@ -457,7 +421,7 @@ and state the sources of what it sends.
  	if (err) {
  		unix_state_unlock(sk);
  		goto out_unlock;
-@@ -1766,14 +1772,17 @@ restart:
+@@ -1766,14 +1773,17 @@ restart:
  		path_get(&otheru->path);
  		newu->path = otheru->path;
  	}
@@ -479,7 +443,7 @@ and state the sources of what it sends.
  	sock_hold(newsk);
  
  	smp_mb__after_atomic();	/* sock_hold() does an atomic_inc() */
-@@ -2405,7 +2414,7 @@ static int unix_stream_sendmsg(struct socket *sock, struct msghdr *msg,
+@@ -2405,7 +2415,7 @@ static int unix_stream_sendmsg(struct socket *sock, struct msghdr *msg,
  		goto out_err;
  	}
  
@@ -488,7 +452,7 @@ and state the sources of what it sends.
  	if (!other) {
  		err = -ENOTCONN;
  		goto out_err;
-@@ -2611,7 +2620,7 @@ int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size,
+@@ -2611,7 +2621,7 @@ int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size,
  						EPOLLWRBAND);
  
  	if (msg->msg_name) {
@@ -497,38 +461,9 @@ and state the sources of what it sends.
  
  		BPF_CGROUP_RUN_PROG_UNIX_RECVMSG_LOCK(sk,
  						      msg->msg_name,
---- a/net/unix/af_unix.h
-+++ b/net/unix/af_unix.h
-@@ -19,10 +19,26 @@ struct unix_skb_parms {
- 	u32			secid;		/* Security ID		*/
- #endif
- 	u32			consumed;
-+	u64			inet_from;
- } __randomize_layout;
- 
- #define UNIXCB(skb)	(*(struct unix_skb_parms *)&((skb)->cb))
- 
-+unsigned int unix_inet_hash(const struct sockaddr_un *sunaddr, int addr_len);
-+struct sock *unix_inet_embryo(struct sock *sk, struct sockaddr_un *sunaddr, int addr_len);
-+struct sock *unix_inet_find(struct sock *sk, struct sock *newsk, struct sockaddr_un *sunaddr);
-+int unix_inet_connected(struct sock *sk, const struct sock *other, const struct sockaddr_un *sun);
-+bool unix_inet_held(const struct sock *listener, long timeo);
-+void unix_inet_unpeer(struct sock *sk, struct sock *peer);
-+void unix_inet_from(struct msghdr *msg, const struct sk_buff *skb);
-+
-+extern const struct proto_ops unix_stream_ops, unix_dgram_ops;
-+struct sock *unix_create1(struct net *net, struct socket *sock, int kern, int type);
-+struct unix_address *unix_create_addr(struct sockaddr_un *sunaddr, int addr_len);
-+int unix_bind_abstract(struct sock *sk, struct sockaddr_un *sunaddr, int addr_len);
-+struct sock *unix_find_abstract(struct net *net, struct sockaddr_un *sunaddr,
-+				int addr_len, int type);
-+
- /* GC for SCM_RIGHTS */
- void unix_add_edges(struct scm_fp_list *fpl, struct unix_sock *receiver);
- void unix_del_edges(struct scm_fp_list *fpl);
 --- /dev/null
 +++ b/net/unix/inet.c
-@@ -0,0 +1,889 @@
+@@ -0,0 +1,911 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* AF_INET sockets served by af_unix on a kernel without an IP stack. */
 +
@@ -544,11 +479,14 @@ and state the sources of what it sends.
 +#include <linux/xarray.h>
 +#include <net/af_unix.h>
 +#include <net/net_namespace.h>
++#include <net/netns/generic.h>
 +#include <net/sock.h>
 +#include <net/tcp_states.h>
++#include <net/unix_inet.h>
 +#include <uapi/linux/tcp.h>
 +
 +#include "af_unix.h"
++#include "inet.h"
 +
 +#define UNIX_INET_PORT_MIN	32768
 +#define UNIX_INET_PORT_MAX	60999
@@ -561,6 +499,8 @@ and state the sources of what it sends.
 +#define UNIX_INET_PREFIXLEN	16
 +/* A listener holds connects past its backlog, as many again as TCP's request queue. */
 +#define UNIX_INET_HELD		2
++#define UNIX_INET_FROM(skb)	(*(u64 *)&(skb)->cb[sizeof(struct unix_skb_parms)])
++static_assert(sizeof(struct unix_skb_parms) + sizeof(u64) <= sizeof_field(struct sk_buff, cb));
 +
 +struct unix_inet_hdr {
 +	__be32	addr;
@@ -581,6 +521,23 @@ and state the sources of what it sends.
 +static siphash_aligned_key_t unix_inet_key __ro_after_init;
 +static struct proto_ops unix_inet_stream_ops __ro_after_init;
 +static struct proto_ops unix_inet_dgram_ops __ro_after_init;
++static unsigned int unix_inet_net_id __read_mostly;
++
++struct unix_inet_net {
++	__be32			address;
++	unsigned int		networks;
++	struct ctl_table_header	*ctl;
++};
++
++static struct unix_inet_net *unix_inet_net(const struct net *net)
++{
++	return net_generic(net, unix_inet_net_id);
++}
++
++__be32 netns_ipv4_address(const struct net *net)
++{
++	return READ_ONCE(unix_inet_net(net)->address);
++}
 +
 +static u64 unix_inet_pack(__be32 addr, __be16 port)
 +{
@@ -654,12 +611,12 @@ and state the sources of what it sends.
 +	if (!own)
 +		return ERR_PTR(-ENETUNREACH);
 +
-+	/* The exit method removes an entry; the namespace is freed an RCU grace period later. */
++	/* pre_exit removes an entry a grace period before the namespace's storage is freed. */
 +	rcu_read_lock();
 +	peer = xa_load(&unix_inet_hosts, be32_to_cpu(dst));
 +	/* The initial namespace reaches every other and is no namespace's peer. */
 +	if (peer && !net_eq(peer, &init_net) && (net_eq(net, &init_net) ||
-+	    (READ_ONCE(net->unx.inet_networks) & READ_ONCE(peer->unx.inet_networks))))
++	    (READ_ONCE(unix_inet_net(net)->networks) & READ_ONCE(unix_inet_net(peer)->networks))))
 +		reached = maybe_get_net(peer);
 +	rcu_read_unlock();
 +	*relay = !reached;
@@ -688,9 +645,8 @@ and state the sources of what it sends.
 +}
 +
 +/* A connecting stream's name has no type, so no lookup finds it; the relay's has no port. */
-+static int unix_inet_bind_port(struct sock *sk, int type, __be32 addr, __be16 port)
++static int unix_inet_bind_port(struct sock *sk, int type, bool relay, __be32 addr, __be16 port)
 +{
-+	bool relay = READ_ONCE(unix_sk(sk)->inet_transparent);
 +	u32 range = UNIX_INET_PORT_MAX - UNIX_INET_PORT_MIN + 1;
 +	u32 first = get_random_u32_below(range), i;
 +	struct unix_inet_name name;
@@ -711,7 +667,8 @@ and state the sources of what it sends.
 +
 +static int unix_inet_autobind(struct sock *sk)
 +{
-+	int err = READ_ONCE(unix_sk(sk)->addr) ? 0 : unix_inet_bind_port(sk, sk->sk_type, 0, 0);
++	int err = READ_ONCE(unix_sk(sk)->addr) ? 0 :
++		  unix_inet_bind_port(sk, sk->sk_type, false, 0, 0);
 +
 +	return err == -EINVAL ? 0 : err;
 +}
@@ -734,7 +691,8 @@ and state the sources of what it sends.
 +	/* A name is set once: route for the name the socket has once it surely has one. */
 +	unix_inet_end(sk, &bound, &port);
 +	if (!port) {
-+		err = unix_inet_bind_port(sk, 0, unix_inet_source(sock_net(sk), to->end.addr), 0);
++		err = unix_inet_bind_port(sk, 0, false,
++					  unix_inet_source(sock_net(sk), to->end.addr), 0);
 +		if (err && err != -EINVAL)
 +			return ERR_PTR(err);
 +		unix_inet_end(sk, &bound, &port);
@@ -751,7 +709,9 @@ and state the sources of what it sends.
 +	}
 +	mem_cgroup_sk_free(newsk);
 +	newsk->sk_memcg = NULL;
-+	unix_sk(newsk)->inet_peer = unix_inet_pack(src, port);
++	/* The peer's end, in sock_common's destination fields, which af_unix never uses. */
++	newsk->sk_daddr = src;
++	newsk->sk_dport = port;
 +	addr->name->sun_family = AF_INET;
 +	smp_store_release(&unix_sk(newsk)->addr, addr);
 +	return newsk;
@@ -785,7 +745,7 @@ and state the sources of what it sends.
 +
 +void unix_inet_from(struct msghdr *msg, const struct sk_buff *skb)
 +{
-+	msg->msg_namelen = unix_inet_sockaddr(msg->msg_name, UNIXCB(skb).inet_from);
++	msg->msg_namelen = unix_inet_sockaddr(msg->msg_name, UNIX_INET_FROM(skb));
 +}
 +
 +static int unix_inet_dst(struct sockaddr_unsized *uaddr, int len, __be32 *addr, __be16 *port)
@@ -799,36 +759,43 @@ and state the sources of what it sends.
 +	return 0;
 +}
 +
++/* A relay binds another's address at port 0, as a capable caller in the initial namespace. */
++static bool unix_inet_may_relay(const struct sock *sk)
++{
++	return net_eq(sock_net(sk), &init_net) && net_eq(current->nsproxy->net_ns, &init_net) &&
++	       (capable(CAP_NET_ADMIN) || capable(CAP_NET_RAW));
++}
++
 +static int unix_inet_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int len)
 +{
 +	__be32 addr;
 +	__be16 port;
 +	int err = unix_inet_dst(uaddr, len, &addr, &port);
++	bool relay;
 +
 +	if (err)
 +		return err;
 +	addr = ((const struct sockaddr_in *)uaddr)->sin_addr.s_addr;
-+	if (addr && !ipv4_is_loopback(addr) && addr != netns_ipv4_address(sock_net(sock->sk)) &&
-+	    !READ_ONCE(unix_sk(sock->sk)->inet_transparent))
++	relay = addr && !ipv4_is_loopback(addr) && addr != netns_ipv4_address(sock_net(sock->sk));
++	if (relay && (port || !unix_inet_may_relay(sock->sk)))
 +		return -EADDRNOTAVAIL;
-+	return unix_inet_bind_port(sock->sk, sock->type, addr, port);
++	return unix_inet_bind_port(sock->sk, sock->type, relay, addr, port);
 +}
 +
 +/* A stream knows its peer's end from its connect on, and keeps it after the peer closes. */
 +static int unix_inet_getname(struct socket *sock, struct sockaddr *uaddr, int peer)
 +{
 +	struct sock *sk = sock->sk;
-+	u64 to = sk->sk_type == SOCK_STREAM && READ_ONCE(sk->sk_state) != TCP_ESTABLISHED ?
-+		 0 : READ_ONCE(unix_sk(sk)->inet_peer);
-+	__be32 addr;
-+	__be16 port;
++	bool known = sk->sk_type != SOCK_STREAM || READ_ONCE(sk->sk_state) == TCP_ESTABLISHED;
++	__be32 daddr = known ? READ_ONCE(sk->sk_daddr) : 0, addr;
++	__be16 dport = READ_ONCE(sk->sk_dport), port;
 +
 +	unix_inet_end(sk, &addr, &port);
-+	if (peer && !(u16)to)
++	if (peer && !(daddr && dport))
 +		return -ENOTCONN;
-+	if (!addr && to)
-+		addr = unix_inet_source(sock_net(sk), cpu_to_be32((u32)(to >> 16)));
-+	return unix_inet_sockaddr(uaddr, peer ? to : unix_inet_pack(addr, port));
++	if (!addr && daddr)
++		addr = unix_inet_source(sock_net(sk), daddr);
++	return unix_inet_sockaddr(uaddr, unix_inet_pack(peer ? daddr : addr, peer ? dport : port));
 +}
 +
 +static int unix_inet_listen(struct socket *sock, int backlog)
@@ -950,7 +917,8 @@ and state the sources of what it sends.
 +{
 +	const struct unix_inet_name *to = (const struct unix_inet_name *)sun;
 +
-+	WRITE_ONCE(unix_sk(sk)->inet_peer, unix_inet_pack(to->end.addr, to->end.port));
++	WRITE_ONCE(sk->sk_daddr, to->end.addr);
++	WRITE_ONCE(sk->sk_dport, to->end.port);
 +	return unix_inet_relayed(other) || skb_queue_len_lockless(&other->sk_receive_queue) >
 +	       READ_ONCE(other->sk_max_ack_backlog) ? TCP_SYN_SENT : TCP_ESTABLISHED;
 +}
@@ -1058,11 +1026,10 @@ and state the sources of what it sends.
 +				   int len, int flags)
 +{
 +	struct sock *sk = sock->sk;
-+	__be32 addr, bound, src;
-+	__be16 port, sport;
++	__be32 addr = 0, bound, src;
++	__be16 port = 0, sport;
 +	struct net *net;
 +	bool relay;
-+	u64 to = 0;
 +	int err;
 +
 +	if (len < offsetofend(struct sockaddr_unsized, sa_family) ||
@@ -1075,29 +1042,26 @@ and state the sources of what it sends.
 +		if (IS_ERR(net))
 +			return PTR_ERR(net);
 +		put_net(net);
-+		to = unix_inet_pack(addr, port);
 +	}
 +	/* Senders read it under this lock: a datagram meets the filter in force when queued. */
 +	unix_state_lock(sk);
-+	WRITE_ONCE(unix_sk(sk)->inet_peer, to);
++	WRITE_ONCE(sk->sk_daddr, addr);
++	WRITE_ONCE(sk->sk_dport, port);
 +	unix_state_unlock(sk);
 +	return 0;
 +}
 +
 +static void unix_inet_deliver(struct sock *other, struct sk_buff *skb, u64 from)
 +{
-+	u64 peer;
-+
 +	skb_orphan(skb);
 +	if (sk_filter(other, skb)) {
 +		kfree_skb(skb);
 +		return;
 +	}
-+	UNIXCB(skb).inet_from = from;
++	UNIX_INET_FROM(skb) = from;
 +	unix_state_lock(other);
-+	peer = READ_ONCE(unix_sk(other)->inet_peer);
 +	if (!sock_flag(other, SOCK_DEAD) && !(other->sk_shutdown & RCV_SHUTDOWN) &&
-+	    (!peer || peer == from) &&
++	    (!other->sk_daddr || unix_inet_pack(other->sk_daddr, other->sk_dport) == from) &&
 +	    atomic_read(&other->sk_rmem_alloc) < READ_ONCE(other->sk_rcvbuf)) {
 +		skb_set_owner_r(skb, other);
 +		skb_queue_tail(&other->sk_receive_queue, skb);
@@ -1121,7 +1085,7 @@ and state the sources of what it sends.
 +	int err, hlen = 0;
 +	struct net *net;
 +	bool relay_sent, relay;
-+	u64 from, to;
++	u64 from;
 +
 +	if (msg->msg_flags & (MSG_OOB | MSG_MORE))
 +		return -EOPNOTSUPP;
@@ -1131,10 +1095,9 @@ and state the sources of what it sends.
 +	if (msg->msg_name) {
 +		err = unix_inet_dst(msg->msg_name, msg->msg_namelen, &addr, &port);
 +	} else {
-+		to = READ_ONCE(unix_sk(sk)->inet_peer);
-+		addr = cpu_to_be32((u32)(to >> 16));
-+		port = cpu_to_be16((u16)to);
-+		err = to ? 0 : -EDESTADDRREQ;
++		addr = READ_ONCE(sk->sk_daddr);
++		port = READ_ONCE(sk->sk_dport);
++		err = addr ? 0 : -EDESTADDRREQ;
 +	}
 +	err = err ?: !port && msg->msg_name ? -EINVAL : unix_inet_autobind(sk);
 +	if (err)
@@ -1227,17 +1190,9 @@ and state the sources of what it sends.
 +	if (level == SOL_SOCKET)
 +		return unix_inet_refused(optname) ? -EOPNOTSUPP :
 +			sock_setsockopt(sock, level, optname, optval, optlen);
-+	if (level == SOL_IP && optname == IP_TRANSPARENT) {
-+		if (!net_eq(sock_net(sk), &init_net) ||
-+		    !net_eq(current->nsproxy->net_ns, &init_net) ||
-+		    !(capable(CAP_NET_ADMIN) || capable(CAP_NET_RAW)))
-+			return -EPERM;
-+		err = copy_safe_from_sockptr(&val, sizeof(val), optval, optlen);
-+		if (err)
-+			return err;
-+		WRITE_ONCE(unix_sk(sk)->inet_transparent, val);
-+		return 0;
-+	}
++	if (level == SOL_IP && optname == IP_TRANSPARENT)
++		return unix_inet_may_relay(sk) ?
++		       copy_safe_from_sockptr(&val, sizeof(val), optval, optlen) : -EPERM;
 +	return optname >= 0 && optname < BITS_PER_LONG_LONG && (set & BIT_ULL(optname)) ?
 +	       0 : -ENOPROTOOPT;
 +}
@@ -1284,7 +1239,7 @@ and state the sources of what it sends.
 +/* A write takes the address from any namespace that had it. */
 +static int unix_inet_set_address(struct net *net, __be32 addr)
 +{
-+	__be32 old = net->unx.inet_address;
++	__be32 old = unix_inet_net(net)->address;
 +	struct net *had;
 +	int err = 0;
 +
@@ -1297,18 +1252,18 @@ and state the sources of what it sends.
 +		if (err)
 +			return err;
 +		if (had)
-+			WRITE_ONCE(had->unx.inet_address, 0);
++			WRITE_ONCE(unix_inet_net(had)->address, 0);
 +	}
 +	if (old)
 +		xa_erase(&unix_inet_hosts, be32_to_cpu(old));
-+	WRITE_ONCE(net->unx.inet_address, addr);
++	WRITE_ONCE(unix_inet_net(net)->address, addr);
 +	return 0;
 +}
 +
 +static int unix_inet_address_sysctl(const struct ctl_table *table, int write,
 +				    void *buffer, size_t *lenp, loff_t *ppos)
 +{
-+	struct net *net = container_of(table->data, struct net, unx.inet_address);
++	struct net *net = table->extra1;
 +	char text[INET_ADDRSTRLEN];
 +	struct ctl_table tmp = { .data = text, .maxlen = sizeof(text) };
 +	__be32 addr = netns_ipv4_address(net);
@@ -1353,16 +1308,16 @@ and state the sources of what it sends.
 +
 +static int __net_init unix_inet_net_init(struct net *net)
 +{
++	struct unix_inet_net *un = unix_inet_net(net);
 +	struct ctl_table *table;
 +
 +	table = kmemdup(unix_inet_table, sizeof(unix_inet_table), GFP_KERNEL);
 +	if (!table)
 +		return -ENOMEM;
-+	table[0].data = &net->unx.inet_address;
-+	table[1].data = &net->unx.inet_networks;
-+	net->unx.inet_ctl = register_net_sysctl_sz(net, "net/unix", table,
-+						   ARRAY_SIZE(unix_inet_table));
-+	if (!net->unx.inet_ctl) {
++	table[0].extra1 = net;
++	table[1].data = &un->networks;
++	un->ctl = register_net_sysctl_sz(net, "net/unix", table, ARRAY_SIZE(unix_inet_table));
++	if (!un->ctl) {
 +		kfree(table);
 +		return -ENOMEM;
 +	}
@@ -1370,11 +1325,11 @@ and state the sources of what it sends.
 +}
 +
 +/* No write can give the namespace an address again once its table is gone. */
-+static void __net_exit unix_inet_net_exit(struct net *net)
++static void __net_exit unix_inet_net_pre_exit(struct net *net)
 +{
-+	const struct ctl_table *table = net->unx.inet_ctl->ctl_table_arg;
++	const struct ctl_table *table = unix_inet_net(net)->ctl->ctl_table_arg;
 +
-+	unregister_net_sysctl_table(net->unx.inet_ctl);
++	unregister_net_sysctl_table(unix_inet_net(net)->ctl);
 +	kfree(table);
 +	mutex_lock(&unix_inet_lock);
 +	unix_inet_set_address(net, 0);
@@ -1383,7 +1338,9 @@ and state the sources of what it sends.
 +
 +static struct pernet_operations unix_inet_net_ops = {
 +	.init = unix_inet_net_init,
-+	.exit = unix_inet_net_exit,
++	.pre_exit = unix_inet_net_pre_exit,
++	.id = &unix_inet_net_id,
++	.size = sizeof(struct unix_inet_net),
 +};
 +
 +static void __init unix_inet_ops(struct proto_ops *ops, const struct proto_ops *unix_ops)
@@ -1418,3 +1375,31 @@ and state the sources of what it sends.
 +	return err ?: sock_register(&unix_inet_family);
 +}
 +fs_initcall(unix_inet_init);
+--- /dev/null
++++ b/net/unix/inet.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UNIX_INET_H
++#define __UNIX_INET_H
++/* An AF_INET socket that af_unix serves; its sk_family and sk_protocol stay af_unix's. */
++static inline bool unix_inet_sk(const struct sock *sk)
++{
++	return !IS_ENABLED(CONFIG_INET) && sk->sk_family == AF_UNIX && sk->sk_socket &&
++	       READ_ONCE(sk->sk_socket->ops)->family == PF_INET;
++}
++
++unsigned int unix_inet_hash(const struct sockaddr_un *sunaddr, int addr_len);
++struct sock *unix_inet_embryo(struct sock *sk, struct sockaddr_un *sunaddr, int addr_len);
++struct sock *unix_inet_find(struct sock *sk, struct sock *newsk, struct sockaddr_un *sunaddr);
++int unix_inet_connected(struct sock *sk, const struct sock *other, const struct sockaddr_un *sun);
++bool unix_inet_held(const struct sock *listener, long timeo);
++void unix_inet_unpeer(struct sock *sk, struct sock *peer);
++void unix_inet_from(struct msghdr *msg, const struct sk_buff *skb);
++
++extern const struct proto_ops unix_stream_ops, unix_dgram_ops;
++struct sock *unix_create1(struct net *net, struct socket *sock, int kern, int type);
++struct unix_address *unix_create_addr(struct sockaddr_un *sunaddr, int addr_len);
++int unix_bind_abstract(struct sock *sk, struct sockaddr_un *sunaddr, int addr_len);
++struct sock *unix_find_abstract(struct net *net, struct sockaddr_un *sunaddr,
++				int addr_len, int type);
++#endif

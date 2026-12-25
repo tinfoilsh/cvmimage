@@ -92,12 +92,15 @@ The response is plain `ok`, `rejected`, or `failed`.
 Admin containers use declared `networks` and `ports` like ordinary
 workloads. An
 `egress: open` network provides Internet access; published ports
-are reachable only through the shim's authenticated, attested CONNECT tunnel.
-The one exception is direct SSH: publishing guest port 22 and setting
-`cvm-network.inbound-ports: [22]` has `tinfoil-egress` take that port from the
-host and pass it to the container. This works for ordinary containers too,
-without changing their user or privileges or needing a network. For example,
-`ports: ["22:2223"]` exposes a non-root SSH server on container port 2223.
+are reachable through the shim's authenticated, attested CONNECT tunnel.
+A published TCP port that `cvm-network.inbound-ports` also lists is reachable
+without it: `tinfoil-egress` takes that port from the host and passes it to
+the container, with no authentication of its own, so whatever listens there
+must do its own. Direct SSH is the usual case: publishing guest port 22 and
+setting `cvm-network.inbound-ports: [22]`. This works for ordinary containers
+too, without changing their user or privileges or needing a network. For
+example, `ports: ["22:2223"]` exposes a non-root SSH server on container port
+2223.
 The debug toolbox keeps port 2222 and suppresses this exception. Images may run an inner Docker daemon with its own Unix socket,
 so `docker ps` does not show the SSH wrapper; the kernel has no network
 stack, so its containers have no network of their own: one that shares the
@@ -153,7 +156,9 @@ keys to it, and bind SSH authorization to an owner-controlled source.
 
 The CVM has no network device and its kernel has no TCP/IP stack. Its vsock
 transport is the only path to the host. Only `tinfoil-egress`, the relay, connects to the host
-over it, and the only other vsock socket is the shim's listener for port 443,
+over it; it also listens there for what the host forwards to port 80, which a
+certificate challenge answers, and to each port in `cvm-network.inbound-ports`.
+The only other vsock socket is the shim's listener for port 443,
 which PID 1 opens and hands over: Docker's own seccomp
 profile and the policy of `containerd` and `dockerd` refuse `AF_VSOCK`, and
 every network namespace created after boot has no vsock transport

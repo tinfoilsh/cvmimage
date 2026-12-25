@@ -226,13 +226,12 @@ func TestBuildContainerCreateSpec_JoinsItsLink(t *testing.T) {
 		name      string
 		container string
 		networks  []string
-		bits      string
 		relay     string
 	}{
-		{"shim upstream only", "model", nil, "0", "0"},
-		{"closed network", "worker", []string{"ipc"}, "1", "0"},
-		{"open network", "worker", []string{"web"}, "2", "1"},
-		{"both networks", "worker", []string{"ipc", "web"}, "3", "1"},
+		{"shim upstream only", "model", nil, "0"},
+		{"closed network", "worker", []string{"ipc"}, "0"},
+		{"open network", "worker", []string{"web"}, "1"},
+		{"both networks", "worker", []string{"ipc", "web"}, "1"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -242,7 +241,7 @@ func TestBuildContainerCreateSpec_JoinsItsLink(t *testing.T) {
 			if err != nil {
 				t.Fatalf("buildContainerCreateSpec: %v", err)
 			}
-			want := map[string]string{containernet.AddressSysctl: "172.16.0.2", containernet.NetworksSysctl: test.bits}
+			want := map[string]string{containernet.AddressSysctl: "172.16.0.2"}
 			if host.NetworkMode != networkNone || !maps.Equal(host.Sysctls, want) {
 				t.Fatalf("NetworkMode = %q, Sysctls = %v, want %v", host.NetworkMode, host.Sysctls, want)
 			}

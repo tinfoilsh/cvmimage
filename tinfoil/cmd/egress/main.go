@@ -3,10 +3,13 @@ package main
 
 import (
 	"context"
+	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"tinfoil/internal/boot"
@@ -16,6 +19,8 @@ const egressDirMode = 0o700
 
 type relay struct {
 	authority *authority
+	// peers are the containers by address.
+	peers map[netip.Addr]*namespace
 }
 
 func init() {
@@ -23,7 +28,13 @@ func init() {
 }
 
 func main() {
-	if err := run(); err != nil {
+	command := run
+	if len(os.Args) > 1 && os.Args[1] == hookCommand {
+		command = hook
+	} else if len(os.Args) > 1 && os.Args[1] == helperCommand {
+		command = helper
+	}
+	if err := command(); err != nil {
 		log.Printf("tinfoil-egress: %v", err)
 		os.Exit(1)
 	}
@@ -36,7 +47,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	r := &relay{}
+	r := &relay{peers: map[netip.Addr]*namespace{}}
 	if len(loaded.authenticated) > 0 {
 		if r.authority, err = newAuthority(loaded.authenticated); err != nil {
 			return err
@@ -56,8 +67,30 @@ func run() error {
 	defer pulls.Close()
 	go serveConnect(pulls, pullEndpoint)
 	for _, n := range loaded.namespaces {
-		if err := n.serve(ctx, r); err != nil {
+		if !n.cvm {
+			r.peers[n.link.Address] = n
+		} else if err := n.serve(r, nil); err != nil {
 			return err
+		}
+	}
+	arrivals, err := listenUnix("unix", boot.EgressNamespaceSocket)
+	if err != nil {
+		return err
+	}
+	defer arrivals.Close()
+	go accept(arrivals, func(conn net.Conn) {
+		var address [net.IPv4len]byte
+		_, err := io.ReadFull(conn, address[:])
+		conn.Close()
+		if err == nil {
+			r.attach(netip.AddrFrom4(address))
+		}
+	})
+	// A helper that found no relay listening is found here.
+	helpers, _ := os.ReadDir(boot.EgressNamespaceDir)
+	for _, entry := range helpers {
+		if address, err := netip.ParseAddr(entry.Name()); err == nil {
+			go r.attach(address)
 		}
 	}
 	cvm, err := listenUnix("unix", boot.EgressSocket)
@@ -71,13 +104,28 @@ func run() error {
 		return err
 	}
 	for port, target := range loaded.inboundTCP {
-		if err := serveInboundStreams(uint32(port), func() (net.Conn, error) { return dialContainer(target) }); err != nil {
+		if err := serveInboundStreams(uint32(port), func() (net.Conn, error) { return r.dialContainer(target) }); err != nil {
 			return err
 		}
 	}
 	log.Printf("relaying %d container namespaces and %d inbound TCP ports", len(loaded.namespaces), len(loaded.inboundTCP))
 	<-ctx.Done()
 	return nil
+}
+
+// attach serves the namespace of the container at address through the helper that listens for the relay there.
+func (r *relay) attach(address netip.Addr) {
+	n := r.peers[address]
+	if n == nil {
+		return
+	}
+	helper, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: filepath.Join(boot.EgressNamespaceDir, address.String()), Net: "unix"})
+	if err == nil {
+		err = n.serve(r, helper)
+	}
+	if err != nil {
+		log.Printf("%s: %v", n.name, err)
+	}
 }
 
 func listenUnix(network, path string) (net.Listener, error) {

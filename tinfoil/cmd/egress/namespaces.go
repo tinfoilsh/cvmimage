@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
@@ -13,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/mdlayher/socket"
@@ -34,17 +35,28 @@ const (
 )
 
 type namespace struct {
-	name    string
-	link    runtimeconfig.Link
+	name string
+	link runtimeconfig.Link
+	// cvm marks the CVM's own namespace, which reaches every container.
+	cvm     bool
 	allowed map[string]runtimeconfig.Allowed
 	// sessions are this container's alone, so another container's cannot end them.
 	sessions *sessionTable
+
+	mu sync.Mutex
+	// helper hands the relay sockets in the namespace of the container that runs now. The CVM's own namespace needs none.
+	helper *net.UnixConn
+	// streams and datagrams are that namespace's gateways, nil until the relay has bound them.
+	streams   *net.UnixListener
+	datagrams *net.UnixConn
+	// flows are the datagram sockets the relay holds in the namespace, each at the address it speaks for.
+	flows map[netip.AddrPort]*net.UnixConn
 }
 
 // session names one container UDP socket's exchange with one destination.
 type session struct {
 	container netip.AddrPort
-	remote    [containernet.DatagramHeader]byte
+	remote    netip.AddrPort
 }
 
 // hostChannel is a session's way to the host. Until conn is open, datagrams for it wait in order.
@@ -93,49 +105,84 @@ func (t *sessionTable) remove(key session, channel *hostChannel) {
 	}
 }
 
-// transparent makes a socket the relay's: the kernel sends it what containers address outside the CVM, and takes its word for where a datagram is from.
-func transparent(_, _ string, conn syscall.RawConn) error {
-	var err error
-	if controlErr := conn.Control(func(fd uintptr) {
-		err = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1)
-	}); controlErr != nil {
-		return controlErr
-	}
-	return err
-}
-
-// serve relays what n's container sends outside the CVM, at the container's address, where the kernel sends it. A socket of its own keeps another container's datagrams from crowding its queue.
-func (n *namespace) serve(ctx context.Context, r *relay) error {
-	config := net.ListenConfig{Control: transparent}
-	address := net.JoinHostPort(n.link.Address.String(), "0")
-	streams, err := config.Listen(ctx, "tcp4", address)
+// serve relays what leaves the namespace helper stands in, which comes to the gateways the relay binds there, until the container starts again and brings another.
+func (n *namespace) serve(r *relay, helper *net.UnixConn) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.release()
+	n.helper = helper
+	stream, err := n.gateway(unix.SOCK_STREAM)
 	if err != nil {
 		return err
 	}
-	datagrams, err := config.ListenPacket(ctx, "udp4", address)
+	defer stream.Close()
+	datagram, err := n.gateway(unix.SOCK_DGRAM)
 	if err != nil {
 		return err
+	}
+	defer datagram.Close()
+	streams, err := net.FileListener(stream)
+	if err != nil {
+		return err
+	}
+	datagrams, err := net.FilePacketConn(datagram)
+	if err != nil {
+		streams.Close()
+		return err
+	}
+	n.streams, n.datagrams, n.flows = streams.(*net.UnixListener), datagrams.(*net.UnixConn), map[netip.AddrPort]*net.UnixConn{}
+	if helper != nil {
+		helper.Write([]byte{gatewaysBound})
 	}
 	log.Printf("%s: relaying %s egress", n.name, n.link.Egress)
-	go accept(streams, func(conn net.Conn) {
-		if addrPort(conn.RemoteAddr()).Addr() == n.link.Address {
-			n.stream(r, conn.(*net.TCPConn))
-		} else {
-			refuse(conn, unix.ENETUNREACH)
-		}
-	})
-	go n.serveDatagrams(datagrams.(*net.UDPConn))
+	go n.serveDatagrams(r, n.datagrams)
+	go accept(streams, func(conn net.Conn) { n.stream(r, conn.(*net.UnixConn)) })
 	return nil
 }
 
-func addrPort(address net.Addr) netip.AddrPort {
-	full := address.(*net.TCPAddr).AddrPort()
-	return netip.AddrPortFrom(full.Addr().Unmap(), full.Port())
+// release gives up the namespace the relay served. The caller holds n.mu.
+func (n *namespace) release() {
+	if n.helper != nil {
+		n.helper.Close()
+	}
+	if n.streams != nil {
+		n.streams.Close()
+		n.datagrams.Close()
+	}
+	for _, flow := range n.flows {
+		flow.Close()
+	}
+	n.helper, n.streams, n.datagrams, n.flows = nil, nil, nil, nil
 }
 
-// stream relays one TCP stream to the address its container connected to, which the kernel gives as the stream's own. The container's connect succeeds only once that is reached.
-func (n *namespace) stream(r *relay, conn *net.TCPConn) {
-	destination := addrPort(conn.LocalAddr())
+func endpoint(header []byte) netip.AddrPort {
+	return netip.AddrPortFrom(netip.AddrFrom4([net.IPv4len]byte(header)), binary.BigEndian.Uint16(header[net.IPv4len:]))
+}
+
+// stream relays one TCP stream to the address its socket connected to, which the kernel sends ahead of it. The connect succeeds only once that is reached. The gateway says whose the stream is; the kernel says only its port.
+func (n *namespace) stream(r *relay, conn *net.UnixConn) {
+	header := make([]byte, containernet.DatagramHeader)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		conn.Close()
+		return
+	}
+	destination := endpoint(header)
+	if peer := r.peers[destination.Addr()]; peer != nil {
+		if !n.cvm && n.link.Networks&peer.link.Networks == 0 {
+			refuse(conn, unix.ENETUNREACH)
+			return
+		}
+		upstream, err := peer.open(netip.AddrPortFrom(n.link.Address, port(conn.RemoteAddr())), destination)
+		if err != nil {
+			reason := unix.ECONNREFUSED
+			errors.As(err, &reason)
+			refuse(conn, reason)
+			return
+		}
+		conn.Write([]byte{containernet.StreamConnected})
+		containernet.Splice(conn, upstream)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
 	defer cancel()
 	var target, intercepted string
@@ -210,44 +257,103 @@ func (r *relay) intercept(ctx context.Context, name string, conn, raw net.Conn, 
 	containernet.Splice(server, upstream)
 }
 
-// serveDatagrams relays the container's UDP sockets. Each datagram comes behind the address it is for, and each destination a socket may reach gets a host channel of its own.
-func (n *namespace) serveDatagrams(containers *net.UDPConn) {
+// serveDatagrams takes the first datagram a UDP socket sends to an address, which comes to the gateway behind that address; the rest come to the socket the relay then holds there.
+func (n *namespace) serveDatagrams(r *relay, gateway *net.UnixConn) {
 	message := make([]byte, containernet.DatagramHeader+containernet.MaxDatagram)
 	for {
-		size, from, err := containers.ReadFromUDPAddrPort(message)
+		size, from, err := gateway.ReadFromUnix(message)
 		if err != nil {
-			log.Printf("%s: datagrams: %v", n.name, err)
 			return
 		}
-		if from.Addr().Unmap() != n.link.Address || size < containernet.DatagramHeader {
-			continue
+		if size >= containernet.DatagramHeader {
+			n.route(r, port(from), endpoint(message), message[containernet.DatagramHeader:size])
 		}
-		key := session{container: from, remote: [containernet.DatagramHeader]byte(message)}
-		destination := netip.AddrPortFrom(netip.AddrFrom4([net.IPv4len]byte(key.remote[:])), binary.BigEndian.Uint16(key.remote[net.IPv4len:]))
-		target, allowed := n.datagramTarget(destination)
-		if !allowed {
-			continue
-		}
-		channel, opening := n.sessions.use(key)
-		channel.send(message[containernet.DatagramHeader:size])
-		if opening == nil {
-			continue
-		}
-		// The host is asked for the channel aside, so no other socket's datagrams wait for it.
-		go func() {
-			defer n.sessions.remove(key, channel)
-			defer channel.end()
-			dialing, cancel := context.WithTimeout(opening, hostDialTimeout)
-			host, err := dialDatagrams(dialing, target)
-			cancel()
-			if err != nil {
-				return
-			}
-			defer context.AfterFunc(opening, func() { host.Close() })()
-			channel.open(host)
-			copyReplies(containers, host, key)
-		}()
 	}
+}
+
+// route relays what the socket at port of n's address sent to destination: to a container that shares a network, or to the host over a channel of its own.
+func (n *namespace) route(r *relay, port uint16, destination netip.AddrPort, payload []byte) {
+	source := netip.AddrPortFrom(n.link.Address, port)
+	if peer := r.peers[destination.Addr()]; peer != nil {
+		if n.cvm || n.link.Networks&peer.link.Networks != 0 {
+			peer.deliver(r, source, destination, payload)
+		}
+		return
+	}
+	target, allowed := n.datagramTarget(destination)
+	if !allowed {
+		return
+	}
+	key := session{container: source, remote: destination}
+	channel, opening := n.sessions.use(key)
+	channel.send(payload)
+	if opening == nil {
+		return
+	}
+	// The host is asked for the channel aside, so no other socket's datagrams wait for it.
+	go func() {
+		defer n.sessions.remove(key, channel)
+		defer channel.end()
+		dialing, cancel := context.WithTimeout(opening, hostDialTimeout)
+		host, err := dialDatagrams(dialing, target)
+		cancel()
+		if err != nil {
+			return
+		}
+		defer context.AfterFunc(opening, func() { host.Close() })()
+		channel.open(host)
+		n.copyReplies(r, host, key)
+	}()
+}
+
+// deliver sends payload to destination in n's namespace from source, where the relay holds a socket for as long as it is used.
+func (n *namespace) deliver(r *relay, source, destination netip.AddrPort, payload []byte) {
+	n.mu.Lock()
+	flow := n.flows[source]
+	if flow == nil && n.datagrams != nil {
+		// A full table gives up one flow, any, so that no sender's many keep the rest out.
+		for at, other := range n.flows {
+			if len(n.flows) < maxDatagramSessions {
+				break
+			}
+			other.Close()
+			delete(n.flows, at)
+		}
+		if fd, err := n.socket(unix.SOCK_DGRAM); err == nil {
+			file := os.NewFile(uintptr(fd), n.name)
+			if unix.Bind(fd, name(source)) == nil {
+				if conn, err := net.FilePacketConn(file); err == nil {
+					flow = conn.(*net.UnixConn)
+					n.flows[source] = flow
+					go n.serveFlow(r, flow, source)
+				}
+			}
+			file.Close()
+		}
+	}
+	n.mu.Unlock()
+	if flow != nil {
+		flow.SetReadDeadline(time.Now().Add(datagramIdle))
+		send(flow, payload, destination)
+	}
+}
+
+// serveFlow relays what n's sockets send to the address a flow is at, until none has for a while.
+func (n *namespace) serveFlow(r *relay, flow *net.UnixConn, at netip.AddrPort) {
+	message := make([]byte, containernet.MaxDatagram)
+	for {
+		size, from, err := flow.ReadFromUnix(message)
+		if err != nil {
+			break
+		}
+		n.route(r, port(from), at, message[:size])
+	}
+	n.mu.Lock()
+	if n.flows[at] == flow {
+		delete(n.flows, at)
+	}
+	n.mu.Unlock()
+	flow.Close()
 }
 
 // send passes a datagram to the host, or keeps it for the channel that is still opening.
@@ -289,16 +395,16 @@ func (n *namespace) datagramTarget(destination netip.AddrPort) (string, bool) {
 	return "", false
 }
 
-// copyReplies returns a session's datagrams to its container socket, each behind the remote address, until the session is idle or ended.
-func copyReplies(containers *net.UDPConn, host *socket.Conn, key session) {
-	message := append(key.remote[:], make([]byte, containernet.MaxDatagram)...)
+// copyReplies returns a session's datagrams to its container socket, from the remote address, until the session is idle or ended.
+func (n *namespace) copyReplies(r *relay, host *socket.Conn, key session) {
+	message := make([]byte, containernet.MaxDatagram)
 	for {
 		host.SetReadDeadline(time.Now().Add(datagramIdle))
-		size, err := host.Read(message[len(key.remote):])
+		size, err := host.Read(message)
 		if err != nil {
 			break
 		}
-		containers.WriteToUDPAddrPort(message[:len(key.remote)+size], key.container)
+		n.deliver(r, key.remote, key.container, message[:size])
 	}
 	host.Close()
 }

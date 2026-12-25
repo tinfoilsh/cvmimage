@@ -58,6 +58,7 @@ var runtimeMounts = []runtimeMount{
 // procfs paths here avoids shipping a configuration-language parser.
 var sysctlPolicy = []sysctlSetting{
 	{path: "net/unix/inet_address", value: containernet.CVMAddress},
+	{path: containernet.DatagramQueueSysctl, value: containernet.DatagramQueue},
 	{path: "fs/protected_hardlinks", value: "1"},
 	{path: "fs/protected_symlinks", value: "1"},
 	{path: "fs/protected_regular", value: "2"},

@@ -2,7 +2,6 @@ package main
 
 import (
 	"cmp"
-	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -10,6 +9,8 @@ import (
 	"net/url"
 	"os"
 	"slices"
+
+	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/boot"
 	"tinfoil/internal/containernet"
@@ -21,6 +22,7 @@ const (
 	httpsPort = "443"
 	// debugPortFormat reads runtimeconfig.ReservedDebugPort, the port the debug toolbox serves SSH on in its container.
 	debugPortFormat = "%d/tcp"
+	cvmName         = "cvm"
 )
 
 // fixedHosts are the endpoints the CVM's own services reach besides those its measured config names.
@@ -101,12 +103,13 @@ type policy struct {
 	authenticated []string
 }
 
-// dialContainer connects to a port a container listens on.
-func dialContainer(target netip.AddrPort) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
-	defer cancel()
-	var dialer net.Dialer
-	return dialer.DialContext(ctx, "tcp4", target.String())
+// dialContainer connects to a port a container listens on, from the CVM's address.
+func (r *relay) dialContainer(target netip.AddrPort) (net.Conn, error) {
+	peer := r.peers[target.Addr()]
+	if peer == nil {
+		return nil, unix.EHOSTUNREACH
+	}
+	return peer.open(netip.AddrPortFrom(netip.MustParseAddr(containernet.CVMAddress), 0), target)
 }
 
 func loadPolicy() (*policy, error) {
@@ -137,9 +140,11 @@ func loadPolicy() (*policy, error) {
 	if err != nil {
 		return nil, err
 	}
+	cvm := runtimeconfig.Link{Address: netip.MustParseAddr(containernet.CVMAddress), Egress: "closed"}
+	result.namespaces = append(result.namespaces, &namespace{name: cvmName, link: cvm, cvm: true})
 	for _, container := range config.Containers {
 		link := links[container.Name]
-		if link.Egress != "closed" {
+		{
 			n := &namespace{name: container.Name, link: link, allowed: map[string]runtimeconfig.Allowed{}, sessions: &sessionTable{open: map[session]*hostChannel{}}}
 			if link.Egress == "allowlist" {
 				allowed, err := runtimeconfig.Allowlist(config.Networks[link.Network])

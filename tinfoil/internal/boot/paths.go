@@ -52,6 +52,9 @@ const (
 	// The relay takes the CVM's own connections on EgressSocket.
 	EgressDir    = "/run/tinfoil/egress"
 	EgressSocket = EgressDir + "/connect.sock"
+	// EgressNamespaceDir holds a socket per container address, where the helper in that container's network namespace hands the relay sockets made there. A helper says it listens on EgressNamespaceSocket.
+	EgressNamespaceDir    = EgressDir + "/namespaces"
+	EgressNamespaceSocket = EgressDir + "/namespaces.sock"
 	// EgressProxyAddress is the relay's CONNECT listener for image pulls, which dockerd uses as its proxy.
 	EgressProxyAddress = "127.0.0.1:3128"
 	// EgressCADir holds the bundle that allowlist containers trust, mounted at the same path.

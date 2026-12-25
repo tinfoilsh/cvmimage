@@ -24,6 +24,7 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
+	"tinfoil/internal/containernet"
 	"tinfoil/internal/ecrregistry"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/secretstore"
@@ -376,6 +377,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		PidMode:        container.PidMode(c.PidMode),
 		NetworkMode:    networkNone,
 		Sysctls:        namespaceSettings(link),
+		DeviceRequests: []container.DeviceRequest{{Driver: cdiDriver, DeviceIDs: []string{containernet.GatewayDevice}}},
 		DNS:            resolvers,
 		ExtraHosts:     hosts,
 		CapAdd:         c.CapAdd,

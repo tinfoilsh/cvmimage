@@ -26,14 +26,23 @@ const (
 	SecondaryResolver = "1.0.0.1"
 )
 
-// The kernel gives a network namespace its sockets by these settings: its address and a bit per network it is on. What a container sends outside the CVM goes to the relay's sockets at the container's address, if the relay has them.
+// The kernel gives a network namespace its address by AddressSysctl. An AF_INET socket there is an af_unix socket under an abstract name, NamePrefix and then its address and port in hex, and what it sends to any other address comes to the sockets the relay binds in the namespace at GatewayName.
 const (
-	AddressSysctl  = "net.unix.inet_address"
-	NetworksSysctl = "net.unix.inet_networks"
+	AddressSysctl = "net.unix.inet_address"
+	NamePrefix    = "@inet/"
+	GatewayName   = NamePrefix + "gateway\x00\x00\x00\x00\x00"
+	// GatewayDevice is the CDI device whose hook has the relay bind a container's gateways before the container's first process runs.
+	GatewayDevice = "tinfoil.sh/network=relay"
+	// FirstEphemeralPort and LastEphemeralPort bound the ports the kernel draws for a socket that names none.
+	FirstEphemeralPort = 32768
+	LastEphemeralPort  = 60999
+	// DatagramQueueSysctl is how many datagrams an af_unix socket holds unread, under /proc/sys: the kernel's 10 would drop any burst of UDP.
+	DatagramQueueSysctl = "net/unix/max_dgram_qlen"
+	DatagramQueue       = "1024"
 
 	// StreamConnected is the byte the relay answers a container's stream with once it has reached the destination; any other is the errno the container's connect returns.
 	StreamConnected = 0
-	// DatagramHeader bytes, an IPv4 address and big-endian port, precede each datagram between a container and the relay: where it is to go, or where it is from.
+	// DatagramHeader bytes, an IPv4 address and big-endian port, precede what a gateway takes, a stream or a datagram: where it is to go.
 	DatagramHeader = 6
 	// MaxDatagram is the largest payload a UDP datagram carries over IPv4.
 	MaxDatagram = 65507

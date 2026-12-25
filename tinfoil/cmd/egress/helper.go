@@ -29,6 +29,8 @@ const (
 	// gatewaysBound is what the relay asks a helper for, in place of a socket type, once it has bound the namespace's gateways; helperBound is what the helper tells its hook then.
 	gatewaysBound = 0
 	helperBound   = "bound"
+	// gatewaysFailed is what the relay asks for when it could not bind them: the helper tells its hook so and ends, and the container does not start.
+	gatewaysFailed = 0xff
 	// gatewayKept, with a socket type, asks for the namespace's gateway of that type: one socket, the same for every relay, so that what waits on it outlasts the relay that bound it.
 	gatewayKept = 0x80
 	// unprivileged is the user and group a helper becomes once it listens: nobody.
@@ -147,6 +149,10 @@ func hand(relay *net.UnixConn, hook *os.File) {
 			hook.WriteString(helperBound)
 			hook.Close()
 			continue
+		}
+		if asked[0] == gatewaysFailed {
+			hook.WriteString("it could not bind them")
+			os.Exit(1)
 		}
 		fd, err := unix.Socket(unix.AF_UNIX, int(asked[0]&^gatewayKept)|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 		if err != nil {

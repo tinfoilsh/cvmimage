@@ -106,11 +106,20 @@ func (t *sessionTable) remove(key session, channel *hostChannel) {
 }
 
 // serve relays what leaves the namespace helper stands in, which comes to the gateways the relay binds there, until the container starts again and brings another.
-func (n *namespace) serve(r *relay, helper *net.UnixConn) error {
+func (n *namespace) serve(r *relay, helper *net.UnixConn) (err error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.release()
 	n.helper = helper
+	// A hook waits for these gateways: told that there will be none, it fails its container's start at once.
+	defer func() {
+		if err != nil && helper != nil {
+			helper.Write([]byte{gatewaysFailed})
+		}
+		if err != nil {
+			n.release()
+		}
+	}()
 	stream, err := n.gateway(unix.SOCK_STREAM)
 	if err != nil {
 		return err
@@ -132,7 +141,9 @@ func (n *namespace) serve(r *relay, helper *net.UnixConn) error {
 	}
 	n.streams, n.datagrams, n.flows = streams.(*net.UnixListener), datagrams.(*net.UnixConn), map[netip.AddrPort]*net.UnixConn{}
 	if helper != nil {
-		helper.Write([]byte{gatewaysBound})
+		if _, err := helper.Write([]byte{gatewaysBound}); err != nil {
+			return err
+		}
 	}
 	log.Printf("%s: relaying %s egress", n.name, n.link.Egress)
 	go n.serveDatagrams(r, n.datagrams)

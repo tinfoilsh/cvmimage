@@ -162,8 +162,8 @@ endpoints through the relay's Unix socket. `dockerd` pulls images through the
 relay's proxy at `127.0.0.1:3128` in the CVM's own network namespace, which
 also admits any name on port 443.
 
-The kernel itself gives a process IPv4 TCP and UDP sockets, as Unix sockets
-under other addresses and without packets
+The kernel itself gives a process IPv4 TCP and UDP sockets, each of which
+drives a Unix socket in its own network namespace, without packets
 (`nix/patches/kernel-unix-inet.patch`). There are no IPv6 sockets:
 `socket(AF_INET6, ...)` fails with `EAFNOSUPPORT`. Network devices do not exist
 (`nix/patches/kernel-no-netdev.patch`): route netlink and the interface
@@ -174,19 +174,31 @@ no interface, route, TCP or UDP files, `/sys/class/net` does not exist, there
 are no `net.ipv4` sysctls, and no port needs `CAP_NET_BIND_SERVICE`.
 Landlock's TCP port rules are not enforced on these sockets. A
 container runs in a network namespace of its own with no Docker network, and
-the kernel takes two settings of that namespace, which only the CVM's own
-root writes: its address, from `172.16.0.0/16`, and the declared networks it
-is on. Its hostname is its name, and the hosts file
+the kernel takes one setting of that namespace, which only the CVM's own
+root writes, once: its address, from `172.16.0.0/16`. Its hostname is its name, and the hosts file
 gives its own and its peers' addresses. A socket binds to its namespace's
 address, to a loopback one or to none in particular, and to no other; a
 socket at an address and one at none in particular share a port,
 `SO_REUSEPORT` is refused, and two UDP sockets do not share a port through
 `SO_REUSEADDR`, as an iperf3 UDP server or socat's `UDP-LISTEN` with `fork`
 expects. `SO_BINDTODEVICE` takes `eth0` and changes nothing, and refuses
-`lo`. Whoever takes a connection or a
-datagram sees the address of the namespace it came from, which the kernel
-states. A container reaches the containers it shares a declared network with
-and no others. The CVM's own services, the shim and the relay among them,
+`lo`. In the kernel nothing leaves a network namespace: what a socket sends
+to an address that is neither a loopback one nor its namespace's own comes to
+the relay, which knows the namespace by the gateway it came through and
+carries it on. Whoever takes a connection or a datagram sees the address and
+port it came from, which the relay states when it opens a socket in the
+receiving namespace. The kernel keeps no gateway of its own and looks no
+namespace up: before a container's first process runs, a hook that Docker
+adds from `/etc/cdi/tinfoil-network.json` leaves a helper in the container's
+network namespace, with no privilege and outside everything else of the
+container, which hands the relay Unix sockets made there. The relay binds the
+gateways and the sockets it speaks for other addresses from on those, under
+names the kernel lets only a process with `CAP_NET_RAW` outside every
+container take. A container started without that hook reaches only itself,
+and one whose helper ends before it does opens connections and takes none
+until it starts again.
+A container reaches the containers it shares a declared
+network with and no others. The CVM's own services, the shim and the relay among them,
 reach every container from `172.16.0.1`, and no container reaches a listener
 of theirs. A network namespace a workload makes for itself has no address and
 reaches nothing. A datagram is dropped when the socket it is for has no room.
@@ -194,14 +206,14 @@ reaches nothing. A datagram is dropped when the socket it is for has no room.
 A container whose networks are all closed reaches its peers and nothing else.
 On an `egress: allowlist` network the hosts file maps each listed host to an
 address in `198.18.0.0/15`, and no resolver answers: there and on a closed
-network, looking up any other name fails at once. A connect or send to any
+network, looking up any other name fails at once. A connect to any
 address in `172.16.0.0/16` that it does not reach, `172.16.0.1` included,
-fails at once with `ENETUNREACH`, whether a container holds it or not. The
-kernel hands each stream or datagram for any other address
-that is not a loopback one to the relay's sockets at the container's address,
-with the container's address and the destination; the relay refuses any
+fails at once with `ENETUNREACH`, whether a container holds it or not, and a
+datagram to one is dropped. The relay refuses any other
 destination not listed, and drops datagrams to a group or to everyone and
-those to a destination it refuses.
+those to a destination it refuses. A datagram to a peer's port that no socket
+holds is dropped, not refused, and a peer's reset reads as the end of the
+stream. Connections between containers end when the relay restarts.
 A TCP `connect` to such an address succeeds once the relay has reached it and
 fails once the relay has refused it or, after 30 seconds, given up on it; on a
 non-blocking socket it returns `EINPROGRESS` until then. A UDP `connect` only

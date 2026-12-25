@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -219,19 +220,26 @@ func TestBuildContainerCreateSpec_KeepsContainerLogsOnlyInDebugMode(t *testing.T
 
 func TestBuildContainerCreateSpec_JoinsItsLink(t *testing.T) {
 	cfg := &Config{
-		ShimCfg:  &shimconfig.Config{UpstreamContainer: "model"},
-		Networks: map[string]*NetworkSpec{"ipc": {Egress: "closed"}, "web": {Egress: "open"}},
+		ShimCfg: &shimconfig.Config{UpstreamContainer: "model"},
+		Networks: map[string]*NetworkSpec{
+			"ipc":     {Egress: "closed"},
+			"control": {Egress: "allowlist", Allow: []string{"example.com"}},
+			"web":     {Egress: "open"},
+		},
 	}
+	open := []netip.Addr{netip.MustParseAddr(containernet.PrimaryResolver), netip.MustParseAddr(containernet.SecondaryResolver)}
 	tests := []struct {
 		name      string
 		container string
 		networks  []string
-		relay     string
+		resolvers []netip.Addr
+		trusts    bool
 	}{
-		{"shim upstream only", "model", nil, "0"},
-		{"closed network", "worker", []string{"ipc"}, "0"},
-		{"open network", "worker", []string{"web"}, "1"},
-		{"both networks", "worker", []string{"ipc", "web"}, "1"},
+		{"shim upstream only", "model", nil, noResolver, false},
+		{"closed network", "worker", []string{"ipc"}, noResolver, false},
+		{"allowlist network", "worker", []string{"control"}, noResolver, true},
+		{"open network", "worker", []string{"web"}, open, false},
+		{"both networks", "worker", []string{"ipc", "web"}, open, false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -245,8 +253,11 @@ func TestBuildContainerCreateSpec_JoinsItsLink(t *testing.T) {
 			if host.NetworkMode != networkNone || !maps.Equal(host.Sysctls, want) {
 				t.Fatalf("NetworkMode = %q, Sysctls = %v, want %v", host.NetworkMode, host.Sysctls, want)
 			}
-			if slices.Equal(host.DNSOptions, noResolverOptions) != (test.relay == "0") {
-				t.Fatalf("DNSOptions = %v with resolvers %v", host.DNSOptions, host.DNS)
+			if !slices.Equal(host.DNS, test.resolvers) || slices.Equal(host.DNSOptions, noResolverOptions) != slices.Equal(test.resolvers, noResolver) {
+				t.Fatalf("DNS = %v with options %v, want %v", host.DNS, host.DNSOptions, test.resolvers)
+			}
+			if got := slices.Contains(host.Binds, boot.EgressCADir+":"+boot.EgressCADir+":ro"); got != test.trusts {
+				t.Fatalf("relay's CA mounted = %t, want %t", got, test.trusts)
 			}
 		})
 	}

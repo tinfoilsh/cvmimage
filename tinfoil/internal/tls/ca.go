@@ -48,7 +48,7 @@ var (
 
 type ChallengeMode string
 
-const challengeSocketMode = 0o666
+const challengeSocketMode = 0o600
 
 type CertManager struct {
 	config         *lego.Config

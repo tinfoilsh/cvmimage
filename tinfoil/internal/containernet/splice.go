@@ -14,8 +14,12 @@ func Splice(a, b net.Conn) {
 	var wg sync.WaitGroup
 	copyHalf := func(to, from net.Conn) {
 		defer wg.Done()
-		io.Copy(to, from)
-		if half, ok := to.(closeWriter); ok {
+		_, err := io.Copy(to, from)
+		// Only a stream that ended is ended for the other side alone: after a failure neither has more to say.
+		if err != nil {
+			from.Close()
+		}
+		if half, ok := to.(closeWriter); ok && err == nil {
 			half.CloseWrite()
 		} else {
 			to.Close()

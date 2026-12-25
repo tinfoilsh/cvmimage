@@ -105,6 +105,16 @@ func (t *sessionTable) remove(key session, channel *hostChannel) {
 	}
 }
 
+// end closes every session: the sockets they answered were the container's that is gone.
+func (t *sessionTable) end() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for key, channel := range t.open {
+		channel.end()
+		delete(t.open, key)
+	}
+}
+
 // serve relays what leaves the namespace helper stands in, which comes to the gateways the relay binds there, until the container starts again and brings another.
 func (n *namespace) serve(r *relay, helper *net.UnixConn) (err error) {
 	n.mu.Lock()
@@ -163,6 +173,7 @@ func (n *namespace) release() {
 	for _, flow := range n.flows {
 		flow.Close()
 	}
+	n.sessions.end()
 	n.helper, n.streams, n.datagrams, n.flows = nil, nil, nil, nil
 }
 

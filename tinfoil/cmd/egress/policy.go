@@ -141,7 +141,7 @@ func loadPolicy() (*policy, error) {
 		return nil, err
 	}
 	cvm := runtimeconfig.Link{Address: netip.MustParseAddr(containernet.CVMAddress), Egress: "closed"}
-	result.namespaces = append(result.namespaces, &namespace{name: cvmName, link: cvm, cvm: true})
+	result.namespaces = append(result.namespaces, &namespace{name: cvmName, link: cvm, cvm: true, sessions: &sessionTable{open: map[session]*hostChannel{}}})
 	for _, container := range config.Containers {
 		link := links[container.Name]
 		{

@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -87,7 +88,10 @@ func run() error {
 		}
 	})
 	// A helper that found no relay listening is found here.
-	helpers, _ := os.ReadDir(boot.EgressNamespaceDir)
+	helpers, err := os.ReadDir(boot.EgressNamespaceDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	for _, entry := range helpers {
 		if address, err := netip.ParseAddr(entry.Name()); err == nil {
 			go r.attach(address)

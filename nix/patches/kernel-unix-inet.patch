@@ -47,10 +47,10 @@ Only the socket that waits reads its answer.
 
 What must not happen.
 1. A process in a container uses a "\0inet/" name on an af_unix socket of
-   its own. unix_validate_addr() refuses these names (EACCES) to all but a
-   kernel socket or a caller in the initial network namespace with
-   CAP_NET_RAW. A cgroup BPF program for af_unix connect or sendmsg runs
-   after that check and can rewrite a name; loading one takes CAP_BPF.
+   its own. af_unix binds such a name, or finds the socket at one for a
+   connect or a send, only for a kernel socket or a caller in the initial
+   network namespace with CAP_NET_RAW (EACCES otherwise). It asks once the
+   cgroup BPF programs that can rewrite the name have run.
 2. An inner is bound at an address that is not 0, a loopback one or its
    namespace's own: it would speak as an outside address and take
    datagrams meant for it. The one function that binds a name refuses any
@@ -79,7 +79,8 @@ What must not happen.
 
 Trusted: whoever may use the names. The gateway's answer byte becomes
 connect()'s errno, and the name a peer is bound at is the source a program
-sees.
+sees. A cgroup BPF program for af_unix getpeername or recvmsg can rewrite
+that name; loading one takes CAP_BPF.
 
 Known: writing to a connection its listener has not yet accepted makes
 af_unix read the socket's sk_socket unlocked in unix_maybe_add_creds(), as
@@ -94,14 +95,18 @@ asks for what already is; nothing ever changes.
 
 --- /dev/null
 +++ b/include/net/unix_inet.h
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,29 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _NET_UNIX_INET_H
 +#define _NET_UNIX_INET_H
 +
++#include <linux/capability.h>
++#include <linux/nsproxy.h>
++#include <linux/sched.h>
 +#include <linux/string.h>
 +#include <linux/types.h>
 +#include <linux/un.h>
++#include <net/sock.h>
 +
 +/* Abstract names that start so are the AF_INET sockets' of net/unix_inet/inet.c: a kernel socket takes one, or a relay outside every container. */
 +#define UNIX_INET_TAG	"\0inet/"
@@ -111,6 +116,13 @@ asks for what already is; nothing ever changes.
 +	return !IS_ENABLED(CONFIG_INET) &&
 +	       len >= offsetof(struct sockaddr_un, sun_path) + sizeof(UNIX_INET_TAG) - 1 &&
 +	       !memcmp(sunaddr->sun_path, UNIX_INET_TAG, sizeof(UNIX_INET_TAG) - 1);
++}
++
++/* Whether sk may not bind such a name or find the socket at one: a kernel socket may, and a caller in the initial network namespace with CAP_NET_RAW. */
++static inline bool unix_inet_denied(const struct sock *sk, const struct sockaddr_un *sunaddr, int len)
++{
++	return unix_inet_reserved(sunaddr, len) && !sk->sk_kern_sock &&
++	       !(net_eq(current->nsproxy->net_ns, &init_net) && capable(CAP_NET_RAW));
 +}
 +#endif
 --- a/net/Makefile
@@ -158,62 +170,65 @@ asks for what already is; nothing ever changes.
  
  static atomic_long_t unix_nr_socks;
  static struct hlist_head bsd_socket_buckets[UNIX_HASH_SIZE / 2];
-@@ -332,7 +333,7 @@ static inline void unix_release_addr(struct unix_address *addr)
-  *		- if started by zero, it is abstract name.
-  */
- 
--static int unix_validate_addr(struct sockaddr_un *sunaddr, int addr_len)
-+static int unix_validate_addr(const struct sock *sk, struct sockaddr_un *sunaddr, int addr_len)
- {
- 	if (addr_len <= offsetof(struct sockaddr_un, sun_path) ||
- 	    addr_len > sizeof(*sunaddr))
-@@ -341,6 +342,10 @@ static int unix_validate_addr(struct sockaddr_un *sunaddr, int addr_len)
- 	if (sunaddr->sun_family != AF_UNIX)
- 		return -EINVAL;
- 
-+	if (unix_inet_reserved(sunaddr, addr_len) && !sk->sk_kern_sock &&
-+	    !(net_eq(current->nsproxy->net_ns, &init_net) && capable(CAP_NET_RAW)))
-+		return -EACCES;
-+
- 	return 0;
+@@ -1268,16 +1269,19 @@ static struct sock *unix_find_abstract(struct net *net,
+ 	return sk;
  }
  
-@@ -1467,7 +1472,7 @@ static int unix_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int ad
- 	    sunaddr->sun_family == AF_UNIX)
- 		return unix_autobind(sk);
+-static struct sock *unix_find_other(struct net *net,
++static struct sock *unix_find_other(const struct sock *from,
+ 				    struct sockaddr_un *sunaddr,
+ 				    int addr_len, int type, int flags)
+ {
+ 	struct sock *sk;
  
--	err = unix_validate_addr(sunaddr, addr_len);
-+	err = unix_validate_addr(sk, sunaddr, addr_len);
++	if (unix_inet_denied(from, sunaddr, addr_len))
++		return ERR_PTR(-EACCES);
++
+ 	if (sunaddr->sun_path[0])
+ 		sk = unix_find_bsd(sunaddr, addr_len, type, flags);
+ 	else
+-		sk = unix_find_abstract(net, sunaddr, addr_len, type);
++		sk = unix_find_abstract(sock_net(from), sunaddr, addr_len, type);
+ 
+ 	return sk;
+ }
+@@ -1471,6 +1475,9 @@ static int unix_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int ad
  	if (err)
  		return err;
  
-@@ -1516,7 +1521,7 @@ static int unix_dgram_connect(struct socket *sock, struct sockaddr_unsized *addr
- 		goto out;
++	if (unix_inet_denied(sk, sunaddr, addr_len))
++		return -EACCES;
++
+ 	if (sunaddr->sun_path[0])
+ 		err = unix_bind_bsd(sk, sunaddr, addr_len);
+ 	else
+@@ -1531,7 +1538,7 @@ static int unix_dgram_connect(struct socket *sock, struct sockaddr_unsized *addr
+ 		}
  
- 	if (addr->sa_family != AF_UNSPEC) {
--		err = unix_validate_addr(sunaddr, alen);
-+		err = unix_validate_addr(sk, sunaddr, alen);
- 		if (err)
+ restart:
+-		other = unix_find_other(sock_net(sk), sunaddr, alen, sock->type, 0);
++		other = unix_find_other(sk, sunaddr, alen, sock->type, 0);
+ 		if (IS_ERR(other)) {
+ 			err = PTR_ERR(other);
  			goto out;
+@@ -1671,7 +1678,7 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
  
-@@ -1635,7 +1640,7 @@ static int unix_stream_connect(struct socket *sock, struct sockaddr_unsized *uad
- 	long timeo;
- 	int err;
- 
--	err = unix_validate_addr(sunaddr, addr_len);
-+	err = unix_validate_addr(sk, sunaddr, addr_len);
- 	if (err)
- 		goto out;
- 
-@@ -2103,7 +2108,7 @@ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
- 	}
+ restart:
+ 	/*  Find listening sock. */
+-	other = unix_find_other(net, sunaddr, addr_len, sk->sk_type, flags);
++	other = unix_find_other(sk, sunaddr, addr_len, sk->sk_type, flags);
+ 	if (IS_ERR(other)) {
+ 		err = PTR_ERR(other);
+ 		goto out_free_skb;
+@@ -2156,7 +2163,7 @@ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
  
  	if (msg->msg_namelen) {
--		err = unix_validate_addr(msg->msg_name, msg->msg_namelen);
-+		err = unix_validate_addr(sk, msg->msg_name, msg->msg_namelen);
- 		if (err)
- 			goto out;
- 
+ lookup:
+-		other = unix_find_other(sock_net(sk), msg->msg_name,
++		other = unix_find_other(sk, msg->msg_name,
+ 					msg->msg_namelen, sk->sk_type, 0);
+ 		if (IS_ERR(other)) {
+ 			err = PTR_ERR(other);
 --- /dev/null
 +++ b/net/unix_inet/Makefile
 @@ -0,0 +1,4 @@

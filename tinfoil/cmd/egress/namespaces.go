@@ -183,8 +183,9 @@ func endpoint(header []byte) netip.AddrPort {
 
 // stream relays one TCP stream to the address its socket connected to, which the kernel sends ahead of it. The connect succeeds only once that is reached. The gateway says whose the stream is; the kernel says only its port.
 func (n *namespace) stream(r *relay, conn *net.UnixConn) {
+	from := port(conn.RemoteAddr())
 	header := make([]byte, containernet.DatagramHeader)
-	if _, err := io.ReadFull(conn, header); err != nil {
+	if _, err := io.ReadFull(conn, header); err != nil || from == 0 {
 		conn.Close()
 		return
 	}
@@ -194,7 +195,7 @@ func (n *namespace) stream(r *relay, conn *net.UnixConn) {
 			refuse(conn, unix.ENETUNREACH)
 			return
 		}
-		upstream, err := peer.open(netip.AddrPortFrom(n.link.Address, port(conn.RemoteAddr())), destination)
+		upstream, err := peer.open(netip.AddrPortFrom(n.link.Address, from), destination)
 		if err != nil {
 			reason := unix.ECONNREFUSED
 			errors.As(err, &reason)
@@ -295,6 +296,10 @@ func (n *namespace) serveDatagrams(r *relay, gateway *net.UnixConn) {
 
 // route relays what the socket at port of n's address sent to destination: to a container that shares a network, or to the host over a channel of its own.
 func (n *namespace) route(r *relay, port uint16, destination netip.AddrPort, payload []byte) {
+	// A sender the kernel gave no name is none of the namespace's AF_INET sockets.
+	if port == 0 {
+		return
+	}
 	source := netip.AddrPortFrom(n.link.Address, port)
 	if peer := r.peers[destination.Addr()]; peer != nil {
 		if n.cvm || n.link.Networks&peer.link.Networks != 0 {

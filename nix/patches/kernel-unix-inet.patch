@@ -53,13 +53,14 @@ What must not happen.
    after that check and can rewrite a name; loading one takes CAP_BPF.
 2. An inner is bound at an address that is not 0, a loopback one or its
    namespace's own: it would speak as an outside address and take
-   datagrams meant for it. bind() refuses any other, and connect, listen
-   and send bind only those.
+   datagrams meant for it. The one function that binds a name refuses any
+   other.
 3. A namespace's address changes, or its own processes set it. One write,
    by CAP_NET_ADMIN in the initial user namespace, for a namespace that
    user namespace owns.
 4. A call reaches a namespace other than sock_net() of its socket. Every
-   lookup is af_unix's own, by name, in that namespace.
+   lookup is af_unix's own, by name, in that namespace, and accept warns
+   and refuses should af_unix ever hand it a socket from another.
 5. Anything but payload crosses. A program's control messages are dropped
    or refused; credential, rights, timestamping and filter options are
    refused; only buffer sizes, timeouts and SO_RCVLOWAT reach the inner;
@@ -222,7 +223,7 @@ asks for what already is; nothing ever changes.
 +endif
 --- /dev/null
 +++ b/net/unix_inet/inet.c
-@@ -0,0 +1,997 @@
+@@ -0,0 +1,998 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* AF_INET sockets on a kernel without an IP stack: each owns an af_unix socket in its own namespace. */
 +
@@ -378,7 +379,7 @@ asks for what already is; nothing ever changes.
 +	return 0;
 +}
 +
-+/* Binds an unbound socket at addr and port, or at a port drawn for it; the caller holds its lock. */
++/* Binds an unbound socket at addr, which is none in particular, a loopback one or its namespace's, and port, or at a port drawn for it; the caller holds its lock. */
 +static int unix_inet_bind_name(struct unix_inet_sock *o, __be32 addr, __be16 port)
 +{
 +	u32 range = UNIX_INET_PORT_MAX - UNIX_INET_PORT_MIN + 1;
@@ -387,6 +388,9 @@ asks for what already is; nothing ever changes.
 +	struct unix_inet_name name;
 +	int err;
 +
++	sock_owned_by_me(&o->sk);
++	if (addr && !unix_inet_local(sock_net(&o->sk), addr))
++		return -EADDRNOTAVAIL;
 +	for (i = 0; i < range; i++) {
 +		if (!port)
 +			end.port = htons(UNIX_INET_PORT_MIN + (first + i) % range);
@@ -415,8 +419,6 @@ asks for what already is; nothing ever changes.
 +
 +	if (len < sizeof(*sin) || sin->sin_family != AF_INET)
 +		return len < sizeof(*sin) ? -EINVAL : -EAFNOSUPPORT;
-+	if (sin->sin_addr.s_addr && !unix_inet_local(sock_net(sk), sin->sin_addr.s_addr))
-+		return -EADDRNOTAVAIL;
 +	lock_sock(sk);
 +	if (!o->local.port && sk->sk_state == UNIX_INET_CLOSED)
 +		err = unix_inet_bind_name(o, sin->sin_addr.s_addr, sin->sin_port);
@@ -624,7 +626,7 @@ asks for what already is; nothing ever changes.
 +		return err;
 +	unix_inet_parse(&from, kernel_getpeername(in, (struct sockaddr *)&from), &peer);
 +	/* Whoever connected from no name of this family is no socket of it and not the relay. */
-+	if (!peer.port)
++	if (!peer.port || WARN_ON_ONCE(!net_eq(sock_net(in->sk), net)))
 +		err = -ECONNABORTED;
 +	else
 +		err = unix_inet_wrap(net, newsock, in);

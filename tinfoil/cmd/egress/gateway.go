@@ -81,7 +81,10 @@ func (n *namespace) gateway(sotype int) (*os.File, error) {
 	err = unix.Bind(fd, &unix.SockaddrUnix{Name: containernet.GatewayName})
 	// A helper hands every relay the same gateway, which the relay before this one bound.
 	if errors.Is(err, unix.EINVAL) {
-		err = nil
+		bound, _ := unix.Getsockname(fd)
+		if at, named := bound.(*unix.SockaddrUnix); named && at.Name == strings.TrimRight(containernet.GatewayName, "\x00") {
+			err = nil
+		}
 	}
 	if err == nil && sotype == unix.SOCK_STREAM {
 		err = unix.Listen(fd, unix.SOMAXCONN)

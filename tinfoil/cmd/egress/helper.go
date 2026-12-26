@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -121,6 +122,16 @@ func helper() (err error) {
 	}
 	if err := cmp.Or(syscall.Setgroups(nil), syscall.Setgid(unprivileged), syscall.Setuid(unprivileged)); err != nil {
 		return err
+	}
+	// A kernel that gave this process a gateway's name would give it to the container's.
+	probe, err := unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	taken := unix.Bind(probe, &unix.SockaddrUnix{Name: containernet.GatewayName})
+	unix.Close(probe)
+	if !errors.Is(taken, unix.EACCES) {
+		return fmt.Errorf("the kernel does not keep a gateway's name from the container: %v", taken)
 	}
 	go func() {
 		ended := []unix.PollFd{{Fd: int32(running), Events: unix.POLLIN}}

@@ -202,7 +202,10 @@ network namespace, with no privilege and outside everything else of the
 container, which hands the relay Unix sockets made there. The relay binds the
 gateways and the sockets it speaks for other addresses from on those, under
 names the kernel lets only a process with `CAP_NET_RAW` outside every
-container take. A container started without that hook reaches only itself,
+container take. The helper tries one of those names from where the
+container's processes stand, and the container does not start unless the
+kernel refuses it. A container started without that hook reaches only
+itself,
 and one whose helper ends before it does opens connections and takes none
 until it starts again.
 A container reaches the containers it shares a declared

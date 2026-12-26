@@ -174,7 +174,7 @@ drives a Unix socket in its own network namespace, without packets
 (`nix/patches/kernel-no-netdev.patch`): route netlink and the interface
 ioctls describe `lo`, with `127.0.0.1`, and `eth0`, with the namespace's own
 address, and route netlink shows a default route through `172.16.0.1` and no
-other (`nix/patches/kernel-net-view.patch`); `/proc/net` has
+other (`nix/patches/kernel-unix-inet.patch`); `/proc/net` has
 no interface, route, TCP or UDP files, `/sys/class/net` does not exist, there
 are no `net.ipv4` sysctls, and no port needs `CAP_NET_BIND_SERVICE`.
 Landlock's TCP port rules are not enforced on these sockets. A

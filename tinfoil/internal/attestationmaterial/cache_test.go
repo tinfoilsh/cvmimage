@@ -34,7 +34,7 @@ func TestMaintenanceRefreshesWithoutAttestationTraffic(t *testing.T) {
 		if calls.Load() != 2 {
 			t.Fatal("idle deployment did not refresh before expiry")
 		}
-		time.Sleep(retryAfter)
+		time.Sleep(firstRetryAfter)
 		synctest.Wait()
 		if calls.Load() != 3 {
 			t.Fatal("idle deployment did not retry the failed refresh")
@@ -144,6 +144,53 @@ func TestCacheFailsClosedAfterExpiry(t *testing.T) {
 	if calls != 2 {
 		t.Fatalf("fetch calls = %d, want 2", calls)
 	}
+}
+
+func TestCacheBacksOffAfterFailures(t *testing.T) {
+	now := time.Now()
+	calls := 0
+	fail := true
+	cache := NewCache(Request{Repo: "repo"}, fetchFunc(func(_ context.Context, _ Request) (wire.Response, error) {
+		calls++
+		if fail {
+			return wire.Response{}, errors.New("ATC unavailable")
+		}
+		return response(now.Add(time.Minute), "entry"), nil
+	}))
+	cache.now = func() time.Time { return now }
+
+	fetches := func() bool {
+		before := calls
+		_, _ = cache.Current(context.Background())
+		return calls > before
+	}
+	expectDelays := func(delays ...time.Duration) {
+		t.Helper()
+		for _, delay := range delays {
+			now = now.Add(delay - time.Nanosecond)
+			if fetches() {
+				t.Fatalf("fetched again before %s", delay)
+			}
+			now = now.Add(time.Nanosecond)
+			if !fetches() {
+				t.Fatalf("did not fetch again after %s", delay)
+			}
+		}
+	}
+
+	if !fetches() {
+		t.Fatal("did not fetch")
+	}
+	expectDelays(10*time.Second, 20*time.Second, 40*time.Second, time.Minute, time.Minute)
+
+	fail = false
+	expectDelays(time.Minute)
+	fail = true
+	now = now.Add(time.Minute)
+	if !fetches() {
+		t.Fatal("did not fetch after expiry")
+	}
+	expectDelays(10 * time.Second)
 }
 
 func response(expiresAt time.Time, id string) wire.Response {

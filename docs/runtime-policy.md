@@ -208,6 +208,34 @@ reach every container from `172.16.0.1`, and no container reaches a listener
 of theirs. A network namespace a workload makes for itself has no address and
 reaches nothing. A datagram is dropped when the socket it is for has no room.
 
+These sockets differ from Linux's in other ways too. While a connect waits for
+the relay, a second `connect` says `EALREADY` and `getpeername` `ENOTCONN`,
+and a TCP socket the relay refused does not connect again. A socket bound to a
+loopback address reaches nothing outside its namespace (`EINVAL`). A listener
+holds twice its backlog, a non-blocking connect to a full one is refused, and
+the first write after a peer's close fails with `EPIPE`. A connected UDP
+socket whose datagram found no socket reads `ECONNREFUSED` once, from its next
+send or receive or from `SO_ERROR`, and a UDP socket in a container holds 1024
+datagrams unread (`net.unix.max_dgram_qlen`, which the helper sets).
+`SO_PASSCRED`, `SO_PASSPIDFD`, `SO_PASSRIGHTS`, `SO_PASSSEC`,
+`SO_TIMESTAMPING`, `SO_TXTIME` and socket filters are refused, as are control
+messages that would split a datagram or ask for a completion. Setting
+`IP_TOS`, `IP_TTL`, `IP_RECVERR`, `IP_MTU_DISCOVER`, `IP_FREEBIND`,
+`IP_BIND_ADDRESS_NO_PORT`, `IP_PKTINFO`, `TCP_NODELAY`, `TCP_MAXSEG`,
+`TCP_CORK`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_SYNCNT`,
+`TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`, `TCP_QUICKACK`,
+`TCP_CONGESTION`, `TCP_USER_TIMEOUT`, `TCP_FASTOPEN`, `TCP_FASTOPEN_CONNECT`
+or `TCP_NOTSENT_LOWAT` succeeds and changes nothing; `TCP_NODELAY` reads as
+set, and any other IP or TCP option fails with `ENOPROTOOPT`. There is no
+`TCP_INFO`, `MSG_OOB`, `MSG_FASTOPEN`, `MSG_MORE` on UDP, error queue, splice
+without a copy or `TIME_WAIT`. Route netlink sends no notices and lists no
+IPv6 address, neighbor, rule or statistic; it takes a change only from
+`CAP_NET_ADMIN` and only when the change asks for what already is, as bringing
+`lo` up or giving it `127.0.0.1/8` does, and fails any other with `EPERM`. Of
+the interface ioctls, `SIOCGIFCONF`, `SIOCGIFNAME`, `SIOCGIFINDEX`,
+`SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFADDR` and
+`SIOCGIFNETMASK` answer, and the rest fail with `EOPNOTSUPP`.
+
 A container whose networks are all closed reaches its peers and nothing else.
 On an `egress: allowlist` network the hosts file maps each listed host to an
 address in `198.18.0.0/15`, and no resolver answers: there and on a closed

@@ -1,147 +1,91 @@
-Serve AF_INET sockets on a kernel built without an IP stack from a family of
-its own, each socket of which owns an af_unix socket in its own namespace, and
-show each namespace's interfaces on a kernel without network devices.
+AF_INET TCP and UDP sockets on a kernel without CONFIG_INET, each driving an
+af_unix socket in its own network namespace, and a fixed view of two
+interfaces on a kernel without network devices. What programs see that
+differs from Linux is in docs/runtime-policy.md.
 
-With CONFIG_INET off, net/unix_inet/ is built, and its inet.c registers
-PF_INET. A TCP socket owns an af_unix stream socket and a UDP socket an af_unix
-datagram one, made with sock_create_kern() when the socket is and never
-replaced, and drives it through the kernel's socket interface: bind, connect,
-listen, accept, send, receive, shutdown, poll and ioctl. Beyond that it touches
-four generic fields of the af_unix socket's struct sock: it sets
-sk_data_ready, to the socket's own sk_state_change, while a connect waits for
-its answer, sets and reports sk_err, reads sk_shutdown, and sleeps on the
-socket's wait queue. This file keeps no queue and touches no packet buffer. It
-has no state but its sockets and each namespace's address, makes no
-descriptor, and refers to no namespace but that of the socket a call is on.
-The socket's own family and protocol are AF_UNSPEC and 0, so no code keyed on
-either takes it for an inet_sock, and SO_DOMAIN and SO_PROTOCOL read 0. Of the
-kernel's existing files, besides that Makefile, two change: af_unix.c, where
-unix_validate_addr() refuses the names below (EACCES) to any socket but a
-kernel one, unless the caller is in the initial network namespace and has
-CAP_NET_RAW, and Landlock, whose scope for abstract unix sockets does not take
-those names for abstract ones: it reads the file of the socket connected to,
-which a kernel socket does not have.
+Mechanism (net/unix_inet/inet.c). Each AF_INET socket, the outer, owns one
+af_unix socket, the inner: a stream for TCP, a datagram socket for UDP. The
+outer forwards its calls through the kernel socket interface and keeps no
+queue. A bound inner has the abstract name "\0inet/" + hex(address, port).
+A destination that is a loopback address or the namespace's own is looked up
+at its name, then at the name for address 0. Any other goes to the
+namespace's gateway, "\0inet/gateway" + five zero bytes: a stream connects
+there, sends the six bytes of its destination and takes the first byte back
+as connect()'s answer, 0 or an errno; a datagram goes to a socket bound at
+exactly its destination, else to the gateway behind those six bytes. The
+kernel binds no gateway and finds no namespace by address. A relay outside
+every container binds the gateways, and a name for each outside address it
+speaks for, on sockets a helper makes in the namespace. The namespace's
+address is the sysctl net.unix.inet_address.
 
-A bound socket's af_unix socket has an abstract name that starts "\0inet/" and
-then holds its address and port in hex. Nothing leaves a namespace by a name:
-every lookup is af_unix's own, in the namespace of the socket that asks. A
-socket binds its namespace's address, a loopback one or none in particular; a
-port of its own is drawn from 32768 to 60999. A destination that is a loopback
-address or the namespace's own is looked up at that address, then at none in
-particular. The source of a connection or datagram is the name af_unix reports
-for its sender, which no process in a container can take, so it cannot be
-stated by the sender. A name that holds no address and port reads as none, and
-an accept that asks for such a peer's address fails (ECONNABORTED).
+Objects.
+- Outer struct sock: family AF_UNSPEC and protocol 0, so nothing takes it
+  for an inet_sock. Lives as long as its file. Holds a counted reference on
+  its namespace. A stream's state is in sk_state, written under its lock.
+- Inner struct socket: from sock_create_kern() in create or kernel_accept()
+  in accept. Set before the outer can be reached, never replaced, released
+  only by the outer's release. It never has a file. Every poll entry and
+  sleep of the outer is on its wait queue.
+- Inner struct sock: a kernel socket when created, with no counted
+  namespace reference; the socket af_unix made for the connection when
+  accepted, with one. A peer or a queued skb can hold it past its struct
+  socket. Both are in its namespace and drop it before their own reference
+  on the namespace, so it never outlives the namespace. A socket the relay
+  holds in a namespace keeps the namespace until the relay closes it.
+- Name: bound once, under the outer's lock; held until the inner struct
+  sock is destroyed.
+- Per namespace: the address, written once, and its sysctl table.
+- Of the inner's fields the outer writes sk_data_ready (to the inner's own
+  sk_state_change while a connect waits for its answer, then back) and
+  sk_err, reads sk_shutdown, and sleeps on the wait queue. Nothing in the
+  inner points at the outer.
 
-Any other destination goes to the namespace's gateway: af_unix sockets, a
-listening stream and a datagram one, bound in the namespace at
-"\0inet/gateway" and five zero bytes. This file makes no gateway. Whoever may
-take the names binds them: a relay outside every container, on sockets a
-helper in the namespace makes and hands to it. While none is bound, such a
-destination is unreachable (ENETUNREACH). A stream connects to the gateway,
-sends the six bytes of the address and port it is for, and then takes the first
-byte that comes back as the answer to its connect, zero or an errno; until that
-comes it is connecting (EINPROGRESS, EALREADY, not writable, ENOTCONN from
-getpeername), and a stream closed unanswered is refused. The answer is read by
-the socket that waits for it, under its own lock, in connect, poll, send,
-receive and getname; no socket writes another's state. A stream's af_unix
-socket connects outside the stream's own lock, so one that waits for a full
-listener holds up no other call on it. The answer comes as data, which wakes
-only who waits to read, so while a stream waits for it the data-ready callback
-of its af_unix socket is the one that wakes every waiter. As with TCP, the
-connect that learns of the answer returns it and the next says EISCONN. A
-datagram goes first to a socket at exactly its destination, which only the
-relay can have put there, and else to the gateway behind the six bytes of
-where it is for. A socket bound to a loopback address reaches nothing beyond
-its namespace (EINVAL), and one in a namespace without an address, or at an
-address not its namespace's, nothing beyond it either (ENETUNREACH).
+Stream states: CLOSED -> REACHING -> CONNECTED, ASKED or CLOSED; ASKED ->
+CONNECTED or REFUSED; CLOSED -> LISTENING. The af_unix connect may wait, so
+REACHING runs outside the lock, and only the thread that set it leaves it.
+Only the socket that waits reads its answer.
 
-A namespace's address is the sysctl net.unix.inet_address, written once, by
-CAP_NET_ADMIN in the initial user namespace and only for a namespace that user
-namespace owns: a second address is refused (EBUSY). Nothing here looks a
-namespace up by its address, and two may have the same one. A connection or
-datagram comes from an address not its namespace's only where the relay binds
-a socket of its own at that address's name.
+What must not happen.
+1. A process in a container uses a "\0inet/" name on an af_unix socket of
+   its own. unix_validate_addr() refuses these names (EACCES) to all but a
+   kernel socket or a caller in the initial network namespace with
+   CAP_NET_RAW. A cgroup BPF program for af_unix connect or sendmsg runs
+   after that check and can rewrite a name; loading one takes CAP_BPF.
+2. An inner is bound at an address that is not 0, a loopback one or its
+   namespace's own: it would speak as an outside address and take
+   datagrams meant for it. bind() refuses any other, and connect, listen
+   and send bind only those.
+3. A namespace's address changes, or its own processes set it. One write,
+   by CAP_NET_ADMIN in the initial user namespace, for a namespace that
+   user namespace owns.
+4. A call reaches a namespace other than sock_net() of its socket. Every
+   lookup is af_unix's own, by name, in that namespace.
+5. A program passes anything but payload. Its control messages are dropped
+   or refused; credential, rights, timestamping and filter options are
+   refused; only buffer sizes, timeouts and SO_RCVLOWAT reach the inner.
+   What a sender that may use the names attaches is delivered.
+6. An inner gets a file, is replaced, or is released before its outer.
+   af_unix code that reads a socket's file is not reached: splice_read is
+   not forwarded, and Landlock's scope for abstract unix sockets skips
+   these names (security/landlock/task.c).
+7. The outer's lock is taken under an af_unix lock, or af_unix calls into
+   the outer.
+8. Kernel code creates one of these sockets: create refuses it.
 
-Nothing crosses from one socket to another but payload. Control messages a
-program sends are dropped before the af_unix socket sees them, except that
-those that would split a datagram (SOL_UDP) or ask for a completion
-(SO_TIMESTAMPING, SCM_TXTIME) are refused; SO_PASSCRED, SO_PASSPIDFD,
-SO_PASSRIGHTS, SO_PASSSEC, SO_TIMESTAMPING, SO_TXTIME and the socket filters
-are refused, and no option reaches the af_unix socket but the buffer sizes, the
-timeouts and SO_RCVLOWAT. SO_BINDTODEVICE and SO_BINDTOIFINDEX are taken as
-no-ops for the interface the view gives the namespace's address and refused for
-the loopback one. A short list of IP and TCP options is taken and ignored;
-TCP_NODELAY reads back as set; any other is ENOPROTOOPT.
+Trusted: whoever may use the names. The gateway's answer byte becomes
+connect()'s errno, and the name a peer is bound at is the source a program
+sees; a name that holds no address and port reads as none.
 
-A datagram never waits for its receiver: one that finds a full socket is
-dropped and the send succeeds, and a connected socket whose datagram finds no
-socket has ECONNREFUSED pending, on itself for SO_ERROR and on its af_unix
-socket for a receive that waits and for poll; its next send or receive returns
-it once. A connected UDP socket takes datagrams from its peer alone. A datagram
-socket holds as many datagrams unread as af_unix lets it,
-net.unix.max_dgram_qlen of its namespace: 10 unless that is set.
+Known: writing to a connection its listener has not yet accepted makes
+af_unix read the socket's sk_socket unlocked in unix_maybe_add_creds(), as
+for any af_unix socket, and the six bytes a connect sends make that common.
 
-Not done: IPv6, multicast and broadcast, SO_REUSEPORT, TCP_INFO and the other
-read-backs, MSG_OOB, MSG_FASTOPEN, MSG_MORE on UDP, the error queue, splice
-without a copy, privileged ports, TIME_WAIT. A listener holds twice its
-backlog, as a stand-in for TCP's request queue, and a non-blocking connect to
-a full one is refused. A socket bound at an address and one at none in
-particular may hold one port together. The first write after a peer's close is
-EPIPE. A socket a listener accepts reads its own
-address as the listener's or, when that is none in particular, as a loopback
-one for a loopback peer and the namespace's for any other. A datagram queued
-before a UDP socket connects elsewhere is dropped when it is read. Landlock's
-TCP rules are built only with CONFIG_INET and its scope for abstract unix
-sockets does not apply to these sockets. A socket the relay holds in a
-namespace keeps the namespace until the relay closes it. What a connected UDP
-socket drops may be written to the caller's buffer first. Writing to a
-connection its listener has not yet accepted makes af_unix read the socket's
-sk_socket unlocked in unix_maybe_add_creds(), as it does for any af_unix
-socket; the six bytes a connect sends make that common. A cgroup BPF program
-for af_unix connect or sendmsg could rewrite a name after unix_validate_addr()
-has passed it; loading one takes CAP_BPF.
-
-net/unix_inet/netview.c answers route netlink and the interface ioctls from the
-asking socket's namespace. A namespace has lo, at index 1, up, with
-127.0.0.1/8, and, while netns_ipv4_address() gives it an address, eth0, at
-index 2, up, with that address/16 and, as Docker gives a container's eth0, the
-hardware address 02:42 and then the address. netns_ipv4_address(), which inet.c
-provides, is the one thing the view asks of it; a link's index by its name, for
-SO_BINDTODEVICE, is the one thing inet.c asks of the view. Link and address
-dumps list the two links, and a link get finds either by index or by name.
-While eth0 exists, an IPv4 route dump lists one route in the main table, the
-default route out of eth0 through the first address of its /16, the CVM's own,
-which programs that bind their sockets to the default route's interface, as
-tailscaled does without CAP_NET_ADMIN, look for. Every other dump is empty and
-every other get is not supported. SIOCGIFCONF lists both addresses, and
-SIOCGIFNAME, SIOCGIFINDEX, SIOCGIFFLAGS, SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFADDR
-and SIOCGIFNETMASK answer for either link.
-
-Nothing ever changes. Three kinds of request succeed, only from a sender with
-CAP_NET_ADMIN in the namespace, and each asks for what already is. An
-RTM_NEWLINK or RTM_SETLINK without NLM_F_EXCL that names lo or eth0 by index
-or, with index 0, by IFLA_IFNAME, carries no attribute but an IFLA_IFNAME
-equal to that link's name, and whose flags equal the link's outside
-IFF_VOLATILE in every bit that ifi_change selects (every bit when ifi_change
-is 0 and ifi_flags is not, none when both are 0), as container runtimes and
-bubblewrap bring lo up. An AF_INET RTM_NEWADDR, with or without NLM_F_EXCL,
-for lo or eth0 with that link's prefix length, that carries at least one
-IFA_LOCAL or IFA_ADDRESS and every one of them four bytes long and equal to
-that link's address, as bubblewrap adds 127.0.0.1/8 to lo; its other
-attributes are not compared. A SIOCSIFFLAGS on lo or eth0 whose flags equal
-the link's outside IFF_VOLATILE, as ifconfig brings lo up. Any other route
-netlink change fails with EPERM, as it does in a container without
-CAP_NET_ADMIN.
-
-Not done: no IPv6 address is listed and no netlink notice is sent; there is
-no route but the default one, not even the /16's, no neighbour, rule or
-statistic, no /proc/net/route, and no other /proc/net or /sys/class/net file
-for interfaces; SIOCGIFBRDADDR, SIOCGIFDSTADDR, SIOCGIFTXQLEN, SIOCGIFMAP,
-SIOCGIFMETRIC and the ioctls that set anything but flags fail with
-EOPNOTSUPP; the address ioctls answer on a socket of any family, where Linux
-answers only on AF_INET ones; adding an address that a link already has
-succeeds even with NLM_F_EXCL, where Linux says EEXIST.
+net/unix_inet/netview.c answers route netlink and the interface ioctls from
+the asking socket's namespace, with no state: lo (index 1, 127.0.0.1/8)
+and, while the namespace has an address, eth0 (index 2, that address/16,
+default route through the /16's first address). A request to change
+anything succeeds only for CAP_NET_ADMIN in the namespace and only if it
+asks for what already is; nothing ever changes.
 
 --- /dev/null
 +++ b/include/net/unix_inet.h

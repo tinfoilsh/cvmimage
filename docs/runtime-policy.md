@@ -186,7 +186,10 @@ address, to a loopback one or to none in particular, and to no other; a
 socket at an address and one at none in particular share a port,
 `SO_REUSEPORT` is refused, and two UDP sockets do not share a port through
 `SO_REUSEADDR`, as an iperf3 UDP server or socat's `UDP-LISTEN` with `fork`
-expects. `SO_BINDTODEVICE` takes `eth0` and changes nothing, and refuses
+expects. The socket at an address takes what comes for that address ahead of
+the one at none in particular, whichever user each runs as, so user ids do
+not keep a container's ports from its own workers. `SO_BINDTODEVICE` takes
+`eth0` and changes nothing, and refuses
 `lo`. In the kernel nothing leaves a network namespace: what a socket sends
 to an address that is neither a loopback one nor its namespace's own comes to
 the relay, which knows the namespace by the gateway it came through and

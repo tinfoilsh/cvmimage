@@ -192,7 +192,10 @@ to an address that is neither a loopback one nor its namespace's own comes to
 the relay, which knows the namespace by the gateway it came through and
 carries it on. Whoever takes a connection or a datagram sees the address and
 port it came from, which the relay states when it opens a socket in the
-receiving namespace. The kernel keeps no gateway of its own and looks no
+receiving namespace. Nothing but data crosses these sockets: a program
+receives no descriptor, credential or other control message on one, and
+nothing from a sender that has no address and port. The kernel keeps no
+gateway of its own and looks no
 namespace up: before a container's first process runs, a hook that Docker
 adds from `/etc/cdi/tinfoil-network.json` leaves a helper in the container's
 network namespace, with no privilege and outside everything else of the

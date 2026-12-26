@@ -60,21 +60,25 @@ What must not happen.
    user namespace owns.
 4. A call reaches a namespace other than sock_net() of its socket. Every
    lookup is af_unix's own, by name, in that namespace.
-5. A program passes anything but payload. Its control messages are dropped
+5. Anything but payload crosses. A program's control messages are dropped
    or refused; credential, rights, timestamping and filter options are
-   refused; only buffer sizes, timeouts and SO_RCVLOWAT reach the inner.
-   What a sender that may use the names attaches is delivered.
-6. An inner gets a file, is replaced, or is released before its outer.
+   refused; only buffer sizes, timeouts and SO_RCVLOWAT reach the inner;
+   and a receive gives the inner no room for control messages, so none a
+   sender attached comes through.
+6. A program takes a connection or a datagram from a socket with no name
+   of this family, whose source would be anyone's to state. accept refuses
+   it (ECONNABORTED) and a receive drops it.
+7. An inner gets a file, is replaced, or is released before its outer.
    af_unix code that reads a socket's file is not reached: splice_read is
    not forwarded, and Landlock's scope for abstract unix sockets skips
    these names (security/landlock/task.c).
-7. The outer's lock is taken under an af_unix lock, or af_unix calls into
+8. The outer's lock is taken under an af_unix lock, or af_unix calls into
    the outer.
-8. Kernel code creates one of these sockets: create refuses it.
+9. Kernel code creates one of these sockets: create refuses it.
 
 Trusted: whoever may use the names. The gateway's answer byte becomes
 connect()'s errno, and the name a peer is bound at is the source a program
-sees; a name that holds no address and port reads as none.
+sees.
 
 Known: writing to a connection its listener has not yet accepted makes
 af_unix read the socket's sk_socket unlocked in unix_maybe_add_creds(), as
@@ -218,7 +222,7 @@ asks for what already is; nothing ever changes.
 +endif
 --- /dev/null
 +++ b/net/unix_inet/inet.c
-@@ -0,0 +1,985 @@
+@@ -0,0 +1,997 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* AF_INET sockets on a kernel without an IP stack: each owns an af_unix socket in its own namespace. */
 +
@@ -608,6 +612,7 @@ asks for what already is; nothing ever changes.
 +	struct sock *sk = sock->sk;
 +	struct net *net = sock_net(sk);
 +	struct sockaddr_storage from;
++	struct unix_inet_end peer;
 +	struct unix_inet_sock *o;
 +	struct socket *in;
 +	int err;
@@ -617,15 +622,20 @@ asks for what already is; nothing ever changes.
 +	err = kernel_accept(unix_inet(sk)->in, &in, arg->flags);
 +	if (err)
 +		return err;
-+	err = unix_inet_wrap(net, newsock, in);
++	unix_inet_parse(&from, kernel_getpeername(in, (struct sockaddr *)&from), &peer);
++	/* Whoever connected from no name of this family is no socket of it and not the relay. */
++	if (!peer.port)
++		err = -ECONNABORTED;
++	else
++		err = unix_inet_wrap(net, newsock, in);
 +	if (err) {
 +		sock_release(in);
 +		return err;
 +	}
 +	o = unix_inet(newsock->sk);
-+	unix_inet_parse(&from, kernel_getpeername(in, (struct sockaddr *)&from), &o->peer);
++	o->peer = peer;
 +	o->local = unix_inet(sk)->local;
-+	/* A listener at no address in particular took this at a loopback one from a loopback peer or one unknown, and else at the namespace's. */
++	/* A listener at no address in particular took this at a loopback one from a loopback peer or one bound at none, and else at the namespace's. */
 +	if (!o->local.addr && (!o->peer.addr || ipv4_is_loopback(o->peer.addr)))
 +		o->local.addr = htonl(INADDR_LOOPBACK);
 +	else if (!o->local.addr)
@@ -778,6 +788,8 @@ asks for what already is; nothing ever changes.
 +	if (err)
 +		return err;
 +	msg->msg_name = NULL;
++	/* With no room for control messages, none that a sender attached comes through. */
++	msg->msg_controllen = 0;
 +	return sock_recvmsg(unix_inet(sk)->in, msg, flags);
 +}
 +
@@ -939,6 +951,7 @@ asks for what already is; nothing ever changes.
 +	n = unix_inet_pending(sk);
 +	if (n)
 +		return n;
++	msg->msg_controllen = 0;
 +	for (;;) {
 +		msg->msg_name = &from;
 +		msg->msg_namelen = 0;
@@ -948,19 +961,22 @@ asks for what already is; nothing ever changes.
 +		msg->msg_namelen = 0;
 +		if (n == -ECONNREFUSED)
 +			sock_error(sk);
-+		if (n < 0 || !namelen)
++		if (n < 0)
 +			return n;
++		/* An empty read with no sender is the end that a shutdown makes, not a datagram. */
++		if (!n && !namelen && READ_ONCE(o->in->sk->sk_shutdown) & RCV_SHUTDOWN)
++			return 0;
 +		unix_inet_parse(&from, namelen, &end);
 +		lock_sock(sk);
 +		local = o->local;
 +		peer = o->peer;
 +		release_sock(sk);
-+		/* A connected socket takes datagrams from its peer alone; a sender bound at no address in particular is the peer if the peer is in the namespace. */
-+		if (!peer.addr)
++		/* A sender with no name of this family is no socket of it and not the relay. A connected socket takes datagrams from its peer alone; a sender bound at no address in particular is the peer if the peer is in the namespace. */
++		if (end.port && !peer.addr)
 +			break;
-+		if (end.port == peer.port && end.addr == peer.addr)
++		if (end.port && end.port == peer.port && end.addr == peer.addr)
 +			break;
-+		if (end.port == peer.port && !end.addr && unix_inet_local(net, peer.addr))
++		if (end.port && end.port == peer.port && !end.addr && unix_inet_local(net, peer.addr))
 +			break;
 +		if (flags & MSG_PEEK)
 +			kernel_recvmsg(o->in, &drop, NULL, 0, 0, MSG_DONTWAIT);

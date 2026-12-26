@@ -39,6 +39,7 @@ type servicePolicy struct {
 	deniedSyscalls           []uint32
 	restrictNamespaceOps     bool
 	allowedSocketDomains     []uint32
+	deniedSocketDomains      []uint32
 }
 
 // kernelManagementSyscalls are denied for every hardened service, including
@@ -125,8 +126,7 @@ var volumeServiceSyscalls = append([]uint32{
 
 // A non-nil empty boundCapabilities list means that no capabilities are
 // permitted. Boot is a one-shot privileged helper: its fixed set covers
-// device-mapper/mount operations, nftables, mapper-node creation, and setting
-// the clock.
+// device-mapper/mount operations, mapper-node creation, and setting the clock.
 func policyFor(service Service) (servicePolicy, bool) {
 	switch service {
 	case ServiceBoot:
@@ -135,33 +135,29 @@ func policyFor(service Service) (servicePolicy, bool) {
 			// Storage overlays need ownership changes and access to the
 			// volume's directories under the mounting process's credentials.
 			boundCapabilities: []int{
-				unix.CAP_SYS_ADMIN, unix.CAP_NET_ADMIN, unix.CAP_MKNOD,
+				unix.CAP_SYS_ADMIN, unix.CAP_MKNOD,
 				unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_FOWNER,
 				unix.CAP_SYS_TIME,
 			},
-			deniedSyscalls: kernelManagementSyscalls,
+			deniedSyscalls:       kernelManagementSyscalls,
+			allowedSocketDomains: []uint32{unix.AF_UNIX},
 		}, true
 	case ServiceContainers:
-		return restrictedServicePolicy(
-			[]int{unix.CAP_NET_ADMIN},
-			[]uint32{unix.AF_UNIX, unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK},
-		), true
+		return restrictedServicePolicy([]int{}, []uint32{unix.AF_UNIX}), true
 	case ServiceEgress:
+		// Without NET_BIND_SERVICE no vsock port below 1024 can be bound, and without NET_RAW no socket is the relay's.
 		return restrictedServicePolicy(
-			[]int{unix.CAP_NET_ADMIN},
-			[]uint32{unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK},
+			[]int{unix.CAP_NET_BIND_SERVICE, unix.CAP_NET_RAW},
+			[]uint32{unix.AF_UNIX, unix.AF_VSOCK, unix.AF_INET},
 		), true
 	case ServiceShim:
-		policy := restrictedServicePolicy(
-			[]int{unix.CAP_NET_BIND_SERVICE},
-			[]uint32{unix.AF_INET, unix.AF_INET6},
-		)
+		policy := restrictedServicePolicy([]int{}, []uint32{unix.AF_UNIX, unix.AF_INET})
 		policy.exposeAttestationDevices = true
 		return policy, true
 	case ServiceTime:
 		return restrictedServicePolicy(
 			[]int{unix.CAP_SYS_TIME},
-			[]uint32{unix.AF_INET, unix.AF_INET6},
+			[]uint32{unix.AF_UNIX},
 		), true
 	case ServiceVolumes:
 		return servicePolicy{
@@ -180,7 +176,7 @@ func policyFor(service Service) (servicePolicy, bool) {
 		// The container runtime keeps its other privileges. Exec recomputes
 		// its capabilities from the bounding set, so without this one no
 		// container, privileged or not, can change the clock set at boot.
-		return servicePolicy{droppedCapabilities: []int{unix.CAP_SYS_TIME}}, true
+		return servicePolicy{droppedCapabilities: []int{unix.CAP_SYS_TIME}, deniedSocketDomains: []uint32{unix.AF_VSOCK}}, true
 	default:
 		return servicePolicy{}, false
 	}
@@ -209,7 +205,7 @@ type serviceKernel interface {
 	dropBoundingCapability(int) error
 	setCapabilities([2]unix.CapUserData) error
 	setNoNewPrivileges() error
-	restrictSyscalls([]uint32, bool, []uint32) error
+	restrictSyscalls([]uint32, bool, []uint32, []uint32) error
 }
 
 func applyService(kernel serviceKernel, service Service) error {
@@ -259,11 +255,12 @@ func applyService(kernel serviceKernel, service Service) error {
 			return fmt.Errorf("set no_new_privileges for %s: %w", service, err)
 		}
 	}
-	if policy.deniedSyscalls != nil || policy.restrictNamespaceOps || policy.allowedSocketDomains != nil {
+	if policy.deniedSyscalls != nil || policy.restrictNamespaceOps || policy.allowedSocketDomains != nil || policy.deniedSocketDomains != nil {
 		if err := kernel.restrictSyscalls(
 			policy.deniedSyscalls,
 			policy.restrictNamespaceOps,
 			policy.allowedSocketDomains,
+			policy.deniedSocketDomains,
 		); err != nil {
 			return fmt.Errorf("restrict syscalls for %s: %w", service, err)
 		}

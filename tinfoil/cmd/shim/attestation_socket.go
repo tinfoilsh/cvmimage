@@ -70,9 +70,9 @@ func newLocalAttestationHandler(next http.Handler) http.Handler {
 	})
 }
 
-func serveWithAttestation(ctx context.Context, public *http.Server, listener net.Listener) error {
+func serveWithAttestation(ctx context.Context, public *http.Server, publicListener, listener net.Listener) error {
 	if listener == nil {
-		return serveUntilShutdown(ctx, public)
+		return serveUntilShutdown(ctx, public, publicListener)
 	}
 	defer listener.Close()
 	ctx, cancel := context.WithCancel(ctx)
@@ -88,7 +88,7 @@ func serveWithAttestation(ctx context.Context, public *http.Server, listener net
 		done <- serveLocalAttestation(ctx, local, listener)
 		cancel()
 	}()
-	publicErr := serveUntilShutdown(ctx, public)
+	publicErr := serveUntilShutdown(ctx, public, publicListener)
 	cancel()
 	return errors.Join(publicErr, <-done)
 }

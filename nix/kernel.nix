@@ -55,6 +55,12 @@ let
       ./patches/kernel-tdx-fast-quote-polling.patch
       ./patches/kernel-require-protected-time.patch
       ./patches/kernel-secure-tsc-frequency.patch
+      ./patches/kernel-vsock-rx-batching.patch
+      ./patches/kernel-vsock-hash-peer-port.patch
+      ./patches/kernel-vsock-shared-rx-ring.patch
+      ./patches/kernel-x86-optional-perf.patch
+      ./patches/kernel-no-netdev.patch
+      ./patches/kernel-unix-inet.patch
     ];
   };
 

@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -17,7 +16,6 @@ import (
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
 	"tinfoil/internal/dcode"
-	"tinfoil/internal/firewall"
 	tlsutil "tinfoil/internal/tls"
 )
 
@@ -55,26 +53,17 @@ func obtainCertificate(id *NodeIdentity, shimCfg *shimconfig.Config, externalCon
 			return fmt.Errorf("cert-proxy requires control-plane URL")
 		}
 		var httpChallengeDomains []string
-		var listenPort int
 		if shimCfg.TLSChallengeMode == "http" {
 			httpChallengeDomains = []string{id.Domain}
-			listenPort = boot.HTTPChallengePort
 		}
-		requestCertificate := func() (*tls.Certificate, error) {
-			mgr, err := tlsutil.NewCertProxyManager(
-				domains, boot.CacheDir, shimCfg.ControlPlane, id.TLSKey,
-				httpChallengeDomains, listenPort, certAuthToken,
-			)
-			if err != nil {
-				return nil, fmt.Errorf("creating cert proxy manager: %w", err)
-			}
-			return retryCertificate(mgr.Certificate, certProxyRetryInterval)
+		mgr, err := tlsutil.NewCertProxyManager(
+			domains, boot.CacheDir, shimCfg.ControlPlane, id.TLSKey,
+			httpChallengeDomains, boot.HTTPChallengeSocket, certAuthToken,
+		)
+		if err != nil {
+			return fmt.Errorf("creating cert proxy manager: %w", err)
 		}
-		if shimCfg.TLSChallengeMode == "http" {
-			cert, err = withHTTP01Firewall(requestCertificate)
-		} else {
-			cert, err = requestCertificate()
-		}
+		cert, err = retryCertificate(mgr.Certificate, certProxyRetryInterval)
 		if err != nil {
 			return fmt.Errorf("obtaining cert via cert-proxy: %w", err)
 		}
@@ -86,7 +75,7 @@ func obtainCertificate(id *NodeIdentity, shimCfg *shimconfig.Config, externalCon
 		mgr, err := tlsutil.NewCertManager(
 			domains, shimCfg.Email, boot.CacheDir, dir,
 			tlsutil.ChallengeMode(shimCfg.TLSChallengeMode),
-			boot.ShimListenPort, id.TLSKey,
+			boot.ShimListenPort, boot.HTTPChallengeSocket, id.TLSKey,
 			cfDNS, cfZone,
 		)
 		if err != nil {
@@ -170,21 +159,4 @@ func writeTLSArtifacts(cert *tls.Certificate, key *ecdsa.PrivateKey) error {
 
 	log.Println("TLS certificate and key written to ramdisk")
 	return nil
-}
-
-func withHTTP01Firewall(requestCertificate func() (*tls.Certificate, error)) (*tls.Certificate, error) {
-	return withHTTP01FirewallWith(firewall.Apply, requestCertificate)
-}
-
-func withHTTP01FirewallWith(run func(string) error, requestCertificate func() (*tls.Certificate, error)) (cert *tls.Certificate, retErr error) {
-	if err := run("add rule inet tinfoil http01 tcp dport 80 accept\n"); err != nil {
-		return nil, fmt.Errorf("opening HTTP-01 firewall: %w", err)
-	}
-	defer func() {
-		if err := run("flush chain inet tinfoil http01\n"); err != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("closing HTTP-01 firewall: %w", err))
-		}
-	}()
-
-	return requestCertificate()
 }

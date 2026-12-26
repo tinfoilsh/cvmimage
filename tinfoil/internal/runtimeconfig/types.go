@@ -17,6 +17,15 @@ type VolumeOverlay = sharedconfig.VolumeOverlay
 type Container = sharedconfig.Container
 type Healthcheck = sharedconfig.Healthcheck
 type AttestedKey = sharedconfig.AttestedKey
+type AllowEntry = sharedconfig.AllowEntry
+type InboundPort = sharedconfig.InboundPort
+type PortMapping = sharedconfig.PortMapping
+
+const (
+	AllowTLS = sharedconfig.AllowTLS
+	AllowTCP = sharedconfig.AllowTCP
+	AllowUDP = sharedconfig.AllowUDP
+)
 
 const AttestedKeysContainerDir = sharedconfig.AttestedKeysContainerDir
 
@@ -82,20 +91,20 @@ func ModelIsIsolated(config *Config, name string) bool {
 	return sharedconfig.ModelIsIsolated(config, name)
 }
 
-func ReservedDebugRuntimeEnabled(containerName string, debug bool) bool {
-	return sharedconfig.ReservedDebugRuntimeEnabled(containerName, options(debug))
-}
-
-func ShimUpstreamSet(config *Config) bool {
-	return sharedconfig.ShimUpstreamSet(config)
-}
-
 func HasReservedDebugContainer(config *Config) bool {
 	return sharedconfig.HasReservedDebugContainer(config)
 }
 
-func ParsePorts(ports []string) ([]sharedconfig.PortMapping, error) {
+func ParsePorts(ports []string) ([]PortMapping, error) {
 	return sharedconfig.ParsePorts(ports)
+}
+
+func ParseInboundPorts(ports []any) ([]InboundPort, error) {
+	return sharedconfig.ParseInboundPorts(ports)
+}
+
+func ParseAllow(entry string) (AllowEntry, error) {
+	return sharedconfig.ParseAllow(entry)
 }
 
 // SealOwner names the container allowed to extend the seal register and its

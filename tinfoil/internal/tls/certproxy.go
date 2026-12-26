@@ -32,7 +32,7 @@ type CertProxyManager struct {
 	controlPlaneURL      string
 	privateKey           *ecdsa.PrivateKey
 	httpChallengeDomains []string // domains needing HTTP-01 (empty = pure DNS proxy)
-	listenPort           int      // port for temp HTTP-01 challenge server
+	listenSocket         string   // socket for temp HTTP-01 challenge server
 	certAuthToken        string
 }
 
@@ -44,7 +44,7 @@ func NewCertProxyManager(
 	controlPlaneURL string,
 	privateKey *ecdsa.PrivateKey,
 	httpChallengeDomains []string,
-	listenPort int,
+	listenSocket string,
 	certAuthToken string,
 ) (*CertProxyManager, error) {
 	if len(domains) == 0 {
@@ -71,7 +71,7 @@ func NewCertProxyManager(
 		controlPlaneURL:      controlPlaneURL,
 		privateKey:           privateKey,
 		httpChallengeDomains: httpChallengeDomains,
-		listenPort:           listenPort,
+		listenSocket:         listenSocket,
 		certAuthToken:        certAuthToken,
 	}, nil
 }
@@ -210,7 +210,11 @@ func (m *CertProxyManager) obtainWithHTTPRelay(csrPEM []byte) ([]byte, error) {
 			ReadTimeout:       10 * time.Second,
 		}
 
-		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", m.listenPort))
+		if err := os.MkdirAll(filepath.Dir(m.listenSocket), 0o755); err != nil {
+			return nil, fmt.Errorf("failed to create HTTP challenge socket directory: %w", err)
+		}
+		_ = os.Remove(m.listenSocket)
+		ln, err := net.Listen("unix", m.listenSocket)
 		if err != nil {
 			return nil, fmt.Errorf("failed to bind HTTP challenge server: %w", err)
 		}

@@ -30,24 +30,22 @@ let
   # Keep library directories whole for NSS, provider, and other dlopen-only edges.
   ubuntuPayloadPaths = [
     "etc/bindresvport.blacklist"
-    "etc/netconfig"
     "etc/gai.conf"
     "etc/ld.so.conf"
     "etc/ld.so.conf.d"
     "etc/mke2fs.conf"
     "etc/ssl/openssl.cnf"
-    "usr/bin/ip"
     "usr/lib/ssl/cert.pem"
     "usr/lib/ssl/certs"
     "usr/lib/ssl/openssl.cnf"
     "usr/lib/ssl/private"
     "usr/lib/x86_64-linux-gnu"
     "usr/lib64/ld-linux-x86-64.so.2"
-    "usr/sbin/ip"
     "usr/sbin/ldconfig"
     "usr/sbin/mke2fs"
     "usr/sbin/mkfs.ext4"
-    "usr/sbin/nft"
+  ] ++ pkgs.lib.optionals gpuSupport [
+    "etc/netconfig"
   ];
 
   # The measured host owns CUDA, CDI, attestation, and fabric operation only.
@@ -95,6 +93,7 @@ let
 
   repositoryFiles = [
     { source = ../image/rootfs/etc/.pwd.lock; target = "etc/.pwd.lock"; mode = "0600"; }
+    { source = ../image/rootfs/etc/cdi/tinfoil-network.json; target = "etc/cdi/tinfoil-network.json"; mode = "0644"; }
     { source = ../image/rootfs/etc/containerd/config.toml; target = "etc/containerd/config.toml"; mode = "0644"; }
     { source = dockerConfig; target = "etc/docker/daemon.json"; mode = "0644"; }
     { source = accountFile ../image/rootfs/etc/group; target = "etc/group"; mode = "0644"; }
@@ -111,9 +110,7 @@ let
     { source = ../image/rootfs/etc/nvidia-container-runtime/config.toml; target = "etc/nvidia-container-runtime/config.toml"; mode = "0644"; }
   ];
 
-  repositoryReplacements = [
-    { source = ../image/rootfs/etc/nftables.conf; target = "etc/nftables.conf"; mode = "0644"; }
-  ] ++ pkgs.lib.optionals gpuSupport [
+  repositoryReplacements = pkgs.lib.optionals gpuSupport [
     { source = ../image/rootfs/usr/share/nvidia/nvswitch/fabricmanager.cfg; target = "usr/share/nvidia/nvswitch/fabricmanager.cfg"; mode = "0644"; }
   ];
 

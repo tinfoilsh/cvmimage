@@ -35,15 +35,18 @@ func TestShimInheritedUnixListener(t *testing.T) {
 			policy.deniedSyscalls,
 			policy.restrictNamespaceOps,
 			policy.allowedSocketDomains,
+			policy.deniedSocketDomains,
 		); err != nil {
 			t.Fatal(err)
 		}
-		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-		if fd >= 0 {
-			unix.Close(fd)
-		}
-		if !errors.Is(err, unix.EAFNOSUPPORT) {
-			t.Fatalf("creating a Unix socket returned %v, want EAFNOSUPPORT", err)
+		for _, domain := range []int{unix.AF_INET6, unix.AF_VSOCK} {
+			fd, err := unix.Socket(domain, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+			if fd >= 0 {
+				unix.Close(fd)
+			}
+			if !errors.Is(err, unix.EAFNOSUPPORT) {
+				t.Fatalf("creating a socket in domain %d returned %v, want EAFNOSUPPORT", domain, err)
+			}
 		}
 		file := os.NewFile(listenerFD, "attestation-listener")
 		listener, err := net.FileListener(file)

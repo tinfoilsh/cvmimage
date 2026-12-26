@@ -66,7 +66,7 @@ func TestRefreshUsesFixedEndpointAndFreshCredentialsEveryTime(t *testing.T) {
 	calls := 0
 	transport := transportFunc(func(r *http.Request) (*http.Response, error) {
 		calls++
-		require.Equal(t, refreshURL, r.URL.String())
+		require.Equal(t, RefreshURL, r.URL.String())
 		require.Equal(t, http.MethodPost, r.Method)
 		require.Equal(t, "Bearer refresh-secret", r.Header.Get("Authorization"))
 		body, err := io.ReadAll(r.Body)
@@ -119,7 +119,7 @@ func TestRefreshDoesNotForwardCredentialsOnRedirect(t *testing.T) {
 	config := &Config{Host: testHost, OrgID: "org_test", Token: "refresh-secret"}
 	_, err := config.Fetch(context.Background(), transportFunc(func(r *http.Request) (*http.Response, error) {
 		calls++
-		require.Equal(t, refreshURL, r.URL.String())
+		require.Equal(t, RefreshURL, r.URL.String())
 		result := response(http.StatusTemporaryRedirect, "")
 		result.Header.Set("Location", "https://evil.example")
 		return result, nil

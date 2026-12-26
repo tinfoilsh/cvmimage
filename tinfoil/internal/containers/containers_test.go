@@ -11,9 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moby/moby/api/types/container"
-	dockernetwork "github.com/moby/moby/api/types/network"
-
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
 	"tinfoil/internal/configtest"
@@ -31,7 +28,7 @@ func TestAttestedKeyMountsAreExclusiveReadOnly(t *testing.T) {
 		{Name: "ungranted", Image: "app"},
 	}}
 	for _, c := range cfg.Containers {
-		_, host, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+		_, host, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -74,7 +71,7 @@ containers:
 	}
 	for _, c := range config.Containers {
 		t.Run(c.Name, func(t *testing.T) {
-			_, host, _, _, err := buildContainerCreateSpec(c, config, &shimconfig.ExternalConfig{}, nil, false)
+			_, host, err := buildContainerCreateSpec(c, config, &shimconfig.ExternalConfig{}, nil, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -84,35 +81,6 @@ containers:
 			}
 			if !slices.Equal(host.Binds, want) {
 				t.Fatalf("mounts = %v, want %v", host.Binds, want)
-			}
-		})
-	}
-}
-
-func TestOnlyOptedInSSHBecomesDirect(t *testing.T) {
-	for _, test := range []struct {
-		name                          string
-		admin, inbound, debug, direct bool
-	}{
-		{"opt in", true, true, false, true},
-		{"no inbound", true, false, false, false},
-		{"ordinary container", false, true, false, true},
-		{"debug suppresses production mapping", true, true, true, false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			c := Container{Name: "workspace", Image: "app", CVMAdmin: test.admin, Networks: []string{"dev"}, Ports: []string{"22:22", "3000:3000"}}
-			cfg := &Config{Containers: []Container{c}, Networks: map[string]*runtimeconfig.NetworkSpec{"dev": {Egress: "closed"}}}
-			if test.inbound {
-				cfg.CVMNetwork.InboundPorts = []int{22}
-			}
-			_, host, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, test.debug)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ssh := host.PortBindings[dockernetwork.MustParsePort("22/tcp")][0]
-			app := host.PortBindings[dockernetwork.MustParsePort("3000/tcp")][0]
-			if ssh.HostIP.IsValid() == test.direct || app.HostIP.String() != containernet.PublishedHostIP {
-				t.Fatalf("wrong exposure: ssh=%+v app=%+v", ssh, app)
 			}
 		})
 	}
@@ -226,32 +194,13 @@ func TestParseDuration(t *testing.T) {
 	}
 }
 
-func TestNetworkCreateOptionsStaticShimNet(t *testing.T) {
-	opts := networkCreateOptions(containernet.ShimNetName)
-	if opts.IPAM == nil || len(opts.IPAM.Config) != 1 {
-		t.Fatalf("expected static shim-net IPAM config, got %+v", opts.IPAM)
-	}
-	if got := opts.IPAM.Config[0].Subnet.String(); got != containernet.ShimNetSubnetCIDR {
-		t.Errorf("subnet: got %q, want %q", got, containernet.ShimNetSubnetCIDR)
-	}
-	if got := opts.IPAM.Config[0].Gateway.String(); got != containernet.ShimNetGatewayIP {
-		t.Errorf("gateway: got %q, want %q", got, containernet.ShimNetGatewayIP)
-	}
-	if !opts.Internal {
-		t.Error("shim-net must be an internal network")
-	}
-	if networkCreateOptions("web").Internal {
-		t.Error("declared networks must stay routable for published ports and egress policy")
-	}
-}
-
 func TestBuildContainerCreateSpec_KeepsContainerLogsOnlyInDebugMode(t *testing.T) {
 	cfg := &Config{ShimCfg: &shimconfig.Config{UpstreamContainer: "model"}}
 	for _, c := range []Container{
 		{Name: "model", Image: "example.invalid/app"},
 		{Name: "admin", Image: "example.invalid/admin", CVMAdmin: true},
 	} {
-		_, host, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+		_, host, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 		if err != nil {
 			t.Fatalf("%s: buildContainerCreateSpec: %v", c.Name, err)
 		}
@@ -259,7 +208,7 @@ func TestBuildContainerCreateSpec_KeepsContainerLogsOnlyInDebugMode(t *testing.T
 			t.Errorf("%s: log driver = %q, want none outside debug mode", c.Name, host.LogConfig.Type)
 		}
 
-		_, host, _, _, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, true)
+		_, host, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, true)
 		if err != nil {
 			t.Fatalf("%s: buildContainerCreateSpec in debug mode: %v", c.Name, err)
 		}
@@ -269,101 +218,48 @@ func TestBuildContainerCreateSpec_KeepsContainerLogsOnlyInDebugMode(t *testing.T
 	}
 }
 
-func TestBuildContainerCreateSpec_ResolverFollowsEgress(t *testing.T) {
+func TestBuildContainerCreateSpec_JoinsItsLink(t *testing.T) {
 	cfg := &Config{
 		ShimCfg: &shimconfig.Config{UpstreamContainer: "model"},
 		Networks: map[string]*NetworkSpec{
 			"ipc":     {Egress: "closed"},
-			"control": {Egress: "allowlist"},
+			"control": {Egress: "allowlist", Allow: []string{"example.com"}},
 			"web":     {Egress: "open"},
 		},
 	}
+	open := []netip.Addr{netip.MustParseAddr(containernet.PrimaryResolver), netip.MustParseAddr(containernet.SecondaryResolver)}
 	tests := []struct {
 		name      string
 		container string
 		networks  []string
-		isolated  bool
+		resolvers []netip.Addr
+		trusts    bool
 	}{
-		{"shim upstream only", "model", nil, true},
-		{"closed network", "worker", []string{"ipc"}, true},
-		{"shim upstream on a closed network", "model", []string{"ipc"}, true},
-		{"allowlist network", "worker", []string{"control"}, false},
-		{"open network", "worker", []string{"web"}, false},
-		{"closed and open networks", "worker", []string{"ipc", "web"}, false},
-		{"no network", "worker", nil, false},
+		{"shim upstream only", "model", nil, noResolver, false},
+		{"closed network", "worker", []string{"ipc"}, noResolver, false},
+		{"allowlist network", "worker", []string{"control"}, noResolver, true},
+		{"open network", "worker", []string{"web"}, open, false},
+		{"both networks", "worker", []string{"ipc", "web"}, open, false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			c := Container{Name: test.container, Image: "example.invalid/app", Networks: test.networks}
-			_, host, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+			cfg.Containers = []Container{c}
+			_, host, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 			if err != nil {
 				t.Fatalf("buildContainerCreateSpec: %v", err)
 			}
-			if got := slices.Equal(host.DNS, []netip.Addr{noEgressResolver}); got != test.isolated {
-				t.Fatalf("DNS = %v, isolated resolver = %t, want %t", host.DNS, got, test.isolated)
+			want := map[string]string{containernet.AddressSysctl: "172.16.0.2"}
+			if host.NetworkMode != networkNone || !maps.Equal(host.Sysctls, want) {
+				t.Fatalf("NetworkMode = %q, Sysctls = %v, want %v", host.NetworkMode, host.Sysctls, want)
 			}
-			if !test.isolated && len(host.DNS) != 0 {
-				t.Fatalf("DNS = %v, want the engine default", host.DNS)
+			if !slices.Equal(host.DNS, test.resolvers) || slices.Equal(host.DNSOptions, noResolverOptions) != slices.Equal(test.resolvers, noResolver) {
+				t.Fatalf("DNS = %v with options %v, want %v", host.DNS, host.DNSOptions, test.resolvers)
 			}
-		})
-	}
-}
-
-func TestBuildContainerCreateSpec_KeepsCongestionWindowAfterIdle(t *testing.T) {
-	cfg := &Config{
-		ShimCfg:  &shimconfig.Config{UpstreamContainer: "model"},
-		Networks: map[string]*NetworkSpec{"web": {Egress: "open"}},
-	}
-	tests := []struct {
-		name      string
-		container Container
-		debug     bool
-	}{
-		{"shim upstream only", Container{Name: "model", Image: "example.invalid/app"}, false},
-		{"open network", Container{Name: "worker", Image: "example.invalid/app", Networks: []string{"web"}}, false},
-		{"no network", Container{Name: "worker", Image: "example.invalid/app"}, false},
-		{"administrator", Container{Name: "admin", Image: "example.invalid/admin", CVMAdmin: true, Networks: []string{"web"}}, false},
-		{"debug toolbox", Container{Name: reservedDebugContainerName, Image: "example.invalid/installer"}, true},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			_, host, _, _, err := buildContainerCreateSpec(test.container, cfg, &shimconfig.ExternalConfig{}, nil, test.debug)
-			if err != nil {
-				t.Fatalf("buildContainerCreateSpec: %v", err)
-			}
-			if want := map[string]string{"net.ipv4.tcp_slow_start_after_idle": "0"}; !maps.Equal(host.Sysctls, want) {
-				t.Fatalf("Sysctls = %v, want %v", host.Sysctls, want)
+			if got := slices.Contains(host.Binds, boot.EgressCADir+":"+boot.EgressCADir+":ro"); got != test.trusts {
+				t.Fatalf("relay's CA mounted = %t, want %t", got, test.trusts)
 			}
 		})
-	}
-}
-
-func TestNetworkSysctlsNeedOwnNamespace(t *testing.T) {
-	for mode, own := range map[container.NetworkMode]bool{
-		"none": true, "bridge": true, "web": true,
-		"host": false, "container:other": false,
-	} {
-		if got := networkSysctls(mode) != nil; got != own {
-			t.Errorf("mode %q: sysctls set = %t, want %t", mode, got, own)
-		}
-	}
-}
-
-func TestEndpointSettingsPinsShimUpstreamIP(t *testing.T) {
-	ep := endpointSettings(containernet.ShimNetName, 0)
-	if ep.IPAMConfig == nil {
-		t.Fatal("expected shim-net endpoint IPAM config")
-	}
-	if got := ep.IPAMConfig.IPv4Address.String(); got != containernet.ShimUpstreamIP {
-		t.Errorf("upstream IP: got %q, want %q", got, containernet.ShimUpstreamIP)
-	}
-
-	regular := endpointSettings("web", 100)
-	if regular.IPAMConfig != nil {
-		t.Fatalf("regular networks should not pin IPAM, got %+v", regular.IPAMConfig)
-	}
-	if regular.GwPriority != 100 {
-		t.Errorf("GwPriority: got %d, want 100", regular.GwPriority)
 	}
 }
 
@@ -375,18 +271,9 @@ func TestBuildContainerCreateSpec_DebugInstallerGetsFixedRuntime(t *testing.T) {
 		Volumes: []string{debugDockerSocketBind},
 	}
 
-	containerConfig, hostConfig, networkingConfig, rest, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, true)
+	containerConfig, hostConfig, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, true)
 	if err != nil {
 		t.Fatalf("buildContainerCreateSpec: %v", err)
-	}
-	if networkingConfig != nil {
-		t.Fatalf("expected no networking config, got %+v", networkingConfig)
-	}
-	if len(rest) != 0 {
-		t.Fatalf("expected no follow-on networks, got %v", rest)
-	}
-	if hostConfig.NetworkMode != container.NetworkMode("bridge") {
-		t.Fatalf("NetworkMode = %q, want bridge", hostConfig.NetworkMode)
 	}
 	if !hostConfig.ReadonlyRootfs {
 		t.Fatal("ReadonlyRootfs = false, want true default")
@@ -401,16 +288,8 @@ func TestBuildContainerCreateSpec_DebugInstallerGetsFixedRuntime(t *testing.T) {
 		t.Fatalf("Binds = %v, want exact docker socket bind", hostConfig.Binds)
 	}
 
-	port := dockernetwork.MustParsePort(reservedDebugPort)
-	if _, ok := containerConfig.ExposedPorts[port]; !ok {
-		t.Fatalf("ExposedPorts = %v, want %s", containerConfig.ExposedPorts, port)
-	}
-	bindings := hostConfig.PortBindings[port]
-	if len(bindings) != 1 || bindings[0].HostPort != "2222" {
-		t.Fatalf("PortBindings[%s] = %v, want host port 2222", port, bindings)
-	}
-	if bindings[0].HostIP.IsValid() {
-		t.Fatalf("HostIP = %s, want unset", bindings[0].HostIP)
+	if len(containerConfig.ExposedPorts) != 0 || len(hostConfig.PortBindings) != 0 {
+		t.Fatalf("the relay reaches the toolbox at its address, not through Docker: exposed=%v bindings=%v", containerConfig.ExposedPorts, hostConfig.PortBindings)
 	}
 	if len(hostConfig.Devices) != 0 {
 		t.Fatalf("Devices = %v, want no synthesized device mappings", hostConfig.Devices)
@@ -424,7 +303,7 @@ func TestBuildContainerCreateSpec_ProductionInstallerKeepsRuntimeClosed(t *testi
 		Image: "example.invalid/installer",
 	}
 
-	containerConfig, hostConfig, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	containerConfig, hostConfig, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatalf("buildContainerCreateSpec: %v", err)
 	}
@@ -452,38 +331,36 @@ func TestBuildContainerCreateSpec_CVMAdmin(t *testing.T) {
 				Networks: map[string]*NetworkSpec{"dev": {Egress: "open"}},
 				Volumes:  []runtimeconfig.VolumeSpec{{Name: "workspace"}},
 			}
-			cc, hc, network, rest, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
+			cc, hc, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cc.User != "0:0" || !hc.Privileged || hc.PidMode != "" || hc.NetworkMode != "dev" || hc.ReadonlyRootfs {
+			if cc.User != "0:0" || !hc.Privileged || hc.PidMode != "" || hc.NetworkMode != networkNone || hc.ReadonlyRootfs {
 				t.Fatalf("admin profile: user=%q host=%+v", cc.User, hc)
 			}
 			if len(hc.CapDrop) != 0 || len(hc.SecurityOpt) != 1 || hc.SecurityOpt[0] != "no-new-privileges:false" {
 				t.Fatalf("admin privilege restrictions: caps=%v security=%v", hc.CapDrop, hc.SecurityOpt)
 			}
-			if network == nil || len(network.EndpointsConfig) != 1 || network.EndpointsConfig["dev"] == nil || network.EndpointsConfig["dev"].GwPriority != openEgressGwPriority || !slices.Equal(rest, []string{containernet.ShimNetName}) {
-				t.Fatalf("admin lost declared egress or shim bridge: network=%+v rest=%v", network, rest)
+			if slices.Equal(hc.DNSOptions, noResolverOptions) {
+				t.Fatalf("admin lost declared egress: DNS=%v options=%v", hc.DNS, hc.DNSOptions)
 			}
-			port := dockernetwork.MustParsePort("2222/tcp")
-			bindings := hc.PortBindings[port]
-			_, exposed := cc.ExposedPorts[port]
-			if !exposed || len(cc.ExposedPorts) != 1 || len(hc.PortBindings) != 1 || len(bindings) != 1 || bindings[0].HostPort != "2022" || bindings[0].HostIP.String() != containernet.PublishedHostIP {
-				t.Fatalf("admin SSH must retain loopback-only publishing: exposed=%v bindings=%v", cc.ExposedPorts, hc.PortBindings)
+			if len(cc.ExposedPorts) != 0 || len(hc.PortBindings) != 0 {
+				t.Fatalf("a published port must stay reachable over the container's link only: exposed=%v bindings=%v", cc.ExposedPorts, hc.PortBindings)
 			}
 			if want := []string{boot.PublicDir + ":/tinfoil:ro", boot.LifecycleSocketDir + ":" + boot.LifecycleSocketDir + ":ro", boot.VolumeDataDir + "/workspace:/workspace:rslave", boot.VolumeControlDir + "/workspace:" + boot.VolumeControlDir + "/workspace:ro"}; !slices.Equal(hc.Binds, want) {
 				t.Fatalf("admin must have only the lifecycle socket and declared mounts: got %v, want %v", hc.Binds, want)
 			}
 			readOnly := true
 			c.ReadOnly = &readOnly
-			_, hc, _, _, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
+			_, hc, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
 			if err != nil || !hc.ReadonlyRootfs {
 				t.Fatalf("explicit read_only lost: host=%+v err=%v", hc, err)
 			}
 			c.Networks, c.Ports, cfg.ShimCfg = nil, nil, nil
-			_, hc, network, rest, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
-			if err != nil || hc.NetworkMode != "none" || network != nil || len(rest) != 0 || len(hc.PortBindings) != 0 {
-				t.Fatalf("admin without networks must remain disconnected: host=%+v network=%+v rest=%v err=%v", hc, network, rest, err)
+			cfg.Containers = []Container{c}
+			_, hc, err = buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, debug)
+			if err != nil || !slices.Equal(hc.DNSOptions, noResolverOptions) || len(hc.PortBindings) != 0 {
+				t.Fatalf("admin without networks must remain disconnected: host=%+v err=%v", hc, err)
 			}
 		}
 	}
@@ -495,15 +372,15 @@ func TestCVMAdminDoesNotChangeOtherContainers(t *testing.T) {
 		ShimCfg:    &shimconfig.Config{UpstreamContainer: "app"},
 		Containers: []Container{c, {Name: "admin", CVMAdmin: true}},
 	}
-	cc, hc, network, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	cc, hc, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if hc.Privileged || hc.PidMode == "host" || !hc.ReadonlyRootfs || cc.User != "" || !slices.Contains(hc.CapDrop, "ALL") || !slices.Contains(hc.SecurityOpt, "no-new-privileges:true") {
 		t.Fatalf("ordinary container privileges changed: user=%q host=%+v", cc.User, hc)
 	}
-	if !runtimeconfig.ShimUpstreamSet(cfg) || network == nil || hc.NetworkMode != containernet.ShimNetName {
-		t.Fatalf("ordinary upstream lost shim-net: host=%+v network=%+v", hc, network)
+	if hc.NetworkMode != networkNone || hc.Sysctls[containernet.AddressSysctl] == "" {
+		t.Fatalf("ordinary upstream lost its link: host=%+v", hc)
 	}
 	if slices.Contains(hc.Binds, debugDockerSocketBind) || slices.Contains(hc.Binds, "/:/host") {
 		t.Fatalf("ordinary container received admin binds: %v", hc.Binds)
@@ -518,7 +395,7 @@ func TestBuildContainerCreateSpec_BindsOnlyGrantedModels(t *testing.T) {
 		Models: []string{"private-model"},
 	}
 
-	_, hostConfig, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	_, hostConfig, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatalf("buildContainerCreateSpec: %v", err)
 	}
@@ -527,7 +404,7 @@ func TestBuildContainerCreateSpec_BindsOnlyGrantedModels(t *testing.T) {
 		t.Fatalf("Binds = %v, want %q", hostConfig.Binds, want)
 	}
 
-	_, ungrantedHostConfig, _, _, err := buildContainerCreateSpec(Container{
+	_, ungrantedHostConfig, err := buildContainerCreateSpec(Container{
 		Name:  "sidecar",
 		Image: "example.invalid/sidecar",
 	}, cfg, &shimconfig.ExternalConfig{}, nil, false)
@@ -541,24 +418,16 @@ func TestBuildContainerCreateSpec_BindsOnlyGrantedModels(t *testing.T) {
 	}
 }
 
-func TestBuildContainerCreateSpec_PublishesDeclaredPorts(t *testing.T) {
-	cfg := &Config{Networks: map[string]*NetworkSpec{"app": {Egress: "closed"}}}
+func TestBuildContainerCreateSpec_DeclaredPortsUseLink(t *testing.T) {
 	c := Container{Name: "sandbox", Image: "example.invalid/sandbox", Networks: []string{"app"}, Ports: []string{"2022:22"}}
+	cfg := &Config{Networks: map[string]*NetworkSpec{"app": {Egress: "closed"}}, Containers: []Container{c}}
 
-	containerConfig, hostConfig, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	_, hostConfig, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatalf("buildContainerCreateSpec: %v", err)
 	}
-	port := dockernetwork.MustParsePort("22/tcp")
-	if _, ok := containerConfig.ExposedPorts[port]; !ok {
-		t.Fatalf("ExposedPorts = %v, want %s", containerConfig.ExposedPorts, port)
-	}
-	bindings := hostConfig.PortBindings[port]
-	if len(bindings) != 1 || bindings[0].HostPort != "2022" {
-		t.Fatalf("PortBindings[%s] = %v, want host port 2022", port, bindings)
-	}
-	if bindings[0].HostIP.String() != containernet.PublishedHostIP {
-		t.Fatalf("HostIP = %s, want %s", bindings[0].HostIP, containernet.PublishedHostIP)
+	if len(hostConfig.PortBindings) != 0 {
+		t.Fatalf("PortBindings = %v, want the port reachable over the container's link only", hostConfig.PortBindings)
 	}
 }
 
@@ -574,7 +443,7 @@ func TestBuildContainerCreateSpec_DeclaredVolumeBecomesPropagatedBind(t *testing
 		PersistentVolumes: []string{"workspace:/workspace"},
 	}
 
-	_, hostConfig, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	_, hostConfig, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatalf("buildContainerCreateSpec: %v", err)
 	}
@@ -594,18 +463,16 @@ func TestBuildContainerCreateSpec_DeclaredVolumeBecomesPropagatedBind(t *testing
 
 func TestNonAdminSSHServiceGetsOnlyDeclaredExposure(t *testing.T) {
 	c := Container{Name: "monitor", Image: "app", User: "65532:65532", Networks: []string{"upstream"}, Ports: []string{"22:2223", "8080:8080"}}
-	cfg := &Config{Containers: []Container{c}, CVMNetwork: runtimeconfig.CVMNetworkConfig{InboundPorts: []int{443, 22}}, Networks: map[string]*runtimeconfig.NetworkSpec{"upstream": {Egress: "open"}}}
-	_, host, _, _, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
+	cfg := &Config{Containers: []Container{c}, CVMNetwork: runtimeconfig.CVMNetworkConfig{InboundPorts: []any{443, 22}}, Networks: map[string]*runtimeconfig.NetworkSpec{"upstream": {Egress: "open"}}}
+	_, host, err := buildContainerCreateSpec(c, cfg, &shimconfig.ExternalConfig{}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if host.Privileged || len(host.CapAdd) != 0 || host.PidMode.IsHost() {
 		t.Fatalf("SSH grants administrator privileges: %+v", host)
 	}
-	direct := host.PortBindings[dockernetwork.MustParsePort("2223/tcp")][0]
-	private := host.PortBindings[dockernetwork.MustParsePort("8080/tcp")][0]
-	if direct.HostIP.IsValid() || direct.HostPort != "22" || private.HostIP.String() != containernet.PublishedHostIP {
-		t.Fatalf("wrong exposure: direct=%+v private=%+v", direct, private)
+	if len(host.PortBindings) != 0 {
+		t.Fatalf("direct SSH is translated by the CVM's firewall, not published by Docker: %+v", host.PortBindings)
 	}
 }
 

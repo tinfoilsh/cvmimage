@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/boot"
+	"tinfoil/internal/containernet"
 )
 
 const (
@@ -49,7 +50,6 @@ var runtimeMounts = []runtimeMount{
 	{"tmpfs", "/dev/shm", "tmpfs", syscall.MS_NOSUID | syscall.MS_NODEV, "mode=1777,size=512M", true},
 	{"devpts", "/dev/pts", "devpts", syscall.MS_NOSUID | syscall.MS_NOEXEC, "mode=0620,ptmxmode=0666,newinstance", true},
 	{"mqueue", "/dev/mqueue", "mqueue", syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC, "", false},
-	{"hugetlbfs", "/dev/hugepages", "hugetlbfs", syscall.MS_NOSUID | syscall.MS_NODEV, "mode=1770,gid=0", false},
 	{"configfs", "/sys/kernel/config", "configfs", syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC, "", true},
 	{"cgroup2", "/sys/fs/cgroup", "cgroup2", syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC, "", true},
 }
@@ -57,6 +57,8 @@ var runtimeMounts = []runtimeMount{
 // sysctlPolicy is compiled into the measured PID 1 binary. Keeping the exact
 // procfs paths here avoids shipping a configuration-language parser.
 var sysctlPolicy = []sysctlSetting{
+	{path: "net/unix/inet_address", value: containernet.CVMAddress},
+	{path: containernet.DatagramQueueSysctl, value: containernet.DatagramQueue},
 	{path: "fs/protected_hardlinks", value: "1"},
 	{path: "fs/protected_symlinks", value: "1"},
 	{path: "fs/protected_regular", value: "2"},
@@ -66,17 +68,14 @@ var sysctlPolicy = []sysctlSetting{
 	{path: "kernel/oops_limit", value: "1"},
 	{path: "kernel/panic_on_oops", value: "1"},
 	{path: "kernel/panic_on_warn", value: "0"},
-	{path: "kernel/perf_event_paranoid", value: "4"},
 	{path: "kernel/printk", value: "4 4 1 7"},
 	{path: "kernel/unprivileged_bpf_disabled", value: "1"},
 	{path: "kernel/unprivileged_userns_clone", value: "0"},
 	{path: "kernel/warn_limit", value: "10"},
 	{path: "kernel/yama/ptrace_scope", value: "1"},
 	{path: "net/core/bpf_jit_harden", value: "2"},
-	{path: "net/core/default_qdisc", value: "fq_codel", optional: true},
-	{path: "net/ipv4/ip_forward", value: "1"},
-	{path: "net/ipv4/conf/default/rp_filter", value: "2"},
-	{path: "net/ipv4/conf/all/rp_filter", value: "2"},
+	// Written once, before any namespace exists: every container namespace then has no vsock transport to the host.
+	{path: "net/vsock/child_ns_mode", value: "local"},
 	{path: "vm/max_map_count", value: "1048576"},
 	{path: "vm/mmap_min_addr", value: "65536"},
 }

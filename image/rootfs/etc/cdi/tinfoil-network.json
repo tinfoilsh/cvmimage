@@ -1,0 +1,22 @@
+{
+  "cdiVersion": "0.6.0",
+  "kind": "tinfoil.sh/network",
+  "devices": [
+    {
+      "name": "relay",
+      "containerEdits": {
+        "hooks": [
+          {
+            "hookName": "createRuntime",
+            "path": "/usr/bin/tinfoil-egress",
+            "args": [
+              "tinfoil-egress",
+              "hook"
+            ],
+            "timeout": 60
+          }
+        ]
+      }
+    }
+  ]
+}

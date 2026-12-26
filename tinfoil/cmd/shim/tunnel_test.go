@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/tinfoilsh/encrypted-http-body-protocol/identity"
@@ -34,28 +36,15 @@ func writeRuntimeConfig(t *testing.T, body string) string {
 	return path
 }
 
-func TestPublishedPorts(t *testing.T) {
-	targets, err := publishedPorts(writeRuntimeConfig(t, `{"containers":[{"name":"sandbox","ports":["2300:25565","2301:8080"]},{"name":"quiet"}]}`))
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if len(targets) != 2 || !targets["2300"] || !targets["2301"] {
-		t.Fatalf("targets = %v", targets)
-	}
-	if _, err := publishedPorts(writeRuntimeConfig(t, `{"containers":[{"name":"sandbox","ports":["25565"]}]}`)); err == nil {
-		t.Fatal("expected an error for a port without a mapping")
-	}
-}
-
 func TestPublishedPortsReadsJSONConfig(t *testing.T) {
-	targets, err := publishedPorts(writeRuntimeConfig(t, string(configtest.JSON(t, configtest.Workload))))
+	targets, links, err := publishedPorts(writeRuntimeConfig(t, string(configtest.JSON(t, configtest.Workload))))
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if len(targets) != 2 || !targets["2300"] || !targets["2301"] {
-		t.Fatalf("targets = %v", targets)
+	if want := map[string]portal{"2300": {address: "172.16.0.2", port: 25565}, "2301": {address: "172.16.0.2", port: 8080}}; !maps.Equal(targets, want) || !links["app"].Address.IsValid() {
+		t.Fatalf("targets = %v, links = %v", targets, links)
 	}
-	if _, err := publishedPorts(writeRuntimeConfig(t, configtest.Workload)); err == nil {
+	if _, _, err := publishedPorts(writeRuntimeConfig(t, configtest.Workload)); err == nil {
 		t.Fatal("YAML config accepted")
 	}
 }
@@ -84,16 +73,13 @@ func echoListener(t *testing.T) int {
 
 func tunnelServer(t *testing.T, port int, validator key.Validator) *httptest.Server {
 	t.Helper()
-	targets, err := publishedPorts(writeRuntimeConfig(t, fmt.Sprintf(`{"containers":[{"name":"echo","ports":["%d:9"]}]}`, port)))
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
+	targets := map[string]portal{strconv.Itoa(port): loopback(t, fmt.Sprintf("127.0.0.1:%d", port))}
 	id, err := identity.NewIdentity()
 	if err != nil {
 		t.Fatalf("creating identity: %v", err)
 	}
 	shim := NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil,
-		&config.Config{UpstreamPort: 9999}, &config.ExternalConfig{}, "127.0.0.1:9999", targets)
+		&config.Config{UpstreamPort: 9999}, &config.ExternalConfig{}, loopback(t, "127.0.0.1:9999"), targets)
 
 	server := httptest.NewUnstartedServer(shim)
 	server.EnableHTTP2 = true

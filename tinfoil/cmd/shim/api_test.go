@@ -62,7 +62,7 @@ func testAuthServer(t *testing.T, validator key.Validator, authenticatedEndpoint
 		AuthenticatedEndpoints: &authenticatedEndpoints,
 	}
 	extCfg := &config.ExternalConfig{}
-	return NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, extCfg, "127.0.0.1:9999", nil)
+	return NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, extCfg, loopback(t, "127.0.0.1:9999"), nil)
 }
 
 func testServer(t *testing.T, paths []string, upstreamPort int) http.Handler {
@@ -84,7 +84,7 @@ func testFullServer(t *testing.T, paths []string, upstreamPort int) http.Handler
 	}
 	extCfg := &config.ExternalConfig{}
 	upstreamAddr := fmt.Sprintf("127.0.0.1:%d", upstreamPort)
-	return NewShimServer(nil, nil, tinfoilattestation.Identity{}, 0, id, nil, staticCollateralSource{}, cfg, extCfg, upstreamAddr, nil)
+	return NewShimServer(nil, nil, tinfoilattestation.Identity{}, 0, id, nil, staticCollateralSource{}, cfg, extCfg, loopback(t, upstreamAddr), nil)
 }
 
 func testObservabilityServer(t *testing.T, paths []string) http.Handler {
@@ -349,7 +349,7 @@ func TestScopedAuthLeavesEveryCredentialToTheControlPlane(t *testing.T) {
 			online := &fakeValidator{err: &key.ValidationError{StatusCode: http.StatusForbidden}}
 			cfg := &config.Config{ControlPlane: control.URL, Authenticated: true, ScopedAuth: scoped}
 			validator := newKeyValidator(cfg, controlURL, online)
-			handler := NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, upstream.Listener.Addr().String(), nil)
+			handler := NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, loopback(t, upstream.Listener.Addr().String()), nil)
 			send := func(credential string) int {
 				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
 				req.Header.Set("Authorization", "Bearer "+credential)
@@ -565,7 +565,7 @@ func TestValidationFailurePreservesStatusThroughEHBP(t *testing.T) {
 					t.Fatal(err)
 				}
 				validator := &fakeValidator{err: &key.ValidationError{StatusCode: tc.err.status, Type: tc.err.errType, Code: tc.err.code, Message: tc.err.message}}
-				handler := NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, &config.Config{}, &config.ExternalConfig{}, "", nil)
+				handler := NewShimServer(validator, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, &config.Config{}, &config.ExternalConfig{}, portal{}, nil)
 				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
 				req.Header.Set("Authorization", "Bearer test-key")
 				var requestContext *identity.RequestContext
@@ -627,7 +627,7 @@ func TestLocalRateLimitSendsRetryAfter(t *testing.T) {
 	cfg := &config.Config{UpstreamPort: 9999}
 	// One token per minute with a burst of one: the second request is over budget.
 	limiter := NewRateLimiter(1.0/60, 1)
-	handler := NewShimServer(nil, limiter, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, "127.0.0.1:9999", nil)
+	handler := NewShimServer(nil, limiter, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, loopback(t, "127.0.0.1:9999"), nil)
 
 	send := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
@@ -709,7 +709,7 @@ func TestPreflightAnswerIsReusable(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{UpstreamPort: 9999, OriginDomains: []string{allowed}}
-	handler := NewShimServer(nil, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, "127.0.0.1:9999", nil)
+	handler := NewShimServer(nil, nil, tinfoilattestation.Identity{}, 0, id, nil, nil, cfg, &config.ExternalConfig{}, loopback(t, "127.0.0.1:9999"), nil)
 
 	cases := []struct {
 		origin string

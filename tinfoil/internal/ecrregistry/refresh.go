@@ -18,7 +18,7 @@ import (
 const (
 	SecretName       = "ECR_REGISTRY_AUTH"
 	ConfigFileName   = "ecr-refresh.json"
-	refreshURL       = "https://api.tinfoil.sh/api/internal/registry/ecr/token"
+	RefreshURL       = "https://api.tinfoil.sh/api/internal/registry/ecr/token"
 	refreshTimeout   = 45 * time.Second
 	requestTimeout   = 12 * time.Second
 	minimumLifetime  = 5 * time.Minute
@@ -125,7 +125,7 @@ func (c *Config) Fetch(ctx context.Context, transport http.RoundTripper) (*Crede
 }
 
 func (c *Config) fetchOnce(ctx context.Context, client *http.Client, body []byte) (*Credentials, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, refreshURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, RefreshURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, false, fmt.Errorf("creating ECR refresh request")
 	}

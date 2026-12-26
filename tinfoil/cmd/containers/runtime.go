@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,7 +15,6 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
-	"tinfoil/internal/egress"
 	"tinfoil/internal/runtimeconfig"
 )
 
@@ -55,20 +55,7 @@ func writeRuntimeArtifacts(config *runtimeconfig.Config, source []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(boot.ShimConfigPath, shimSettings, 0o644); err != nil {
-		return err
-	}
-	allowlists := map[string][]string{}
-	for name, network := range config.Networks {
-		if network != nil && network.Egress == "allowlist" {
-			allowlists[name] = network.Allow
-		}
-	}
-	data, err := egress.Encode(allowlists)
-	if err != nil {
-		return err
-	}
-	return atomicWrite(boot.EgressConfigPath, data, 0o600)
+	return atomicWrite(boot.ShimConfigPath, shimSettings, 0o644)
 }
 
 func restartRuntimeServices(ctx context.Context) error {
@@ -154,6 +141,26 @@ func restartFromPIDFile(ctx context.Context, path string) error {
 
 func signalProcessGroup(pid int, signal syscall.Signal) error {
 	return syscall.Kill(-pid, signal)
+}
+
+// waitForRelay returns once the restarted relay takes connections; image pulls, which go through it, start next.
+func waitForRelay(ctx context.Context) error {
+	deadline := time.NewTimer(restartWaitTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(restartPollInterval)
+	defer ticker.Stop()
+	for {
+		if conn, err := net.Dial("unix", boot.EgressSocket); err == nil {
+			return conn.Close()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("waiting for the relay at %s", boot.EgressSocket)
+		case <-ticker.C:
+		}
+	}
 }
 
 func waitForReplacementPID(ctx context.Context, path string, previous *serviceInstance) error {

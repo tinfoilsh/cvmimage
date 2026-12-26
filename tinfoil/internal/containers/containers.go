@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/netip"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,7 +20,6 @@ import (
 	dockerconfig "github.com/docker/cli/cli/config"
 	"github.com/docker/go-units"
 	"github.com/moby/moby/api/types/container"
-	dockernetwork "github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
 	"tinfoil/internal/boot"
@@ -33,123 +31,20 @@ import (
 )
 
 const (
-	healthPollInterval         = time.Second
-	defaultPidsLimit     int64 = 65536
-	openEgressGwPriority       = 100
+	healthPollInterval       = time.Second
+	defaultPidsLimit   int64 = 65536
+	// networkNone leaves a container no Docker network: the kernel gives its namespace sockets by its settings.
+	networkNone = "none"
 )
 
-// A container's network namespace starts with the kernel's defaults, not the
-// CVM's settings. At its default of 1, this setting makes a connection that
-// was idle send again from its initial congestion window.
-const (
-	slowStartAfterIdleSysctl = "net.ipv4.tcp_slow_start_after_idle"
-	slowStartAfterIdleOff    = "0"
-)
+// trustStoreVariables point the usual TLS libraries at the egress bundle.
+var trustStoreVariables = []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"}
 
 // containerLogsOff keeps no container output. Nothing in the CVM reads it
 // outside debug mode, and it can hold whatever a workload prints about the
 // requests it serves. Debug mode leaves Docker's default, which keeps all of
 // it.
 var containerLogsOff = container.LogConfig{Type: "none"}
-
-// noEgressResolver is the resolver given to a container with no
-// egress-capable network. Docker's embedded resolver forwards to inherited
-// resolvers from the CVM's own namespace, where the container firewall never
-// sees the queries. It queries an explicit resolver from the container's
-// namespace, and nothing answers on the container's loopback, so names
-// outside the container's networks fail at once.
-var noEgressResolver = netip.MustParseAddr("127.0.0.1")
-
-func setupContainerNetwork(ctx context.Context, cli *client.Client, cfg *Config, debug bool) error {
-	for name := range cfg.Networks {
-		if err := ensureNetwork(ctx, cli, name); err != nil {
-			return err
-		}
-	}
-	if runtimeconfig.ShimUpstreamSet(cfg) {
-		if err := ensureShimNetwork(ctx, cli, cfg.ShimCfg.UpstreamContainer); err != nil {
-			return err
-		}
-	}
-	return setupContainerNetworkFirewall(ctx, cfg, debug)
-}
-
-func PrepareNetworks(ctx context.Context, config *Config, debug bool) error {
-	cli, err := newDockerClient()
-	if err != nil {
-		return fmt.Errorf("creating docker client: %w", err)
-	}
-	defer cli.Close()
-	return setupContainerNetwork(ctx, cli, config, debug)
-}
-
-func ensureNetwork(ctx context.Context, cli *client.Client, name string) error {
-	result, err := cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
-	// Docker also resolves a prefix of a network ID, so only the exact name counts.
-	if err == nil && result.Network.Name == name {
-		return nil
-	}
-	if err != nil && !cerrdefs.IsNotFound(err) {
-		return fmt.Errorf("checking whether docker network %q exists: %w", name, err)
-	}
-	_, err = cli.NetworkCreate(ctx, name, networkCreateOptions(name))
-	if err != nil {
-		return fmt.Errorf("creating docker network %q: %w", name, err)
-	}
-	return nil
-}
-
-func ensureShimNetwork(ctx context.Context, cli *client.Client, upstreamContainer string) error {
-	result, err := cli.NetworkInspect(ctx, containernet.ShimNetName, client.NetworkInspectOptions{})
-	if cerrdefs.IsNotFound(err) {
-		_, err = cli.NetworkCreate(ctx, containernet.ShimNetName, networkCreateOptions(containernet.ShimNetName))
-		if err != nil {
-			return fmt.Errorf("creating docker network %q: %w", containernet.ShimNetName, err)
-		}
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("checking whether docker network %q exists: %w", containernet.ShimNetName, err)
-	}
-	existing := result.Network
-
-	if len(existing.IPAM.Config) != 1 ||
-		existing.IPAM.Config[0].Subnet.String() != containernet.ShimNetSubnetCIDR ||
-		existing.IPAM.Config[0].Gateway.String() != containernet.ShimNetGatewayIP {
-		return fmt.Errorf("docker network %q must use subnet %s", containernet.ShimNetName, containernet.ShimNetSubnetCIDR)
-	}
-	if !existing.Internal {
-		return fmt.Errorf("docker network %q must be internal", containernet.ShimNetName)
-	}
-	if len(existing.Containers) > 1 {
-		return fmt.Errorf("docker network %q must have at most one attached container, found %d", containernet.ShimNetName, len(existing.Containers))
-	}
-	for _, c := range existing.Containers {
-		if c.Name != upstreamContainer {
-			return fmt.Errorf("docker network %q is attached to %q, want upstream container %q", containernet.ShimNetName, c.Name, upstreamContainer)
-		}
-	}
-	return nil
-}
-
-func networkCreateOptions(name string) client.NetworkCreateOptions {
-	opts := client.NetworkCreateOptions{
-		Driver: "bridge",
-		Options: map[string]string{
-			"com.docker.network.bridge.name": name,
-		},
-	}
-	if name == containernet.ShimNetName {
-		opts.Internal = true
-		opts.IPAM = &dockernetwork.IPAM{
-			Config: []dockernetwork.IPAMConfig{{
-				Subnet:  netip.MustParsePrefix(containernet.ShimNetSubnetCIDR),
-				Gateway: netip.MustParseAddr(containernet.ShimNetGatewayIP),
-			}},
-		}
-	}
-	return opts
-}
 
 // launchContainersAndWaitHealthy launches all containers in parallel with
 // health checking. Each container is tracked as a substage of "containers"
@@ -400,47 +295,8 @@ func lastHealthLog(h *container.Health) string {
 	return fmt.Sprintf("exit %d", last.ExitCode)
 }
 
-// attachOrder returns the bridges to connect to a container. Docker needs
-// the first network at ContainerCreate time, so it's returned separately.
-// The egress-capable network (if any) goes first; shim-net is appended
-// last for the shim's upstream.
-func attachOrder(c Container, cfg *Config) (first string, rest []string) {
-	var egress string
-	var closed []string
-	for _, n := range c.Networks {
-		if cfg.Networks[n].Egress != "closed" {
-			egress = n
-			continue
-		}
-		closed = append(closed, n)
-	}
-	if egress != "" {
-		first = egress
-		rest = append(rest, closed...)
-	} else if len(closed) > 0 {
-		first = closed[0]
-		rest = append(rest, closed[1:]...)
-	}
-	if runtimeconfig.ShimUpstreamSet(cfg) && c.Name == cfg.ShimCfg.UpstreamContainer {
-		if first == "" {
-			first = containernet.ShimNetName
-		} else {
-			rest = append(rest, containernet.ShimNetName)
-		}
-	}
-	return first, rest
-}
-
-// hasEgressNetwork reports whether any of the container's declared networks
-// can route outside the CVM.
-func hasEgressNetwork(c Container, cfg *Config) bool {
-	return slices.ContainsFunc(c.Networks, func(name string) bool {
-		return cfg.Networks[name].Egress != "closed"
-	})
-}
-
 func createAndStartContainer(ctx context.Context, cli *client.Client, c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) error {
-	containerConfig, hostConfig, networkingConfig, rest, err := buildContainerCreateSpec(c, cfg, extConfig, secrets, debug)
+	containerConfig, hostConfig, err := buildContainerCreateSpec(c, cfg, extConfig, secrets, debug)
 	if err != nil {
 		return err
 	}
@@ -448,23 +304,12 @@ func createAndStartContainer(ctx context.Context, cli *client.Client, c Containe
 	log.Printf("Creating container %s", c.Name)
 
 	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config:           containerConfig,
-		HostConfig:       hostConfig,
-		NetworkingConfig: networkingConfig,
-		Name:             c.Name,
+		Config:     containerConfig,
+		HostConfig: hostConfig,
+		Name:       c.Name,
 	})
 	if err != nil {
 		return fmt.Errorf("creating container: %w", err)
-	}
-
-	for _, n := range rest {
-		ep := endpointSettings(n, gatewayPriorityForNetwork(cfg, n))
-		if _, err := cli.NetworkConnect(ctx, n, client.NetworkConnectOptions{
-			Container:      resp.ID,
-			EndpointConfig: ep,
-		}); err != nil {
-			return fmt.Errorf("connecting container %s to %s: %w", c.Name, n, err)
-		}
 	}
 
 	if _, err := cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
@@ -475,13 +320,9 @@ func createAndStartContainer(ctx context.Context, cli *client.Client, c Containe
 	return nil
 }
 
-func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) (*container.Config, *container.HostConfig, *dockernetwork.NetworkingConfig, []string, error) {
+func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.ExternalConfig, secrets secretstore.Store, debug bool) (*container.Config, *container.HostConfig, error) {
 	if c.Image == "" {
-		return nil, nil, nil, nil, fmt.Errorf("no image specified for container %s", c.Name)
-	}
-	adminSSH, err := runtimeconfig.AdminSSH(cfg, debug)
-	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, fmt.Errorf("no image specified for container %s", c.Name)
 	}
 
 	// Build environment variables
@@ -490,6 +331,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 	// Container configuration
 	containerConfig := &container.Config{
 		Image:       c.Image,
+		Hostname:    c.Name,
 		Env:         env,
 		Cmd:         c.Command,
 		Entrypoint:  c.Entrypoint,
@@ -518,13 +360,26 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		pidsLimit = &n
 	}
 
-	first, rest := attachOrder(c, cfg)
+	links, err := runtimeconfig.Links(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	link := links[c.Name]
+	hosts, resolvers, err := namespaceNames(c, cfg, links)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// Host configuration
 	hostConfig := &container.HostConfig{
 		Runtime:        c.Runtime,
 		IpcMode:        container.IpcMode(c.IPC),
 		PidMode:        container.PidMode(c.PidMode),
+		NetworkMode:    networkNone,
+		Sysctls:        namespaceSettings(link),
+		DeviceRequests: []container.DeviceRequest{{Driver: cdiDriver, DeviceIDs: []string{containernet.GatewayDevice}}},
+		DNS:            resolvers,
+		ExtraHosts:     hosts,
 		CapAdd:         c.CapAdd,
 		CapDrop:        []string{"ALL"},
 		SecurityOpt:    []string{"no-new-privileges:true"},
@@ -534,6 +389,9 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 	}
 	if !debug {
 		hostConfig.LogConfig = containerLogsOff
+	}
+	if slices.Equal(resolvers, noResolver) {
+		hostConfig.DNSOptions = noResolverOptions
 	}
 	if c.CVMAdmin {
 		containerConfig.User = "0:0"
@@ -555,12 +413,17 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.Binds = append(hostConfig.Binds, boot.AttestedKeysDir+"/"+id+":"+runtimeconfig.AttestedKeysContainerDir+"/"+id+":ro")
 	}
 	hostConfig.Resources.PidsLimit = pidsLimit
-	if first == "" {
-		hostConfig.NetworkMode = "none"
-	} else {
-		hostConfig.NetworkMode = container.NetworkMode(first)
-		if !hasEgressNetwork(c, cfg) {
-			hostConfig.DNS = []netip.Addr{noEgressResolver}
+	if link.Egress == "allowlist" {
+		allowed, err := runtimeconfig.Allowlist(cfg.Networks[link.Network])
+		if err != nil {
+			return nil, nil, err
+		}
+		// The relay publishes its bundle only when it answers some entry with its own certificate.
+		if slices.ContainsFunc(allowed, func(entry runtimeconfig.Allowed) bool { return entry.Scheme == runtimeconfig.AllowTLS }) {
+			hostConfig.Binds = append(hostConfig.Binds, boot.EgressCADir+":"+boot.EgressCADir+":ro")
+			for _, variable := range trustStoreVariables {
+				containerConfig.Env = append(containerConfig.Env, variable+"="+boot.EgressCABundle)
+			}
 		}
 	}
 
@@ -605,61 +468,12 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		hostConfig.Binds = append(hostConfig.Binds, boot.SealRegisterPath+":"+boot.SealRegisterPath)
 	}
 
-	hostIP := netip.MustParseAddr(containernet.PublishedHostIP)
-	if !c.CVMAdmin && runtimeconfig.ReservedDebugRuntimeEnabled(c.Name, debug) {
-		hostConfig.NetworkMode = "bridge"
-		hostConfig.DNS = nil
-		// Unset: tinctl ssh dials the toolbox from outside the CVM.
-		hostIP = netip.Addr{}
-		c.Ports = []string{fmt.Sprintf("%d:%d", reservedDebugHostPort, reservedDebugHostPort)}
-	}
-	hostConfig.Sysctls = networkSysctls(hostConfig.NetworkMode)
-
-	ports, err := runtimeconfig.ParsePorts(c.Ports)
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("container %s: %v", c.Name, err)
-	}
-	containerConfig.ExposedPorts = dockernetwork.PortSet{}
-	hostConfig.PortBindings = dockernetwork.PortMap{}
-	for _, mapping := range ports {
-		bindingIP := hostIP
-		if adminSSH != nil && c.Name == adminSSH.Container && mapping.Host == adminSSH.GuestPort {
-			bindingIP = netip.Addr{}
-		}
-		port := dockernetwork.MustParsePort(fmt.Sprintf("%d/tcp", mapping.Container))
-		containerConfig.ExposedPorts[port] = struct{}{}
-		hostConfig.PortBindings[port] = append(hostConfig.PortBindings[port], dockernetwork.PortBinding{
-			HostIP:   bindingIP,
-			HostPort: fmt.Sprintf("%d", mapping.Host),
-		})
-	}
-
 	// GPU configuration
 	if err := configureGPUs(c.GPUs, hostConfig); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, err
 	}
 
-	// Pin the egress-capable network's GwPriority so Docker installs the
-	// default route through it; equal priorities are non-deterministic.
-	var networkingConfig *dockernetwork.NetworkingConfig
-	if first != "" {
-		networkingConfig = &dockernetwork.NetworkingConfig{
-			EndpointsConfig: map[string]*dockernetwork.EndpointSettings{
-				first: endpointSettings(first, gatewayPriorityForNetwork(cfg, first)),
-			},
-		}
-	}
-
-	return containerConfig, hostConfig, networkingConfig, rest, nil
-}
-
-// networkSysctls returns the sysctls of a container's network namespace.
-// Docker accepts them only for a namespace of the container's own.
-func networkSysctls(mode container.NetworkMode) map[string]string {
-	if !mode.IsPrivate() {
-		return nil
-	}
-	return map[string]string{slowStartAfterIdleSysctl: slowStartAfterIdleOff}
+	return containerConfig, hostConfig, nil
 }
 
 func volumeBinds(vol string) []string {
@@ -669,23 +483,6 @@ func volumeBinds(vol string) []string {
 		boot.VolumeDataDir + "/" + source + ":" + target + ":rslave",
 		control + ":" + control + ":ro",
 	}
-}
-
-func gatewayPriorityForNetwork(cfg *Config, name string) int {
-	if cfg != nil && cfg.Networks[name] != nil && cfg.Networks[name].Egress != "closed" {
-		return openEgressGwPriority
-	}
-	return 0
-}
-
-func endpointSettings(name string, gwPriority int) *dockernetwork.EndpointSettings {
-	ep := &dockernetwork.EndpointSettings{GwPriority: gwPriority}
-	if name == containernet.ShimNetName {
-		ep.IPAMConfig = &dockernetwork.EndpointIPAMConfig{
-			IPv4Address: netip.MustParseAddr(containernet.ShimUpstreamIP),
-		}
-	}
-	return ep
 }
 
 // dockerConfigDir is where tinfoil-boot writes registry credentials. It is a

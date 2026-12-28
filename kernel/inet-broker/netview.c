@@ -14,7 +14,6 @@
 #include "netview.h"
 
 #define NET_VIEW_LINKS		2
-#define NET_VIEW_ETH_IFINDEX	2
 #define NET_VIEW_LO_MTU		65536
 #define NET_VIEW_LO_PREFIXLEN	8
 /* The /16 that every namespace's address is drawn from. */

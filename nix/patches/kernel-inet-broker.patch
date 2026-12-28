@@ -99,7 +99,8 @@ What must not happen.
    or refused; credential, rights, timestamping and filter options are
    refused; only buffer sizes, timeouts and SO_RCVLOWAT reach the inner;
    a receive gives the inner no room for control messages, so none a
-   sender attached comes through; and every socket in a transport
+   sender attached comes through, and the one it returns, IP_PKTINFO, is
+   the outer's own, from the two ends it knows; and every socket in a transport
    namespace is made with SO_PASSRIGHTS off, which what it accepts
    inherits and no AF_INET socket can turn on, so af_unix queues no
    descriptor on an inner.

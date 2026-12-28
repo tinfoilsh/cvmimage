@@ -259,12 +259,15 @@ unread.
 `SO_TIMESTAMPING`, `SO_TXTIME` and socket filters are refused, as are control
 messages that would split a datagram or ask for a completion. Setting
 `IP_TOS`, `IP_TTL`, `IP_RECVERR`, `IP_MTU_DISCOVER`, `IP_FREEBIND`,
-`IP_BIND_ADDRESS_NO_PORT`, `IP_PKTINFO`, `TCP_NODELAY`, `TCP_MAXSEG`,
+`IP_BIND_ADDRESS_NO_PORT`, `TCP_NODELAY`, `TCP_MAXSEG`,
 `TCP_CORK`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_SYNCNT`,
 `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`, `TCP_QUICKACK`,
 `TCP_CONGESTION`, `TCP_USER_TIMEOUT`, `TCP_FASTOPEN`, `TCP_FASTOPEN_CONNECT`
 or `TCP_NOTSENT_LOWAT` succeeds and changes nothing; `TCP_NODELAY` reads as
-set, and any other IP or TCP option fails with `ENOPROTOOPT`. There is no
+set, and any other IP or TCP option fails with `ENOPROTOOPT`. `IP_PKTINFO` gives a UDP receive the address its
+datagram was for: the one the socket is bound at, else a loopback address
+when the sender is in the namespace and the namespace's own when it is not,
+on `lo` or `eth0` to match. There is no
 `TCP_INFO`, `MSG_OOB`, `MSG_FASTOPEN`, `MSG_MORE` on UDP, error queue, splice
 without a copy or `TIME_WAIT`. Route netlink sends no notices and lists no
 IPv6 address, neighbor, rule or statistic; it takes a change only from

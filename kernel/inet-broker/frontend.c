@@ -60,6 +60,8 @@ struct unix_inet_sock {
 	/* Set before the socket can be reached and never replaced. */
 	struct socket		*in;
 	struct unix_inet_end	local, peer;
+	/* IP_PKTINFO: a datagram receive also says where the datagram was for. */
+	bool			pktinfo;
 };
 
 static const struct proto_ops unix_inet_stream_ops, unix_inet_dgram_ops;
@@ -756,6 +758,7 @@ static int unix_inet_dgram_recvmsg(struct socket *sock, struct msghdr *msg, size
 	struct unix_inet_end end, local, peer;
 	long timeo = sock_rcvtimeo(sk, flags & MSG_DONTWAIT);
 	unsigned long until = jiffies + timeo;
+	size_t room = msg->msg_controllen;
 	void *name = msg->msg_name;
 	int n, namelen;
 
@@ -814,6 +817,18 @@ static int unix_inet_dgram_recvmsg(struct socket *sock, struct msghdr *msg, size
 		end.addr = netns_ipv4_address(net);
 	if (name)
 		msg->msg_namelen = unix_inet_sockaddr(name, &end);
+	if (READ_ONCE(o->pktinfo)) {
+		/* Where it was for: the address the socket is bound at, else a loopback one from a sender in the namespace and the namespace's from any other. */
+		struct in_pktinfo info = {
+			.ipi_ifindex = unix_inet_local(net, end.addr) ? LOOPBACK_IFINDEX : NET_VIEW_ETH_IFINDEX,
+			.ipi_addr.s_addr = local.addr ?: (ipv4_is_loopback(end.addr) ? htonl(INADDR_LOOPBACK) :
+											netns_ipv4_address(net)),
+		};
+
+		info.ipi_spec_dst = info.ipi_addr;
+		msg->msg_controllen = room;
+		put_cmsg(msg, SOL_IP, IP_PKTINFO, sizeof(info), &info);
+	}
 	return n;
 }
 
@@ -832,7 +847,7 @@ static int unix_inet_release(struct socket *sock)
 
 #define UNIX_INET_IP_IGNORED	(BIT_ULL(IP_TOS) | BIT_ULL(IP_TTL) | BIT_ULL(IP_RECVERR) | \
 				 BIT_ULL(IP_MTU_DISCOVER) | BIT_ULL(IP_FREEBIND) | \
-				 BIT_ULL(IP_BIND_ADDRESS_NO_PORT) | BIT_ULL(IP_PKTINFO))
+				 BIT_ULL(IP_BIND_ADDRESS_NO_PORT))
 #define UNIX_INET_TCP_IGNORED	(BIT_ULL(TCP_NODELAY) | BIT_ULL(TCP_MAXSEG) | BIT_ULL(TCP_CORK) | \
 				 BIT_ULL(TCP_KEEPIDLE) | BIT_ULL(TCP_KEEPINTVL) | BIT_ULL(TCP_KEEPCNT) | \
 				 BIT_ULL(TCP_SYNCNT) | BIT_ULL(TCP_LINGER2) | BIT_ULL(TCP_DEFER_ACCEPT) | \
@@ -851,6 +866,12 @@ static int unix_inet_setsockopt(struct socket *sock, int level, int optname,
 	char name[IFNAMSIZ] = {};
 	int val, err;
 
+	if (level == SOL_IP && optname == IP_PKTINFO) {
+		err = copy_safe_from_sockptr(&val, sizeof(val), optval, optlen);
+		if (!err)
+			WRITE_ONCE(o->pktinfo, val);
+		return err;
+	}
 	if (level != SOL_SOCKET)
 		return optname >= 0 && optname < BITS_PER_LONG_LONG && (set & BIT_ULL(optname)) ?
 		       0 : -ENOPROTOOPT;

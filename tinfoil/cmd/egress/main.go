@@ -146,6 +146,8 @@ func (r *relay) attach(address netip.Addr) {
 	if n == nil {
 		return
 	}
+	n.attachMu.Lock()
+	defer n.attachMu.Unlock()
 	helper, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: filepath.Join(boot.EgressNamespaceDir, address.String()), Net: "unix"})
 	if err != nil {
 		log.Printf("%s: %v", n.Name, err)
@@ -153,25 +155,25 @@ func (r *relay) attach(address netip.Addr) {
 	}
 	defer helper.Close()
 	rights := make([]byte, unix.CmsgSpace(handed*descriptorSize))
-	_, received, _, _, err := helper.ReadMsgUnix(make([]byte, 1), rights)
+	var count [1]byte
+	size, received, flags, _, err := helper.ReadMsgUnix(count[:], rights)
 	var descriptors []int
-	if messages, _ := unix.ParseSocketControlMessage(rights[:received]); err == nil && len(messages) == 1 {
-		descriptors, _ = unix.ParseUnixRights(&messages[0])
+	messages, parseErr := unix.ParseSocketControlMessage(rights[:received])
+	for _, message := range messages {
+		fds, rightsErr := unix.ParseUnixRights(&message)
+		if rightsErr != nil {
+			parseErr = rightsErr
+		}
+		descriptors = append(descriptors, fds...)
 	}
-	if len(descriptors) != handed {
+	if err != nil || parseErr != nil || len(messages) != 1 || size != 1 || int(count[0]) != handed || flags&unix.MSG_CTRUNC != 0 || len(descriptors) != handed {
 		for _, fd := range descriptors {
 			unix.Close(fd)
 		}
-		log.Printf("%s: its helper sent %d descriptors: %v", n.Name, len(descriptors), err)
+		log.Printf("%s: invalid gateway handoff (%d descriptors, flags %#x): %v", n.Name, len(descriptors), flags, errors.Join(err, parseErr))
 		return
 	}
-	if err = mismatch(descriptors[0], descriptors[1], descriptors[2], address); err == nil {
-		err = n.serve(r, descriptors[0], descriptors[1], descriptors[2])
-	} else {
-		for _, fd := range descriptors {
-			unix.Close(fd)
-		}
-	}
+	err = n.serve(r, descriptors[0], descriptors[1], descriptors[2])
 	if err != nil {
 		log.Printf("%s: %v", n.Name, err)
 		return

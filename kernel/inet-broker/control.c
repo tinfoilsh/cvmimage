@@ -124,12 +124,22 @@ static int ib_release(struct inode *inode, struct file *file)
 
 static long ib_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
+	struct net *net = file->private_data;
 	struct ib_bind at;
 
-	if (cmd != IB_SOCKET)
-		return -ENOTTY;
 	if (!ib_outside())
 		return -EPERM;
+	if (cmd == IB_INFO) {
+		struct net *transport = smp_load_acquire(&ib_net(net)->transport);
+		struct ib_info info = { .addr = netns_ipv4_address(net) };
+
+		if (!transport || !info.addr)
+			return -ENODEV;
+		info.cookie = transport->net_cookie;
+		return copy_to_user((void __user *)arg, &info, sizeof(info)) ? -EFAULT : 0;
+	}
+	if (cmd != IB_SOCKET)
+		return -ENOTTY;
 	if (copy_from_user(&at, (void __user *)arg, sizeof(at)))
 		return -EFAULT;
 	if ((at.type != SOCK_STREAM && at.type != SOCK_DGRAM) || at.reserved)

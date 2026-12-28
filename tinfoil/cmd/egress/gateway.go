@@ -4,8 +4,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"fmt"
-	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -21,9 +19,6 @@ const (
 	// bindAttempts bounds the ports the relay draws for a stream whose own port is taken.
 	bindAttempts = 16
 )
-
-// probeAddress is an outside address that no traffic has, where the relay binds a socket for a moment to learn of a device, at a port drawn each time so that two attaches to one device do not meet there.
-var probeAddress = netip.MustParseAddr("240.0.0.1")
 
 // name is the af_unix name of the AF_INET socket at endpoint.
 func name(endpoint netip.AddrPort) *unix.SockaddrUnix {
@@ -46,45 +41,43 @@ func anywhere(endpoint netip.AddrPort) netip.AddrPort {
 }
 
 // socket returns such a socket for n, which has none until a relay serves it. The caller holds n.mu.
-func (n *namespace) socket(sotype int, at netip.AddrPort) (int, error) {
+func (n *attachment) socket(sotype int, at netip.AddrPort) (int, error) {
 	if n.device == nil {
 		return -1, unix.EHOSTUNREACH
 	}
 	return containernet.BrokerSocket(int(n.device.Fd()), sotype, at)
 }
 
-// mismatch says what is wrong, if anything, with what a helper sent for the container at address. The device binds a socket at any address but its namespace's own, and at none before the namespace has one: so it is that container's. Each gateway is at the gateway's name in the namespace the device makes sockets in.
-func mismatch(device, streams, datagrams int, address netip.Addr) error {
-	port := uint16(1 + rand.IntN(math.MaxUint16))
-	probe, err := containernet.BrokerSocket(device, unix.SOCK_DGRAM, netip.AddrPortFrom(probeAddress, port))
+// gatewayIdentity verifies the namespace and both gateway descriptors before publishing them.
+func gatewayIdentity(device, streams, datagrams int, address netip.Addr) (uint64, error) {
+	own, cookie, err := containernet.Identity(device)
 	if err != nil {
-		return fmt.Errorf("its helper sent a device that makes it no socket: %v", err)
+		return 0, err
 	}
-	defer unix.Close(probe)
-	if own, err := containernet.BrokerSocket(device, unix.SOCK_DGRAM, netip.AddrPortFrom(address, port)); !errors.Is(err, unix.EADDRNOTAVAIL) {
-		if err == nil {
-			unix.Close(own)
-		}
-		return errors.New("its helper sent the device of another namespace")
+	if own != address || cookie == 0 {
+		return 0, errors.New("controller belongs to a different namespace")
 	}
-	where, err := unix.GetsockoptUint64(probe, unix.SOL_SOCKET, unix.SO_NETNS_COOKIE)
-	if err != nil {
-		return err
-	}
-	for fd, sotype := range map[int]int{streams: unix.SOCK_STREAM, datagrams: unix.SOCK_DGRAM} {
-		bound, _ := unix.Getsockname(fd)
+	for _, gateway := range []struct{ fd, kind int }{{streams, unix.SOCK_STREAM}, {datagrams, unix.SOCK_DGRAM}} {
+		bound, _ := unix.Getsockname(gateway.fd)
 		at, named := bound.(*unix.SockaddrUnix)
-		kind, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
-		here, err := unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_NETNS_COOKIE)
-		if err != nil || here != where || !named || at.Name != strings.TrimRight(containernet.GatewayName, "\x00") || kind != sotype {
-			return errors.New("its helper sent a socket that is not its gateway")
+		kind, _ := unix.GetsockoptInt(gateway.fd, unix.SOL_SOCKET, unix.SO_TYPE)
+		here, err := unix.GetsockoptUint64(gateway.fd, unix.SOL_SOCKET, unix.SO_NETNS_COOKIE)
+		if err != nil || here != cookie || !named || at.Name != strings.TrimRight(containernet.GatewayName, "\x00") || kind != gateway.kind {
+			return 0, errors.New("descriptor is not a gateway of this controller")
 		}
 	}
-	return nil
+	listening, err := unix.GetsockoptInt(streams, unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
+	if err != nil || listening != 1 {
+		return 0, errors.New("stream gateway is not listening")
+	}
+	return cookie, nil
 }
 
 // open connects to destination in n's namespace from source.
-func (n *namespace) open(source, destination netip.AddrPort) (net.Conn, error) {
+func (n *attachment) open(source, destination netip.AddrPort) (net.Conn, error) {
+	if n == nil {
+		return nil, unix.EHOSTUNREACH
+	}
 	// A connection from that port which the relay has yet to close still holds it there, and the CVM's services name none.
 	fd, err := -1, error(unix.EADDRINUSE)
 	for attempt := 0; attempt < bindAttempts && errors.Is(err, unix.EADDRINUSE); attempt++ {

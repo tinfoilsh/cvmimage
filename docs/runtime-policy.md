@@ -214,7 +214,10 @@ PID namespace and makes Unix sockets where the IPv4 sockets of its opener's
 network namespace have theirs; it has the device make the two gateways,
 gives up every privilege, and hands the device and the gateways to the relay,
 which serves them only if the kernel says the device is for the namespace
-with that container's address and the gateways are sockets of it. The device
+with that container's address and both gateways match the private transport
+namespace cookie, socket type and bound name. Handing over the same gateways
+again preserves UDP sessions. A replacement namespace gets a new cookie and
+fresh sessions even if the container has the same address. The device
 makes sockets only for a process outside every container. The relay has the
 device make
 the sockets it speaks for other addresses from, and PID 1 opens the one for

@@ -16,4 +16,12 @@ struct ib_bind {
 /* On /dev/inet-broker: an O_NONBLOCK, O_CLOEXEC af_unix socket bound so where the AF_INET sockets of the opener's network namespace have theirs. */
 #define IB_SOCKET _IOW(0xb7, 1, struct ib_bind)
 
+/* Identity of the controller's network and its private transport namespace. */
+struct ib_info {
+	__aligned_u64	cookie;
+	__be32		addr;
+	__u32		reserved;
+};
+#define IB_INFO _IOR(0xb7, 2, struct ib_info)
+
 #endif

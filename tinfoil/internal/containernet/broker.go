@@ -10,7 +10,10 @@ import (
 )
 
 // ioctl numbers and wire layouts are defined in kernel/inet-broker/inet_broker.h.
-const socketRequest = 0x400cb701
+const (
+	socketRequest = 0x400cb701
+	infoRequest   = 0x8010b702
+)
 
 // BrokerSocket returns an af_unix socket of sotype, which does not block, where the AF_INET sockets of the namespace device was opened in have theirs. The kernel binds it: at the gateway's name for no at, else at the name of the AF_INET socket at at, which it refuses for an address a socket of that namespace could itself have.
 func BrokerSocket(device, sotype int, at netip.AddrPort) (int, error) {
@@ -44,4 +47,18 @@ func Gateway(device, sotype int) (int, error) {
 		return -1, err
 	}
 	return fd, nil
+}
+
+// Identity reads struct ib_info after the controller's gateways have been created.
+func Identity(device int) (netip.Addr, uint64, error) {
+	var info struct {
+		Cookie   uint64
+		Address  [4]byte
+		Reserved uint32
+	}
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(device), infoRequest, uintptr(unsafe.Pointer(&info)))
+	if errno != 0 {
+		return netip.Addr{}, 0, errno
+	}
+	return netip.AddrFrom4(info.Address), info.Cookie, nil
 }

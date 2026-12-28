@@ -18,10 +18,12 @@ byte back as connect()'s answer, 0 or an errno; a datagram goes to a socket
 bound at exactly its destination, else to the gateway behind those six
 bytes. The kernel listens at no gateway and finds no namespace by address. A
 relay holds the gateways, and a socket for each outside address it speaks
-for, from the one ioctl of /dev/inet-broker, which makes an af_unix socket
+for, from IB_SOCKET on /dev/inet-broker, which makes an af_unix socket
 in the transport namespace of the network namespace its opener was in and
 binds it there: at the gateway, or at an address and port that none of that
-namespace's own sockets could have. The namespace's address is the sysctl
+namespace's own sockets could have. IB_INFO gives that namespace's address
+and the cookie of its transport namespace, by which a relay knows the
+gateways it was handed. The namespace's address is the sysctl
 net.unix.inet_address.
 
 Objects.

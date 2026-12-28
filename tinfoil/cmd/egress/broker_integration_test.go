@@ -61,8 +61,7 @@ type brokerNet struct {
 func newBrokerNet(t *testing.T, r *relay, address string, networks uint32) *brokerNet {
 	t.Helper()
 	b := &brokerNet{n: &namespace{
-		Peer:     containernet.Peer{Name: address, Address: netip.MustParseAddr(address), Networks: networks, Egress: "closed"},
-		sessions: &sessionTable{open: make(map[session]*hostChannel)},
+		Peer: containernet.Peer{Name: address, Address: netip.MustParseAddr(address), Networks: networks, Egress: "closed"},
 	}}
 	r.peers[b.n.Address] = b.n
 	inBrokerNet(t, nil, func() {
@@ -85,9 +84,9 @@ func newBrokerNet(t *testing.T, r *relay, address string, networks uint32) *brok
 		})
 	})
 	t.Cleanup(func() {
-		b.n.mu.Lock()
-		b.n.release()
-		b.n.mu.Unlock()
+		if current := b.n.current.Load(); current != nil {
+			current.close()
+		}
 	})
 	return b
 }

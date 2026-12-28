@@ -90,7 +90,7 @@ func (r *relay) dialContainer(target netip.AddrPort) (net.Conn, error) {
 	if peer == nil {
 		return nil, unix.EHOSTUNREACH
 	}
-	return peer.open(netip.AddrPortFrom(netip.MustParseAddr(containernet.CVMAddress), 0), target)
+	return peer.current.Load().open(netip.AddrPortFrom(netip.MustParseAddr(containernet.CVMAddress), 0), target)
 }
 
 func loadPolicy() (*policy, error) {
@@ -108,9 +108,9 @@ func loadPolicy() (*policy, error) {
 	}
 	result.inboundTCP = policy.InboundTCP
 	cvm := containernet.Peer{Name: cvmName, Address: netip.MustParseAddr(containernet.CVMAddress), Egress: "closed"}
-	result.namespaces = append(result.namespaces, &namespace{Peer: cvm, cvm: true, sessions: &sessionTable{open: map[session]*hostChannel{}}})
+	result.namespaces = append(result.namespaces, &namespace{Peer: cvm, cvm: true})
 	for _, peer := range policy.Peers {
-		n := &namespace{Peer: peer, sessions: &sessionTable{open: map[session]*hostChannel{}}}
+		n := &namespace{Peer: peer}
 		for _, target := range peer.TCP {
 			if target.TLS && !slices.Contains(result.authenticated, target.Host) {
 				result.authenticated = append(result.authenticated, target.Host)

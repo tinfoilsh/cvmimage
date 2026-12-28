@@ -80,6 +80,9 @@ const (
 	ContainersSocket   = "/run/tinfoil/containers.sock"
 	LifecycleSocketDir = "/run/tinfoil/lifecycle"
 	LifecycleSocket    = LifecycleSocketDir + "/lifecycle.sock"
+	// InetBrokerDevice makes whoever opened it sockets where the AF_INET sockets of the opener's network namespace have theirs. PID 1 opens it for the relay and names the descriptor with InetBrokerFlag.
+	InetBrokerDevice   = "/dev/inet-broker"
+	InetBrokerFlag     = "broker-fd"
 	EgressBinary       = "/usr/bin/tinfoil-egress"
 	TimeBinary         = "/usr/bin/tinfoil-time"
 	VolumeWorkerBinary = "/usr/bin/tinfoil-volume-worker"

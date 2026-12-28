@@ -60,7 +60,7 @@ let
       ./patches/kernel-vsock-shared-rx-ring.patch
       ./patches/kernel-x86-optional-perf.patch
       ./patches/kernel-no-netdev.patch
-      ./patches/kernel-unix-inet.patch
+      ./patches/kernel-inet-broker.patch
     ];
   };
 
@@ -125,6 +125,11 @@ let
   };
 
   kernel = uncheckedKernel.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      mkdir net/inet_broker
+    '' + lib.concatMapStringsSep "\n"
+      (name: "cp ${../kernel/inet-broker + "/${name}"} net/inet_broker/${name}")
+      [ "Makefile" "broker.h" "inet_broker.h" "control.c" "frontend.c" "netview.c" "netview.h" ];
     buildFlags =
       builtins.filter (flag: !(lib.hasPrefix "KBUILD_BUILD_VERSION=" flag)) (old.buildFlags or [ ])
       ++ [

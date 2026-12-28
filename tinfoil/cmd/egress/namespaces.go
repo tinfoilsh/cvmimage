@@ -44,9 +44,9 @@ type namespace struct {
 	sessions *sessionTable
 
 	mu sync.Mutex
-	// helper hands the relay sockets in the namespace of the container that runs now. The CVM's own namespace needs none.
-	helper *net.UnixConn
-	// streams and datagrams are that namespace's gateways, nil until the relay has bound them.
+	// device makes the relay sockets where the AF_INET sockets of the container that runs now have theirs.
+	device *os.File
+	// streams and datagrams are the gateways bound there, nil until the relay serves them.
 	streams   *net.UnixListener
 	datagrams *net.UnixConn
 	// flows are the datagram sockets the relay holds in the namespace, each at the address it speaks for.
@@ -115,46 +115,30 @@ func (t *sessionTable) end() {
 	}
 }
 
-// serve relays what leaves the namespace helper stands in, which comes to the gateways the relay binds there, until the container starts again and brings another.
-func (n *namespace) serve(r *relay, helper *net.UnixConn) (err error) {
+// serve relays what leaves a namespace, which comes to the gateways stream and datagram, until the container starts again and brings others. The three descriptors become the relay's.
+func (n *namespace) serve(r *relay, device, stream, datagram int) (err error) {
+	gateways := [...]*os.File{os.NewFile(uintptr(stream), n.name), os.NewFile(uintptr(datagram), n.name)}
+	defer gateways[0].Close()
+	defer gateways[1].Close()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.release()
-	n.helper = helper
-	// A hook waits for these gateways: told that there will be none, it fails its container's start at once.
+	n.device = os.NewFile(uintptr(device), n.name)
 	defer func() {
-		if err != nil && helper != nil {
-			helper.Write([]byte{gatewaysFailed})
-		}
 		if err != nil {
 			n.release()
 		}
 	}()
-	stream, err := n.gateway(unix.SOCK_STREAM)
+	streams, err := net.FileListener(gateways[0])
 	if err != nil {
 		return err
 	}
-	defer stream.Close()
-	datagram, err := n.gateway(unix.SOCK_DGRAM)
-	if err != nil {
-		return err
-	}
-	defer datagram.Close()
-	streams, err := net.FileListener(stream)
-	if err != nil {
-		return err
-	}
-	datagrams, err := net.FilePacketConn(datagram)
+	datagrams, err := net.FilePacketConn(gateways[1])
 	if err != nil {
 		streams.Close()
 		return err
 	}
 	n.streams, n.datagrams, n.flows = streams.(*net.UnixListener), datagrams.(*net.UnixConn), map[netip.AddrPort]*net.UnixConn{}
-	if helper != nil {
-		if _, err := helper.Write([]byte{gatewaysBound}); err != nil {
-			return err
-		}
-	}
 	log.Printf("%s: relaying %s egress", n.name, n.link.Egress)
 	go n.serveDatagrams(r, n.datagrams)
 	go accept(streams, func(conn net.Conn) { n.stream(r, conn.(*net.UnixConn)) })
@@ -163,8 +147,8 @@ func (n *namespace) serve(r *relay, helper *net.UnixConn) (err error) {
 
 // release gives up the namespace the relay served. The caller holds n.mu.
 func (n *namespace) release() {
-	if n.helper != nil {
-		n.helper.Close()
+	if n.device != nil {
+		n.device.Close()
 	}
 	if n.streams != nil {
 		n.streams.Close()
@@ -174,7 +158,7 @@ func (n *namespace) release() {
 		flow.Close()
 	}
 	n.sessions.end()
-	n.helper, n.streams, n.datagrams, n.flows = nil, nil, nil, nil
+	n.device, n.streams, n.datagrams, n.flows = nil, nil, nil, nil
 }
 
 func endpoint(header []byte) netip.AddrPort {
@@ -246,7 +230,13 @@ func (n *namespace) stream(r *relay, conn *net.UnixConn) {
 	containernet.Splice(conn, upstream)
 }
 
+// refuse answers a container's connect with why it failed: one of the reasons the kernel passes on, and a refusal for any other, so that no error of the relay's own reaches a container.
 func refuse(conn net.Conn, reason unix.Errno) {
+	switch reason {
+	case unix.ENETUNREACH, unix.EHOSTUNREACH, unix.ETIMEDOUT:
+	default:
+		reason = unix.ECONNREFUSED
+	}
 	conn.Write([]byte{byte(reason)})
 	conn.Close()
 }
@@ -346,14 +336,12 @@ func (n *namespace) deliver(r *relay, source, destination netip.AddrPort, payloa
 			other.Close()
 			delete(n.flows, at)
 		}
-		if fd, err := n.socket(unix.SOCK_DGRAM); err == nil {
+		if fd, err := n.socket(unix.SOCK_DGRAM, source); err == nil {
 			file := os.NewFile(uintptr(fd), n.name)
-			if unix.Bind(fd, name(source)) == nil {
-				if conn, err := net.FilePacketConn(file); err == nil {
-					flow = conn.(*net.UnixConn)
-					n.flows[source] = flow
-					go n.serveFlow(r, flow, source)
-				}
+			if conn, err := net.FilePacketConn(file); err == nil {
+				flow = conn.(*net.UnixConn)
+				n.flows[source] = flow
+				go n.serveFlow(r, flow, source)
 			}
 			file.Close()
 		}

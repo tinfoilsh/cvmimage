@@ -26,19 +26,17 @@ const (
 	SecondaryResolver = "1.0.0.1"
 )
 
-// The kernel gives a network namespace its address by AddressSysctl. An AF_INET socket there is an af_unix socket under an abstract name, NamePrefix and then its address and port in hex, and what it sends to any other address comes to the sockets the relay binds in the namespace at GatewayName.
+// The kernel gives a network namespace its address by AddressSysctl. An AF_INET socket there drives an af_unix socket in a namespace no process is in, under an abstract name, NamePrefix and then its address and port in hex, and what it sends to any other address comes to the sockets bound there at GatewayName. SocketRequest is the ioctl on boot.InetBrokerDevice that returns an af_unix socket in that namespace, bound at the gateway's name or an outside address's, for the network namespace the device was opened in.
 const (
 	AddressSysctl = "net.unix.inet_address"
 	NamePrefix    = "@inet/"
 	GatewayName   = NamePrefix + "gateway\x00\x00\x00\x00\x00"
+	SocketRequest = 0x400cb701
 	// GatewayDevice is the CDI device whose hook has the relay bind a container's gateways before the container's first process runs.
 	GatewayDevice = "tinfoil.sh/network=relay"
 	// FirstEphemeralPort and LastEphemeralPort bound the ports the kernel draws for a socket that names none.
 	FirstEphemeralPort = 32768
 	LastEphemeralPort  = 60999
-	// DatagramQueueSysctl is how many datagrams an af_unix socket holds unread, under /proc/sys: the kernel's 10 would drop any burst of UDP.
-	DatagramQueueSysctl = "net/unix/max_dgram_qlen"
-	DatagramQueue       = "1024"
 
 	// StreamConnected is the byte the relay answers a container's stream with once it has reached the destination; any other is the errno the container's connect returns.
 	StreamConnected = 0

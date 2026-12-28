@@ -1,0 +1,201 @@
+AF_INET TCP and UDP sockets on a kernel without CONFIG_INET, each driving an
+af_unix socket in a network namespace that no process is in, and a fixed view
+of two interfaces on a kernel without network devices. This patch only builds
+the code: it is kernel/inet-broker/ in this repository, copied to
+net/inet_broker/. What programs see that differs from Linux is in
+docs/runtime-policy.md.
+
+Mechanism (frontend.c). Each AF_INET socket, the outer, owns one af_unix
+socket, the inner: a stream for TCP, a datagram socket for UDP. The outer
+forwards its calls through the kernel socket interface and keeps no queue.
+The inner is not in the outer's network namespace but in that namespace's
+transport namespace (control.c). A bound inner has the abstract name
+"\0inet/" + hex(address, port). A destination that is a loopback address or
+the namespace's own is looked up at its name, then at the name for address 0.
+Any other goes to the gateway, "\0inet/gateway" + five zero bytes: a stream
+connects there, sends the six bytes of its destination and takes the first
+byte back as connect()'s answer, 0 or an errno; a datagram goes to a socket
+bound at exactly its destination, else to the gateway behind those six
+bytes. The kernel listens at no gateway and finds no namespace by address. A
+relay holds the gateways, and a socket for each outside address it speaks
+for, from the one ioctl of /dev/inet-broker, which makes an af_unix socket
+in the transport namespace of the network namespace its opener was in and
+binds it there: at the gateway, or at an address and port that none of that
+namespace's own sockets could have. The namespace's address is the sysctl
+net.unix.inet_address.
+
+Objects.
+- Outer struct sock: family AF_UNSPEC and protocol 0, so nothing takes it
+  for an inet_sock. Lives as long as its file. Holds a counted reference on
+  its namespace. A stream's state is in sk_state, written under its lock.
+- Inner struct socket: from ib_socket() in create or do_accept() in accept.
+  It has a file, which no descriptor table ever holds. Set before the outer
+  can be reached, never replaced, and put only by the outer's release. Every
+  poll entry and sleep of the outer is on its wait queue.
+- Inner struct sock: an ordinary af_unix socket, with a counted reference on
+  the transport namespace. A peer or a queued skb can hold it past its
+  struct socket.
+- Transport namespace: one for each network namespace that has had an
+  AF_INET socket or a socket from a controller, made with the first of
+  them under that namespace's mutex and published once. The initial user
+  namespace owns it. Its network namespace holds one reference until it
+  exits, and every socket in it holds its own, so it may outlive that
+  namespace. Nothing in it points back. ib_socket() is the one function
+  that makes a socket in one.
+- Controller, an open /dev/inet-broker: a counted reference on the network
+  namespace it was opened in, for that namespace's address, and nothing
+  else. A namespace lasts as long as a relay holds its controller.
+- Name: bound once, under the outer's lock; held until the inner struct
+  sock is destroyed.
+- Per namespace: the address, written once, its sysctl table and the
+  transport namespace.
+- Of the inner's fields the outer writes sk_data_ready (to the inner's own
+  sk_state_change while a connect waits for its answer, then back) and
+  sk_err, reads sk_shutdown, and sleeps on the wait queue. Nothing in the
+  inner points at the outer.
+
+Stream states: CLOSED -> REACHING -> CONNECTED, ASKED or CLOSED; ASKED ->
+CONNECTED or REFUSED; CLOSED -> LISTENING. The af_unix connect may wait, so
+REACHING runs outside the lock, and only the thread that set it leaves it.
+Only the socket that waits reads its answer.
+
+What must not happen.
+1. A process in a container gets a socket in a transport namespace. No
+   process is in one. Entering one takes CAP_SYS_ADMIN in the initial user
+   namespace, and opening a controller that and the initial PID namespace,
+   where nothing of a container runs; a controller makes a socket only for
+   a caller in that PID namespace, so one that reaches a container is of no
+   use there. af_unix looks a name up only in the namespace of the socket
+   that asks, so a "\0inet/" name on a container's own af_unix socket
+   finds nothing there and takes nothing. No descriptor of an inner exists.
+   What a controller's holder does with it and with its sockets, which are
+   descriptors like any other, is the holder's to answer for.
+2. An inner is bound at an address that is not 0, a loopback one or its
+   namespace's own: it would speak as an outside address and take
+   datagrams meant for it. unix_inet_own() says which addresses those are,
+   and the one function that binds an inner refuses any other.
+3. A namespace's address changes, or its own processes set it. One write,
+   by CAP_NET_ADMIN in the initial user namespace, for a namespace that
+   user namespace owns.
+4. A relay's socket has a name that an inner could have: it would speak as
+   the namespace's own address or a loopback one, or take a port from the
+   namespace's own sockets. A controller hands out no unbound socket and
+   af_unix binds none twice; the one function that binds for a controller
+   takes the gateway, or an address unix_inet_own() denies, and no address
+   until the namespace has its own.
+5. A program takes a connection or a datagram that its socket must not
+   take. unix_inet_takes() is the one test, asked by accept, which refuses
+   (ECONNABORTED), and by a datagram receive, which drops and zeroes what
+   the datagram copied to the caller: nothing from a socket with no name
+   of this family, whose source would be anyone's to state, and at a
+   loopback address nothing from an address unix_inet_own() denies, which
+   by 2 and 4 is every socket of a relay's.
+6. A call reaches a namespace other than its inner's. Every lookup is
+   af_unix's own, by name, in that namespace, and 10 refuses a socket that
+   af_unix hands accept from any other.
+7. Anything but payload reaches a program. Its control messages are dropped
+   or refused; credential, rights, timestamping and filter options are
+   refused; only buffer sizes, timeouts and SO_RCVLOWAT reach the inner;
+   a receive gives the inner no room for control messages, so none a
+   sender attached comes through; and every socket in a transport
+   namespace is made with SO_PASSRIGHTS off, which what it accepts
+   inherits and no AF_INET socket can turn on, so af_unix queues no
+   descriptor on an inner.
+8. connect() fails for a reason a gateway made up. Its answer is success,
+   or one of ENETUNREACH, EHOSTUNREACH and ETIMEDOUT, or else a refusal.
+9. A socket in a transport namespace has no file: Landlock's scope for
+   abstract af_unix sockets reads the file of any it finds by name. Or an
+   inner is replaced, or put before its outer's release.
+10. An outer takes an inner that is not in its namespace's transport
+   namespace, has no file, or accepts descriptors. The one function that
+   joins the two warns and refuses.
+11. The outer's lock is taken under an af_unix lock, or af_unix calls into
+   the outer.
+12. Kernel code creates one of these sockets: create refuses it.
+13. Setting a namespace up makes its transport namespace, which would make
+   another without end. The first socket made for it does.
+
+Trusted: whoever holds a controller, for what lies beyond the namespace.
+The outside address its socket is bound at is the source a program sees,
+and its answer ends a connect. It can also send a datagram longer than UDP
+carries; fill the queue of any socket whose name it can form, a loopback
+one's too, which costs that socket what others send it and tells the
+holder the port is bound; and read, as af_unix gives any peer, the process,
+user and group of whoever connects or sends to its sockets. A cgroup BPF
+program for af_unix connect, sendmsg, getpeername or recvmsg can rewrite a
+name; loading one takes CAP_BPF.
+
+Relied on in af_unix: a name is looked up only in the namespace of the
+socket that asks; a stream and a datagram socket do not find each other by
+name, which is what keeps TCP ports from UDP ports; a socket is bound once;
+a socket not yet accepted is not found by name; what a listener accepts has
+the listener's SO_PASSRIGHTS setting.
+
+Known: writing to a connection its listener has not yet accepted makes
+af_unix read the socket's sk_socket unlocked in unix_maybe_add_creds(), as
+for any af_unix socket, and the six bytes a connect sends make that common.
+A process that has scoped abstract af_unix sockets with Landlock reaches by
+AF_INET only sockets made in its own Landlock domain: no gateway, so
+nothing beyond its namespace.
+
+netview.c answers route netlink and the interface ioctls from the asking
+socket's namespace, with no state: lo (index 1, 127.0.0.1/8) and, while the
+namespace has an address, eth0 (index 2, that address/16, default route
+through the /16's first address). A request to change anything succeeds
+only for CAP_NET_ADMIN in the namespace and only if it asks for what
+already is; nothing ever changes.
+
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -84,6 +84,14 @@
+ source "net/packet/Kconfig"
+ source "net/psp/Kconfig"
+ source "net/unix/Kconfig"
++
++config TINFOIL_INET_BROKER
++	bool "Tinfoil IPv4 socket broker"
++	depends on UNIX=y && !INET && !NETDEVICES && NET_NS && SYSCTL
++	help
++	  Provide stream and datagram IPv4 socket interfaces backed by private
++	  Unix sockets. A userspace relay handles traffic between namespaces.
++
+ source "net/tls/Kconfig"
+ source "net/xfrm/Kconfig"
+ source "net/iucv/Kconfig"
+--- a/net/Makefile
++++ b/net/Makefile
+@@ -20,6 +20,7 @@ obj-$(CONFIG_INET)		+= ipv4/
+ obj-$(CONFIG_TLS)		+= tls/
+ obj-$(CONFIG_XFRM)		+= xfrm/
+ obj-$(CONFIG_UNIX)		+= unix/
++obj-$(CONFIG_TINFOIL_INET_BROKER)		+= inet_broker/
+ obj-$(CONFIG_INET_PSP)		+= psp/
+ obj-$(CONFIG_INET)		+= ipv6/
+ obj-$(CONFIG_PACKET)		+= packet/
+--- a/net/core/nodev.c
++++ b/net/core/nodev.c
+@@ -89,6 +89,7 @@
+ 	return NULL;
+ }
+ 
++#ifndef CONFIG_TINFOIL_INET_BROKER
+ int dev_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr,
+ 	      void __user *data, bool *need_copyout)
+ {
+@@ -99,6 +100,7 @@
+ {
+ 	return -ENODEV;
+ }
++#endif
+ 
+ int ethtool_get_phc_vclocks(struct net_device *dev, int **vclock_index)
+ {
+@@ -149,6 +151,8 @@
+ 	return 0;
+ }
+ 
++#ifndef CONFIG_TINFOIL_INET_BROKER
+ void __init rtnetlink_init(void)
+ {
+ }
++#endif

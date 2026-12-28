@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"tinfoil/internal/boot"
 	"tinfoil/internal/pid1/hardening"
 	pidruntime "tinfoil/internal/pid1/runtime"
@@ -483,11 +485,28 @@ func execService(
 		return errors.New("usage: --exec-service <policy> -- <path> [args...]")
 	}
 	policy := hardening.Service(args[0])
+	var controller *os.File
+	if policy == hardening.ServiceEgress {
+		var err error
+		controller, err = os.OpenFile(boot.InetBrokerDevice, os.O_RDWR, 0)
+		if err != nil {
+			return fmt.Errorf("open %s: %w", boot.InetBrokerDevice, err)
+		}
+		defer controller.Close()
+	}
 	if err := apply(policy); err != nil {
 		return fmt.Errorf("apply %s policy: %w", policy, err)
 	}
 	target := args[2]
-	if err := execFn(target, args[2:], childEnv()); err != nil {
+	argv := args[2:]
+	if controller != nil {
+		fd := int(controller.Fd())
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, 0); err != nil {
+			return err
+		}
+		argv = append(argv, "--"+boot.InetBrokerFlag+"="+strconv.Itoa(fd))
+	}
+	if err := execFn(target, argv, childEnv()); err != nil {
 		return fmt.Errorf("exec %s: %w", target, err)
 	}
 	return nil

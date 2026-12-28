@@ -28,7 +28,7 @@ func TestServicePoliciesAreExact(t *testing.T) {
 		},
 		ServiceEgress: {
 			noNewPrivileges:      true,
-			boundCapabilities:    []int{unix.CAP_NET_BIND_SERVICE, unix.CAP_NET_RAW},
+			boundCapabilities:    []int{unix.CAP_NET_BIND_SERVICE},
 			restrictFilesystems:  true,
 			deniedSyscalls:       restrictedServiceSyscalls,
 			restrictNamespaceOps: true,
@@ -117,11 +117,11 @@ func TestApplyServiceAppliesFilesystemsCapabilitiesAndSeccompInOrder(t *testing.
 		t.Fatalf("applyService: %v", err)
 	}
 
-	wantDropped := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12}
+	wantDropped := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13}
 	if !reflect.DeepEqual(kernel.dropped, wantDropped) {
 		t.Fatalf("dropped capabilities = %v, want %v", kernel.dropped, wantDropped)
 	}
-	wantData, err := packCapabilities([]int{unix.CAP_NET_BIND_SERVICE, unix.CAP_NET_RAW})
+	wantData, err := packCapabilities([]int{unix.CAP_NET_BIND_SERVICE})
 	if err != nil {
 		t.Fatal(err)
 	}

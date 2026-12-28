@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -27,18 +28,14 @@ const (
 	helperCommand = "helper"
 	// hookPipe is the descriptor a helper starts with for telling its hook how it fared.
 	hookPipe = 3
-	// gatewaysBound is what the relay asks a helper for, in place of a socket type, once it has bound the namespace's gateways; helperBound is what the helper tells its hook then.
-	gatewaysBound = 0
+	// gatewaysTaken is what a relay answers a helper once it serves the gateways the helper sent; helperBound is what the helper tells its hook then.
+	gatewaysTaken = 1
 	helperBound   = "bound"
-	// gatewaysFailed is what the relay asks for when it could not bind them: the helper tells its hook so and ends, and the container does not start.
-	gatewaysFailed = 0xff
-	// gatewayKept, with a socket type, asks for the namespace's gateway of that type: one socket, the same for every relay, so that what waits on it outlasts the relay that bound it.
-	gatewayKept = 0x80
 	// unprivileged is the user and group a helper becomes once it listens: nobody.
 	unprivileged = 65534
 )
 
-// hook is a container's createRuntime hook, run outside the container before its first process. It leaves a helper in the container's network namespace and returns once the relay has bound the namespace's gateways.
+// hook is a container's createRuntime hook, run outside the container before its first process. It leaves a helper in the container's network namespace and returns once the relay serves the namespace's gateways.
 func hook() error {
 	var state struct {
 		Pid    int
@@ -84,7 +81,7 @@ func hook() error {
 	return nil
 }
 
-// helper runs in a container's network namespace and in nothing else of the container. It hands the relay unbound af_unix sockets made there, which is all it does, until the container's first process is gone.
+// helper runs in a container's network namespace and in nothing else of the container. While it may, it opens the device that makes sockets where the namespace's AF_INET sockets have theirs and binds the two gateways there; it then hands the three to each relay that asks, which is all it does, until the container's first process is gone. The gateways are the same for every relay, so what waits on them outlasts the relay that served them.
 func helper() (err error) {
 	hook := os.NewFile(hookPipe, hookCommand)
 	defer func() {
@@ -100,7 +97,20 @@ func helper() (err error) {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile("/proc/sys/"+containernet.DatagramQueueSysctl, []byte(containernet.DatagramQueue), 0); err != nil {
+	// The runtime writes the address too, later: the relay asks the device whose namespace it is for before it serves it, and the kernel takes the same address twice.
+	if err := os.WriteFile("/proc/sys/"+strings.ReplaceAll(containernet.AddressSysctl, ".", "/"), []byte(address.String()), 0); err != nil {
+		return err
+	}
+	device, err := unix.Open(boot.InetBrokerDevice, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	streams, err := gateway(device, unix.SOCK_STREAM)
+	if err != nil {
+		return err
+	}
+	datagrams, err := gateway(device, unix.SOCK_DGRAM)
+	if err != nil {
 		return err
 	}
 	running, err := unix.PidfdOpen(container, 0)
@@ -123,15 +133,15 @@ func helper() (err error) {
 	if err := cmp.Or(syscall.Setgroups(nil), syscall.Setgid(unprivileged), syscall.Setuid(unprivileged)); err != nil {
 		return err
 	}
-	// A kernel that gave this process a gateway's name would give it to the container's.
+	// A kernel that let this process find a gateway by its name would let the container's.
 	probe, err := unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
-	taken := unix.Bind(probe, &unix.SockaddrUnix{Name: containernet.GatewayName})
+	found := unix.Connect(probe, &unix.SockaddrUnix{Name: containernet.GatewayName})
 	unix.Close(probe)
-	if !errors.Is(taken, unix.EACCES) {
-		return fmt.Errorf("the kernel does not keep a gateway's name from the container: %v", taken)
+	if !errors.Is(found, unix.ECONNREFUSED) {
+		return fmt.Errorf("the kernel does not keep a gateway from the container's own sockets: %v", found)
 	}
 	go func() {
 		ended := []unix.PollFd{{Fd: int32(running), Events: unix.POLLIN}}
@@ -141,47 +151,24 @@ func helper() (err error) {
 			}
 		}
 	}()
-	accept(relays, func(conn net.Conn) { hand(conn.(*net.UnixConn), hook) })
+	accept(relays, func(conn net.Conn) { hand(conn.(*net.UnixConn), hook, device, streams, datagrams) })
 	return nil
 }
 
-// gateways are the sockets a helper has handed out as gateways, by what was asked.
-var gateways sync.Map
+// told is done once the hook has heard that a relay serves the gateways.
+var told sync.Once
 
-// hand gives the relay a socket of each type it asks for, and tells the hook once the relay has bound the gateways.
-func hand(relay *net.UnixConn, hook *os.File) {
+// hand sends a relay the device and the gateways, and tells the hook the first time a relay serves them.
+func hand(relay *net.UnixConn, hook *os.File, descriptors ...int) {
 	defer relay.Close()
-	asked := make([]byte, 1)
-	for {
-		if _, err := io.ReadFull(relay, asked); err != nil {
-			return
-		}
-		if asked[0] == gatewaysBound {
+	if _, _, err := relay.WriteMsgUnix([]byte{byte(len(descriptors))}, unix.UnixRights(descriptors...), nil); err != nil {
+		return
+	}
+	taken := make([]byte, 1)
+	if _, err := io.ReadFull(relay, taken); err == nil && taken[0] == gatewaysTaken {
+		told.Do(func() {
 			hook.WriteString(helperBound)
 			hook.Close()
-			continue
-		}
-		if asked[0] == gatewaysFailed {
-			hook.WriteString("it could not bind them")
-			os.Exit(1)
-		}
-		fd, err := unix.Socket(unix.AF_UNIX, int(asked[0]&^gatewayKept)|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
-		if err != nil {
-			return
-		}
-		kept := asked[0]&gatewayKept != 0
-		if kept {
-			if first, made := gateways.LoadOrStore(asked[0], fd); made {
-				unix.Close(fd)
-				fd = first.(int)
-			}
-		}
-		_, _, err = relay.WriteMsgUnix(asked, unix.UnixRights(fd), nil)
-		if !kept {
-			unix.Close(fd)
-		}
-		if err != nil {
-			return
-		}
+		})
 	}
 }

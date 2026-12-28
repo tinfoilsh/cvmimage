@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"io"
 	"log"
 	"net"
@@ -13,10 +14,17 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"tinfoil/internal/boot"
 )
 
-const egressDirMode = 0o700
+const (
+	egressDirMode = 0o700
+	// descriptorSize is the size of each descriptor a helper sends, and handed how many: the device and the two gateways.
+	descriptorSize = 4
+	handed         = 3
+)
 
 type relay struct {
 	authority *authority
@@ -42,6 +50,12 @@ func main() {
 }
 
 func run() error {
+	device := flag.Int(boot.InetBrokerFlag, -1, "descriptor of "+boot.InetBrokerDevice+" for the CVM's own namespace")
+	flag.Parse()
+	if *device < 0 {
+		return errors.New("no descriptor of " + boot.InetBrokerDevice)
+	}
+	unix.CloseOnExec(*device)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	loaded, err := loadPolicy()
@@ -70,7 +84,21 @@ func run() error {
 	for _, n := range loaded.namespaces {
 		if !n.cvm {
 			r.peers[n.link.Address] = n
-		} else if err := n.serve(r, nil); err != nil {
+		}
+	}
+	for _, n := range loaded.namespaces {
+		if !n.cvm {
+			continue
+		}
+		streams, err := gateway(*device, unix.SOCK_STREAM)
+		if err != nil {
+			return err
+		}
+		datagrams, err := gateway(*device, unix.SOCK_DGRAM)
+		if err != nil {
+			return err
+		}
+		if err := n.serve(r, *device, streams, datagrams); err != nil {
 			return err
 		}
 	}
@@ -117,19 +145,43 @@ func run() error {
 	return nil
 }
 
-// attach serves the namespace of the container at address through the helper that listens for the relay there.
+// attach serves the namespace of the container at address with what the helper that listens for the relay there sends, and tells the helper so.
 func (r *relay) attach(address netip.Addr) {
 	n := r.peers[address]
 	if n == nil {
 		return
 	}
 	helper, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: filepath.Join(boot.EgressNamespaceDir, address.String()), Net: "unix"})
-	if err == nil {
-		err = n.serve(r, helper)
+	if err != nil {
+		log.Printf("%s: %v", n.name, err)
+		return
+	}
+	defer helper.Close()
+	rights := make([]byte, unix.CmsgSpace(handed*descriptorSize))
+	_, received, _, _, err := helper.ReadMsgUnix(make([]byte, 1), rights)
+	var descriptors []int
+	if messages, _ := unix.ParseSocketControlMessage(rights[:received]); err == nil && len(messages) == 1 {
+		descriptors, _ = unix.ParseUnixRights(&messages[0])
+	}
+	if len(descriptors) != handed {
+		for _, fd := range descriptors {
+			unix.Close(fd)
+		}
+		log.Printf("%s: its helper sent %d descriptors: %v", n.name, len(descriptors), err)
+		return
+	}
+	if err = mismatch(descriptors[0], descriptors[1], descriptors[2], address); err == nil {
+		err = n.serve(r, descriptors[0], descriptors[1], descriptors[2])
+	} else {
+		for _, fd := range descriptors {
+			unix.Close(fd)
+		}
 	}
 	if err != nil {
 		log.Printf("%s: %v", n.name, err)
+		return
 	}
+	helper.Write([]byte{gatewaysTaken})
 }
 
 func listenUnix(network, path string) (net.Listener, error) {

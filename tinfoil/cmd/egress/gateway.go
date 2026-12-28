@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -22,8 +23,8 @@ const (
 	bindAttempts = 16
 )
 
-// probeName is an outside address and port that no traffic has, where the relay binds a socket for a moment to learn of a device.
-var probeName = netip.MustParseAddrPort("240.0.0.1:1")
+// probeAddress is an outside address that no traffic has, where the relay binds a socket for a moment to learn of a device, at a port drawn each time so that two attaches to one device do not meet there.
+var probeAddress = netip.MustParseAddr("240.0.0.1")
 
 // name is the af_unix name of the AF_INET socket at endpoint.
 func name(endpoint netip.AddrPort) *unix.SockaddrUnix {
@@ -89,12 +90,13 @@ func gateway(device, sotype int) (int, error) {
 
 // mismatch says what is wrong, if anything, with what a helper sent for the container at address. The device binds a socket at any address but its namespace's own, and at none before the namespace has one: so it is that container's. Each gateway is at the gateway's name in the namespace the device makes sockets in.
 func mismatch(device, streams, datagrams int, address netip.Addr) error {
-	probe, err := mint(device, unix.SOCK_DGRAM, probeName)
+	port := uint16(1 + rand.IntN(math.MaxUint16))
+	probe, err := mint(device, unix.SOCK_DGRAM, netip.AddrPortFrom(probeAddress, port))
 	if err != nil {
 		return fmt.Errorf("its helper sent a device that makes it no socket: %v", err)
 	}
 	defer unix.Close(probe)
-	if own, err := mint(device, unix.SOCK_DGRAM, netip.AddrPortFrom(address, probeName.Port())); !errors.Is(err, unix.EADDRNOTAVAIL) {
+	if own, err := mint(device, unix.SOCK_DGRAM, netip.AddrPortFrom(address, port)); !errors.Is(err, unix.EADDRNOTAVAIL) {
 		if err == nil {
 			unix.Close(own)
 		}

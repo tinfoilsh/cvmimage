@@ -206,7 +206,8 @@ the relay turns down fails with `ECONNREFUSED`, `ENETUNREACH`,
 `EHOSTUNREACH` or `ETIMEDOUT` and no other error. The kernel keeps no
 gateway of its own and looks no
 namespace up: before a container's first process runs, a hook that Docker
-adds from `/etc/cdi/tinfoil-network.json` leaves a helper in the container's
+adds from `/etc/cdi/tinfoil-network.json` runs `tinfoil-network-hook`. This
+executable leaves a descriptor holder in the container's
 network namespace and outside everything else of the container. The helper
 opens `/dev/inet-broker`, which takes `CAP_SYS_ADMIN` outside every user and
 PID namespace and makes Unix sockets where the IPv4 sockets of its opener's

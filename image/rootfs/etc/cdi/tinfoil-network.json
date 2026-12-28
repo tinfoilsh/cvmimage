@@ -8,9 +8,9 @@
         "hooks": [
           {
             "hookName": "createRuntime",
-            "path": "/usr/bin/tinfoil-egress",
+            "path": "/usr/bin/tinfoil-network-hook",
             "args": [
-              "tinfoil-egress",
+              "tinfoil-network-hook",
               "hook"
             ],
             "timeout": 60

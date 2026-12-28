@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"os"
 	"strings"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -46,57 +45,23 @@ func anywhere(endpoint netip.AddrPort) netip.AddrPort {
 	return netip.AddrPortFrom(netip.IPv4Unspecified(), endpoint.Port())
 }
 
-// mint returns an af_unix socket of sotype, which does not block, where the AF_INET sockets of the namespace device was opened in have theirs. The kernel binds it: at the gateway's name for no at, else at the name of the AF_INET socket at at, which it refuses for an address a socket of that namespace could itself have.
-func mint(device, sotype int, at netip.AddrPort) (int, error) {
-	// request is struct ib_bind of kernel/inet-broker/inet_broker.h.
-	request := struct {
-		sotype  uint32
-		address [net.IPv4len]byte
-		port    [2]byte
-		_       uint16
-	}{sotype: uint32(sotype)}
-	if at.IsValid() {
-		request.address = at.Addr().As4()
-		binary.BigEndian.PutUint16(request.port[:], at.Port())
-	}
-	fd, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(device), containernet.SocketRequest, uintptr(unsafe.Pointer(&request)))
-	if errno != 0 {
-		return -1, errno
-	}
-	return int(fd), nil
-}
-
 // socket returns such a socket for n, which has none until a relay serves it. The caller holds n.mu.
 func (n *namespace) socket(sotype int, at netip.AddrPort) (int, error) {
 	if n.device == nil {
 		return -1, unix.EHOSTUNREACH
 	}
-	return mint(int(n.device.Fd()), sotype, at)
-}
-
-// gateway returns a socket bound where the kernel sends what leaves that namespace.
-func gateway(device, sotype int) (int, error) {
-	fd, err := mint(device, sotype, netip.AddrPort{})
-	if err == nil && sotype == unix.SOCK_STREAM {
-		if err = unix.Listen(fd, unix.SOMAXCONN); err != nil {
-			unix.Close(fd)
-		}
-	}
-	if err != nil {
-		return -1, err
-	}
-	return fd, nil
+	return containernet.BrokerSocket(int(n.device.Fd()), sotype, at)
 }
 
 // mismatch says what is wrong, if anything, with what a helper sent for the container at address. The device binds a socket at any address but its namespace's own, and at none before the namespace has one: so it is that container's. Each gateway is at the gateway's name in the namespace the device makes sockets in.
 func mismatch(device, streams, datagrams int, address netip.Addr) error {
 	port := uint16(1 + rand.IntN(math.MaxUint16))
-	probe, err := mint(device, unix.SOCK_DGRAM, netip.AddrPortFrom(probeAddress, port))
+	probe, err := containernet.BrokerSocket(device, unix.SOCK_DGRAM, netip.AddrPortFrom(probeAddress, port))
 	if err != nil {
 		return fmt.Errorf("its helper sent a device that makes it no socket: %v", err)
 	}
 	defer unix.Close(probe)
-	if own, err := mint(device, unix.SOCK_DGRAM, netip.AddrPortFrom(address, port)); !errors.Is(err, unix.EADDRNOTAVAIL) {
+	if own, err := containernet.BrokerSocket(device, unix.SOCK_DGRAM, netip.AddrPortFrom(address, port)); !errors.Is(err, unix.EADDRNOTAVAIL) {
 		if err == nil {
 			unix.Close(own)
 		}
@@ -134,7 +99,7 @@ func (n *namespace) open(source, destination netip.AddrPort) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	file := os.NewFile(uintptr(fd), n.name)
+	file := os.NewFile(uintptr(fd), n.Name)
 	defer file.Close()
 	err = unix.Connect(fd, name(destination))
 	if errors.Is(err, unix.ECONNREFUSED) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -53,6 +54,13 @@ func loadConfig() (*Config, string, error) {
 		return nil, "", err
 	}
 
+	endpoints, err := json.Marshal(runtimeconfig.ServiceEndpoints(config))
+	if err != nil {
+		return nil, "", err
+	}
+	if err := boot.WriteFileAtomic(boot.EgressEndpointsPath, endpoints, 0644); err != nil {
+		return nil, "", fmt.Errorf("publish measured service endpoints: %w", err)
+	}
 	if err := loadExternalConfig(); err != nil {
 		return nil, "", err
 	}

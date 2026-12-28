@@ -140,13 +140,13 @@ func run(ctx context.Context, invocation invocation) error {
 		if err := manager.boot(nil); err != nil {
 			return err
 		}
-		if err := atomicWrite(boot.RuntimeBootedPath, []byte("booted\n"), 0o600); err != nil {
+		if err := boot.WriteFileAtomic(boot.RuntimeBootedPath, []byte("booted\n"), 0o600); err != nil {
 			return fmt.Errorf("recording runtime boot: %w", err)
 		}
 	} else if err != nil {
 		return fmt.Errorf("checking runtime boot marker: %w", err)
 	}
-	if err := atomicWrite(boot.ContainersReadyPath, []byte("ready\n"), 0o600); err != nil {
+	if err := boot.WriteFileAtomic(boot.ContainersReadyPath, []byte("ready\n"), 0o600); err != nil {
 		return fmt.Errorf("publishing readiness: %w", err)
 	}
 
@@ -288,7 +288,7 @@ func (m *manager) boot(override []byte) (result error) {
 	if err := containers.RemoveManagedExcept(m.ctx, previous, preserved); err != nil {
 		return err
 	}
-	if err := writeRuntimeArtifacts(config, source); err != nil {
+	if err := writeRuntimeArtifacts(config, source, m.debug); err != nil {
 		return err
 	}
 	tracker, err := boot.ResumeTracker()

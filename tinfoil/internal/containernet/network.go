@@ -26,12 +26,12 @@ const (
 	SecondaryResolver = "1.0.0.1"
 )
 
-// The kernel gives a network namespace its address by AddressSysctl. An AF_INET socket there drives an af_unix socket in a namespace no process is in, under an abstract name, NamePrefix and then its address and port in hex, and what it sends to any other address comes to the sockets bound there at GatewayName. SocketRequest is the ioctl on boot.InetBrokerDevice that returns an af_unix socket in that namespace, bound at the gateway's name or an outside address's, for the network namespace the device was opened in.
+// AF_INET sockets use abstract Unix names in the namespace's private transport.
 const (
 	AddressSysctl = "net.unix.inet_address"
 	NamePrefix    = "@inet/"
 	GatewayName   = NamePrefix + "gateway\x00\x00\x00\x00\x00"
-	SocketRequest = 0x400cb701
+	GatewaysTaken = 1
 	// GatewayDevice is the CDI device whose hook has the relay bind a container's gateways before the container's first process runs.
 	GatewayDevice = "tinfoil.sh/network=relay"
 	// FirstEphemeralPort and LastEphemeralPort bound the ports the kernel draws for a socket that names none.

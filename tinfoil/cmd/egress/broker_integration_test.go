@@ -15,7 +15,6 @@ import (
 
 	"tinfoil/internal/boot"
 	"tinfoil/internal/containernet"
-	"tinfoil/internal/runtimeconfig"
 )
 
 const fixtureWait = 8 * time.Second
@@ -62,11 +61,10 @@ type brokerNet struct {
 func newBrokerNet(t *testing.T, r *relay, address string, networks uint32) *brokerNet {
 	t.Helper()
 	b := &brokerNet{n: &namespace{
-		name:     address,
-		link:     runtimeconfig.Link{Address: netip.MustParseAddr(address), Networks: networks, Egress: "closed"},
+		Peer:     containernet.Peer{Name: address, Address: netip.MustParseAddr(address), Networks: networks, Egress: "closed"},
 		sessions: &sessionTable{open: make(map[session]*hostChannel)},
 	}}
-	r.peers[b.n.link.Address] = b.n
+	r.peers[b.n.Address] = b.n
 	inBrokerNet(t, nil, func() {
 		var err error
 		b.netns, err = os.Open("/proc/thread-self/ns/net")
@@ -76,9 +74,9 @@ func newBrokerNet(t *testing.T, r *relay, address string, networks uint32) *brok
 		requireOK(t, os.WriteFile(path, []byte(address), 0))
 		b.handed[0], err = unix.Open(boot.InetBrokerDevice, unix.O_RDWR|unix.O_CLOEXEC, 0)
 		requireOK(t, err)
-		b.handed[1], err = gateway(b.handed[0], unix.SOCK_STREAM)
+		b.handed[1], err = containernet.Gateway(b.handed[0], unix.SOCK_STREAM)
 		requireOK(t, err)
-		b.handed[2], err = gateway(b.handed[0], unix.SOCK_DGRAM)
+		b.handed[2], err = containernet.Gateway(b.handed[0], unix.SOCK_DGRAM)
 		requireOK(t, err)
 		t.Cleanup(func() {
 			for _, fd := range b.handed {
@@ -114,7 +112,7 @@ func (b *brokerNet) listen(t *testing.T) (servers brokerServers) {
 	t.Helper()
 	inBrokerNet(t, b.netns, func() {
 		var err error
-		addr := netip.AddrPortFrom(b.n.link.Address, 0)
+		addr := netip.AddrPortFrom(b.n.Address, 0)
 		servers.tcp, err = net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(addr))
 		requireOK(t, err)
 		t.Cleanup(func() { servers.tcp.Close() })
@@ -148,8 +146,8 @@ func checkBrokerPeer(t *testing.T, source *brokerNet, dest brokerServers, allow 
 			defer accepted.Close()
 			remote := accepted.RemoteAddr().(*net.TCPAddr).AddrPort()
 			local := client.LocalAddr().(*net.TCPAddr).AddrPort()
-			if remote.Addr().Unmap() != source.n.link.Address || remote.Port() != local.Port() {
-				t.Fatalf("TCP peer %s, want %s port %d", remote, source.n.link.Address, local.Port())
+			if remote.Addr().Unmap() != source.n.Address || remote.Port() != local.Port() {
+				t.Fatalf("TCP peer %s, want %s port %d", remote, source.n.Address, local.Port())
 			}
 			requireOK(t, client.SetDeadline(time.Now().Add(fixtureWait)))
 			requireOK(t, accepted.SetDeadline(time.Now().Add(fixtureWait)))
@@ -187,8 +185,8 @@ func checkBrokerPeer(t *testing.T, source *brokerNet, dest brokerServers, allow 
 		}
 		requireOK(t, err)
 		local := udp.LocalAddr().(*net.UDPAddr).AddrPort()
-		if string(buf[:n]) != "UDP request" || remote.Addr().Unmap() != source.n.link.Address || remote.Port() != local.Port() {
-			t.Fatalf("UDP request %q from %s, want %s port %d", buf[:n], remote, source.n.link.Address, local.Port())
+		if string(buf[:n]) != "UDP request" || remote.Addr().Unmap() != source.n.Address || remote.Port() != local.Port() {
+			t.Fatalf("UDP request %q from %s, want %s port %d", buf[:n], remote, source.n.Address, local.Port())
 		}
 		_, err = dest.udp.WriteToUDPAddrPort([]byte("UDP reply"), remote)
 		requireOK(t, err)

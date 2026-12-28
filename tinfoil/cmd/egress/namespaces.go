@@ -21,7 +21,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/containernet"
-	"tinfoil/internal/runtimeconfig"
 )
 
 const (
@@ -35,11 +34,9 @@ const (
 )
 
 type namespace struct {
-	name string
-	link runtimeconfig.Link
+	containernet.Peer
 	// cvm marks the CVM's own namespace, which reaches every container.
-	cvm     bool
-	allowed map[string]runtimeconfig.Allowed
+	cvm bool
 	// sessions are this container's alone, so another container's cannot end them.
 	sessions *sessionTable
 
@@ -117,13 +114,13 @@ func (t *sessionTable) end() {
 
 // serve relays what leaves a namespace, which comes to the gateways stream and datagram, until the container starts again and brings others. The three descriptors become the relay's.
 func (n *namespace) serve(r *relay, device, stream, datagram int) (err error) {
-	gateways := [...]*os.File{os.NewFile(uintptr(stream), n.name), os.NewFile(uintptr(datagram), n.name)}
+	gateways := [...]*os.File{os.NewFile(uintptr(stream), n.Name), os.NewFile(uintptr(datagram), n.Name)}
 	defer gateways[0].Close()
 	defer gateways[1].Close()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.release()
-	n.device = os.NewFile(uintptr(device), n.name)
+	n.device = os.NewFile(uintptr(device), n.Name)
 	defer func() {
 		if err != nil {
 			n.release()
@@ -139,9 +136,9 @@ func (n *namespace) serve(r *relay, device, stream, datagram int) (err error) {
 		return err
 	}
 	n.streams, n.datagrams, n.flows = streams.(*net.UnixListener), datagrams.(*net.UnixConn), map[netip.AddrPort]*net.UnixConn{}
-	log.Printf("%s: relaying %s egress", n.name, n.link.Egress)
+	log.Printf("%s: relaying %s egress", n.Name, n.Egress)
 	go n.serveDatagrams(r, n.datagrams)
-	go accept(streams, func(conn net.Conn) { n.stream(r, conn.(*net.UnixConn)) })
+	go containernet.Accept(streams, func(conn net.Conn) { n.stream(r, conn.(*net.UnixConn)) })
 	return nil
 }
 
@@ -175,11 +172,11 @@ func (n *namespace) stream(r *relay, conn *net.UnixConn) {
 	}
 	destination := endpoint(header)
 	if peer := r.peers[destination.Addr()]; peer != nil {
-		if !n.cvm && n.link.Networks&peer.link.Networks == 0 {
+		if !n.cvm && n.Networks&peer.Networks == 0 {
 			refuse(conn, unix.ENETUNREACH)
 			return
 		}
-		upstream, err := peer.open(netip.AddrPortFrom(n.link.Address, from), destination)
+		upstream, err := peer.open(netip.AddrPortFrom(n.Address, from), destination)
 		if err != nil {
 			reason := unix.ECONNREFUSED
 			errors.As(err, &reason)
@@ -193,15 +190,15 @@ func (n *namespace) stream(r *relay, conn *net.UnixConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), hostDialTimeout)
 	defer cancel()
 	var target, intercepted string
-	switch n.link.Egress {
+	switch n.Egress {
 	case "open":
 		if public(destination.Addr()) || netip.MustParsePrefix(containernet.PolicyAliasCIDR).Contains(destination.Addr()) {
 			target = destination.String()
 		}
 	case "allowlist":
-		if entry, allowed := n.allowed[allowKey(false, destination)]; allowed {
-			target = net.JoinHostPort(entry.Host, strconv.Itoa(entry.Port))
-			if entry.Scheme != runtimeconfig.AllowTCP {
+		if entry, allowed := n.TCP[destination]; allowed {
+			target = net.JoinHostPort(entry.Host, strconv.Itoa(int(destination.Port())))
+			if entry.TLS {
 				intercepted = entry.Host
 			}
 		}
@@ -212,7 +209,7 @@ func (n *namespace) stream(r *relay, conn *net.UnixConn) {
 	}
 	upstream, err := dialHost(ctx, target)
 	if err != nil {
-		log.Printf("%s: %v", n.name, err)
+		log.Printf("%s: %v", n.Name, err)
 		// The host's status ends as Go's dial error does when the host's own dial timed out.
 		if ctx.Err() != nil || strings.HasSuffix(err.Error(), os.ErrDeadlineExceeded.Error()) {
 			refuse(conn, unix.ETIMEDOUT)
@@ -223,7 +220,7 @@ func (n *namespace) stream(r *relay, conn *net.UnixConn) {
 	}
 	conn.Write([]byte{containernet.StreamConnected})
 	if intercepted != "" {
-		r.intercept(ctx, n.name, conn, upstream, intercepted)
+		r.intercept(ctx, n.Name, conn, upstream, intercepted)
 		return
 	}
 	cancel()
@@ -290,9 +287,9 @@ func (n *namespace) route(r *relay, port uint16, destination netip.AddrPort, pay
 	if port == 0 {
 		return
 	}
-	source := netip.AddrPortFrom(n.link.Address, port)
+	source := netip.AddrPortFrom(n.Address, port)
 	if peer := r.peers[destination.Addr()]; peer != nil {
-		if n.cvm || n.link.Networks&peer.link.Networks != 0 {
+		if n.cvm || n.Networks&peer.Networks != 0 {
 			peer.deliver(r, source, destination, payload)
 		}
 		return
@@ -337,7 +334,7 @@ func (n *namespace) deliver(r *relay, source, destination netip.AddrPort, payloa
 			delete(n.flows, at)
 		}
 		if fd, err := n.socket(unix.SOCK_DGRAM, source); err == nil {
-			file := os.NewFile(uintptr(fd), n.name)
+			file := os.NewFile(uintptr(fd), n.Name)
 			if conn, err := net.FilePacketConn(file); err == nil {
 				flow = conn.(*net.UnixConn)
 				n.flows[source] = flow
@@ -378,7 +375,7 @@ func (c *hostChannel) send(payload []byte) {
 	switch {
 	case c.conn != nil:
 		c.conn.SetReadDeadline(time.Now().Add(datagramIdle))
-		containernet.SendOrDrop(c.conn, payload, nil)
+		sendDatagram(c.conn, payload)
 	case len(c.waiting) < maxWaitingDatagrams && c.held+len(payload) <= maxWaitingBytes:
 		c.waiting = append(c.waiting, bytes.Clone(payload))
 		c.held += len(payload)
@@ -391,7 +388,7 @@ func (c *hostChannel) open(host *socket.Conn) {
 	defer c.mu.Unlock()
 	c.conn = host
 	for _, payload := range c.waiting {
-		containernet.SendOrDrop(host, payload, nil)
+		sendDatagram(host, payload)
 	}
 	c.waiting = nil
 }
@@ -400,12 +397,12 @@ func (n *namespace) datagramTarget(destination netip.AddrPort) (string, bool) {
 	if internal(destination.Addr()) {
 		return "", false
 	}
-	switch n.link.Egress {
+	switch n.Egress {
 	case "open":
 		return destination.String(), public(destination.Addr())
 	case "allowlist":
-		entry, allowed := n.allowed[allowKey(true, destination)]
-		return net.JoinHostPort(entry.Host, strconv.Itoa(entry.Port)), allowed
+		host, allowed := n.UDP[destination]
+		return net.JoinHostPort(host, strconv.Itoa(int(destination.Port()))), allowed
 	}
 	return "", false
 }

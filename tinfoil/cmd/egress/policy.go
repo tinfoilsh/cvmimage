@@ -1,9 +1,8 @@
 package main
 
 import (
-	"cmp"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
@@ -14,21 +13,17 @@ import (
 
 	"tinfoil/internal/boot"
 	"tinfoil/internal/containernet"
-	"tinfoil/internal/ecrregistry"
-	"tinfoil/internal/runtimeconfig"
 )
 
 const (
 	httpsPort = "443"
-	// debugPortFormat reads runtimeconfig.ReservedDebugPort, the port the debug toolbox serves SSH on in its container.
-	debugPortFormat = "%d/tcp"
-	cvmName         = "cvm"
+	cvmName   = "cvm"
 )
 
 // fixedHosts are the endpoints the CVM's own services reach besides those its measured config names.
 var fixedHosts = []string{
 	hostOf(boot.TimeRelayURL),
-	hostOf(ecrregistry.RefreshURL),
+	hostOf(boot.ECRRefreshURL),
 	"acme-v02.api.letsencrypt.org",
 	"acme-staging-v02.api.letsencrypt.org",
 	"api.cloudflare.com",
@@ -61,33 +56,19 @@ func public(address netip.Addr) bool {
 	return address.Is4() && !slices.ContainsFunc(nonPublicPrefixes, func(prefix netip.Prefix) bool { return prefix.Contains(address) })
 }
 
-// measuredConfig is the verified config, read when needed because the relay starts before boot writes it.
-func measuredConfig() (*runtimeconfig.Config, bool, error) {
-	data, err := os.ReadFile(boot.ConfigPath)
-	if err != nil {
-		return nil, false, err
-	}
-	return runtimeconfig.DecodeMeasured(data)
-}
-
 // fixedEndpoint reports whether a CVM service may reach target, a host and port.
 func fixedEndpoint(target string) bool {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
 		return false
 	}
-	endpoints := []string{}
-	for _, fixed := range fixedHosts {
-		endpoints = append(endpoints, net.JoinHostPort(fixed, httpsPort))
+	if port == httpsPort && slices.Contains(fixedHosts, host) {
+		return true
 	}
-	if config, _, err := measuredConfig(); err == nil {
-		for _, raw := range []string{config.ShimCfg.ControlPlane, config.ShimCfg.ATC, config.KeyserverURL} {
-			if parsed, err := url.Parse(raw); err == nil && parsed.Hostname() != "" {
-				endpoints = append(endpoints, net.JoinHostPort(parsed.Hostname(), cmp.Or(parsed.Port(), httpsPort)))
-			}
-		}
-	}
-	return slices.Contains(endpoints, net.JoinHostPort(host, port))
+	// Boot publishes the measured endpoints after the relay has started.
+	data, err := os.ReadFile(boot.EgressEndpointsPath)
+	var measured []string
+	return err == nil && json.Unmarshal(data, &measured) == nil && slices.Contains(measured, net.JoinHostPort(host, port))
 }
 
 // pullEndpoint admits any name on 443: registries redirect blobs to CDNs, and images are pinned by digest.
@@ -114,76 +95,29 @@ func (r *relay) dialContainer(target netip.AddrPort) (net.Conn, error) {
 
 func loadPolicy() (*policy, error) {
 	result := &policy{inboundTCP: map[int]netip.AddrPort{}}
-	_, debug, err := measuredConfig()
+	data, err := os.ReadFile(boot.EgressPolicyPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(boot.RuntimeConfigPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return result, nil
-	}
-	if err != nil {
+	var policy containernet.Policy
+	if err := json.Unmarshal(data, &policy); err != nil {
 		return nil, err
 	}
-	config, err := runtimeconfig.Decode(data, debug)
-	if err != nil {
-		return nil, err
-	}
-	links, err := runtimeconfig.Links(config)
-	if err != nil {
-		return nil, err
-	}
-	inbound, err := runtimeconfig.ParseInboundPorts(config.CVMNetwork.InboundPorts)
-	if err != nil {
-		return nil, err
-	}
-	cvm := runtimeconfig.Link{Address: netip.MustParseAddr(containernet.CVMAddress), Egress: "closed"}
-	result.namespaces = append(result.namespaces, &namespace{name: cvmName, link: cvm, cvm: true, sessions: &sessionTable{open: map[session]*hostChannel{}}})
-	for _, container := range config.Containers {
-		link := links[container.Name]
-		{
-			n := &namespace{name: container.Name, link: link, allowed: map[string]runtimeconfig.Allowed{}, sessions: &sessionTable{open: map[session]*hostChannel{}}}
-			if link.Egress == "allowlist" {
-				allowed, err := runtimeconfig.Allowlist(config.Networks[link.Network])
-				if err != nil {
-					return nil, err
-				}
-				for _, entry := range allowed {
-					n.allowed[allowKey(entry.Scheme == runtimeconfig.AllowUDP, netip.AddrPortFrom(entry.Address, uint16(entry.Port)))] = entry
-					if entry.Scheme == runtimeconfig.AllowTLS && !slices.Contains(result.authenticated, entry.Host) {
-						result.authenticated = append(result.authenticated, entry.Host)
-					}
-				}
+	result.inboundTCP = policy.InboundTCP
+	cvm := containernet.Peer{Name: cvmName, Address: netip.MustParseAddr(containernet.CVMAddress), Egress: "closed"}
+	result.namespaces = append(result.namespaces, &namespace{Peer: cvm, cvm: true, sessions: &sessionTable{open: map[session]*hostChannel{}}})
+	for _, peer := range policy.Peers {
+		n := &namespace{Peer: peer, sessions: &sessionTable{open: map[session]*hostChannel{}}}
+		for _, target := range peer.TCP {
+			if target.TLS && !slices.Contains(result.authenticated, target.Host) {
+				result.authenticated = append(result.authenticated, target.Host)
 			}
-			result.namespaces = append(result.namespaces, n)
 		}
-		mappings, err := runtimeconfig.ParsePorts(container.Ports)
-		if err != nil {
-			return nil, err
-		}
-		for _, mapping := range mappings {
-			if mapping.UDP || !slices.Contains(inbound, runtimeconfig.InboundPort{Port: mapping.Host}) {
-				continue
-			}
-			result.inboundTCP[mapping.Host] = netip.AddrPortFrom(link.Address, uint16(mapping.Container))
-		}
+		result.namespaces = append(result.namespaces, n)
 	}
-	if debug && runtimeconfig.HasReservedDebugContainer(config) {
-		var port int
-		if _, err := fmt.Sscanf(runtimeconfig.ReservedDebugPort, debugPortFormat, &port); err != nil {
-			return nil, err
-		}
-		result.inboundTCP[runtimeconfig.ReservedDebugHostPort] = netip.AddrPortFrom(links[runtimeconfig.ReservedDebugContainerName].Address, uint16(port))
-	}
+	slices.Sort(result.authenticated)
 	return result, nil
-}
-
-func allowKey(udp bool, destination netip.AddrPort) string {
-	if udp {
-		return runtimeconfig.AllowUDP + " " + destination.String()
-	}
-	return destination.String()
 }

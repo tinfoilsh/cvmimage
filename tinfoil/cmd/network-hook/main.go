@@ -1,11 +1,11 @@
 package main
 
 import (
-	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -28,12 +28,28 @@ const (
 	helperCommand = "helper"
 	// hookPipe is the descriptor a helper starts with for telling its hook how it fared.
 	hookPipe = 3
-	// gatewaysTaken is what a relay answers a helper once it serves the gateways the helper sent; helperBound is what the helper tells its hook then.
-	gatewaysTaken = 1
-	helperBound   = "bound"
+	// helperBound tells the hook that the relay accepted both gateways.
+	helperBound = "bound"
 	// unprivileged is the user and group a helper becomes once it listens: nobody.
 	unprivileged = 65534
+	// namespaceDirMode keeps the directory of the helpers' sockets to root.
+	namespaceDirMode = 0o700
 )
+
+func main() {
+	var err error
+	switch {
+	case len(os.Args) == 2 && os.Args[1] == hookCommand:
+		err = hook()
+	case len(os.Args) == 4 && os.Args[1] == helperCommand:
+		err = helper()
+	default:
+		err = errors.New("expected a container hook or helper invocation")
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+}
 
 // hook is a container's createRuntime hook, run outside the container before its first process. It leaves a helper in the container's network namespace and returns once the relay serves the namespace's gateways.
 func hook() error {
@@ -60,14 +76,18 @@ func hook() error {
 	}
 	// A process started from a thread is in the network namespace that thread entered, and gains no privilege by what it runs if the thread could not.
 	runtime.LockOSThread()
-	if err := cmp.Or(unix.Setns(int(namespace.Fd()), unix.CLONE_NEWNET), unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)); err != nil {
+	defer namespace.Close()
+	if err := unix.Setns(int(namespace.Fd()), unix.CLONE_NEWNET); err != nil {
+		return err
+	}
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return err
 	}
 	outcome, telling, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	helper := exec.Command(boot.EgressBinary, helperCommand, spec.Linux.Sysctl[containernet.AddressSysctl], strconv.Itoa(state.Pid))
+	helper := exec.Command(boot.NetworkHookBinary, helperCommand, spec.Linux.Sysctl[containernet.AddressSysctl], strconv.Itoa(state.Pid))
 	helper.Dir = "/"
 	helper.ExtraFiles = []*os.File{telling}
 	helper.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -93,6 +113,9 @@ func helper() (err error) {
 	if err != nil {
 		return err
 	}
+	if !address.Is4() {
+		return errors.New("expected an IPv4 namespace address")
+	}
 	container, err := strconv.Atoi(os.Args[3])
 	if err != nil {
 		return err
@@ -105,11 +128,11 @@ func helper() (err error) {
 	if err != nil {
 		return err
 	}
-	streams, err := gateway(device, unix.SOCK_STREAM)
+	streams, err := containernet.Gateway(device, unix.SOCK_STREAM)
 	if err != nil {
 		return err
 	}
-	datagrams, err := gateway(device, unix.SOCK_DGRAM)
+	datagrams, err := containernet.Gateway(device, unix.SOCK_DGRAM)
 	if err != nil {
 		return err
 	}
@@ -117,10 +140,10 @@ func helper() (err error) {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(boot.EgressNamespaceDir, egressDirMode); err != nil {
+	if err := os.MkdirAll(boot.EgressNamespaceDir, namespaceDirMode); err != nil {
 		return err
 	}
-	relays, err := listenUnix("unix", filepath.Join(boot.EgressNamespaceDir, address.String()))
+	relays, err := containernet.ListenUnix(filepath.Join(boot.EgressNamespaceDir, address.String()))
 	if err != nil {
 		return err
 	}
@@ -130,7 +153,13 @@ func helper() (err error) {
 		arrival.Write(raw[:])
 		arrival.Close()
 	}
-	if err := cmp.Or(syscall.Setgroups(nil), syscall.Setgid(unprivileged), syscall.Setuid(unprivileged)); err != nil {
+	if err := syscall.Setgroups(nil); err != nil {
+		return err
+	}
+	if err := syscall.Setgid(unprivileged); err != nil {
+		return err
+	}
+	if err := syscall.Setuid(unprivileged); err != nil {
 		return err
 	}
 	// A kernel that let this process find a gateway by its name would let the container's.
@@ -151,7 +180,7 @@ func helper() (err error) {
 			}
 		}
 	}()
-	accept(relays, func(conn net.Conn) { hand(conn.(*net.UnixConn), hook, device, streams, datagrams) })
+	containernet.Accept(relays, func(conn net.Conn) { hand(conn.(*net.UnixConn), hook, device, streams, datagrams) })
 	return nil
 }
 
@@ -165,7 +194,7 @@ func hand(relay *net.UnixConn, hook *os.File, descriptors ...int) {
 		return
 	}
 	taken := make([]byte, 1)
-	if _, err := io.ReadFull(relay, taken); err == nil && taken[0] == gatewaysTaken {
+	if _, err := io.ReadFull(relay, taken); err == nil && taken[0] == containernet.GatewaysTaken {
 		told.Do(func() {
 			hook.WriteString(helperBound)
 			hook.Close()

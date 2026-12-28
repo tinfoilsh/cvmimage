@@ -78,3 +78,13 @@ func dialDatagrams(ctx context.Context, target string) (*socket.Conn, error) {
 	}
 	return conn, nil
 }
+
+// A full host socket drops this datagram. An empty payload is still one message.
+func sendDatagram(conn *socket.Conn, payload []byte) {
+	raw, err := conn.SyscallConn()
+	if err == nil {
+		raw.Control(func(fd uintptr) {
+			unix.Send(int(fd), payload, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
+		})
+	}
+}

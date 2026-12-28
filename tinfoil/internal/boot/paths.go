@@ -46,9 +46,14 @@ const (
 	SealRegisterPath          = "/sys/devices/virtual/misc/tdx_guest/measurements/rtmr3:sha384"
 	ContainersReadyPath       = "/run/tinfoil/containers.ready"
 	TimeRelayURL              = "https://atc.tinfoil.sh"
+	ECRRefreshURL             = "https://api.tinfoil.sh/api/internal/registry/ecr/token"
 	ShimPIDPath               = "/run/tinfoil/pids/tinfoil-shim.pid"
 	EgressPIDPath             = "/run/tinfoil/pids/tinfoil-egress.pid"
 
+	// The container manager publishes the relay's policy, and boot the measured service endpoints, in NetworkDir.
+	NetworkDir          = "/run/tinfoil/network"
+	EgressPolicyPath    = NetworkDir + "/policy.json"
+	EgressEndpointsPath = NetworkDir + "/endpoints.json"
 	// The relay takes the CVM's own connections on EgressSocket.
 	EgressDir    = "/run/tinfoil/egress"
 	EgressSocket = EgressDir + "/connect.sock"
@@ -83,6 +88,7 @@ const (
 	// InetBrokerDevice makes whoever opened it sockets where the AF_INET sockets of the opener's network namespace have theirs. PID 1 opens it for the relay and names the descriptor with InetBrokerFlag.
 	InetBrokerDevice   = "/dev/inet-broker"
 	InetBrokerFlag     = "broker-fd"
+	NetworkHookBinary  = "/usr/bin/tinfoil-network-hook"
 	EgressBinary       = "/usr/bin/tinfoil-egress"
 	TimeBinary         = "/usr/bin/tinfoil-time"
 	VolumeWorkerBinary = "/usr/bin/tinfoil-volume-worker"

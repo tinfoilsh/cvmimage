@@ -13,12 +13,14 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"tinfoil/internal/boot"
 )
 
 const (
 	SecretName       = "ECR_REGISTRY_AUTH"
 	ConfigFileName   = "ecr-refresh.json"
-	RefreshURL       = "https://api.tinfoil.sh/api/internal/registry/ecr/token"
+	RefreshURL       = boot.ECRRefreshURL
 	refreshTimeout   = 45 * time.Second
 	requestTimeout   = 12 * time.Second
 	minimumLifetime  = 5 * time.Minute

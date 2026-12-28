@@ -16,7 +16,7 @@ func serveInboundStreams(port uint32, dial func() (net.Conn, error)) error {
 	if err != nil {
 		return err
 	}
-	go accept(listener, func(conn net.Conn) {
+	go containernet.Accept(listener, func(conn net.Conn) {
 		boot.WidenVsockWindow(conn.(syscall.Conn))
 		upstream, err := dial()
 		if err != nil {

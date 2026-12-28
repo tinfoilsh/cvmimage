@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/boot"
+	"tinfoil/internal/containernet"
 )
 
 const (
@@ -37,13 +38,7 @@ func init() {
 }
 
 func main() {
-	command := run
-	if len(os.Args) > 1 && os.Args[1] == hookCommand {
-		command = hook
-	} else if len(os.Args) > 1 && os.Args[1] == helperCommand {
-		command = helper
-	}
-	if err := command(); err != nil {
+	if err := run(); err != nil {
 		log.Printf("tinfoil-egress: %v", err)
 		os.Exit(1)
 	}
@@ -83,18 +78,18 @@ func run() error {
 	go serveConnect(pulls, pullEndpoint)
 	for _, n := range loaded.namespaces {
 		if !n.cvm {
-			r.peers[n.link.Address] = n
+			r.peers[n.Address] = n
 		}
 	}
 	for _, n := range loaded.namespaces {
 		if !n.cvm {
 			continue
 		}
-		streams, err := gateway(*device, unix.SOCK_STREAM)
+		streams, err := containernet.Gateway(*device, unix.SOCK_STREAM)
 		if err != nil {
 			return err
 		}
-		datagrams, err := gateway(*device, unix.SOCK_DGRAM)
+		datagrams, err := containernet.Gateway(*device, unix.SOCK_DGRAM)
 		if err != nil {
 			return err
 		}
@@ -102,12 +97,12 @@ func run() error {
 			return err
 		}
 	}
-	arrivals, err := listenUnix("unix", boot.EgressNamespaceSocket)
+	arrivals, err := containernet.ListenUnix(boot.EgressNamespaceSocket)
 	if err != nil {
 		return err
 	}
 	defer arrivals.Close()
-	go accept(arrivals, func(conn net.Conn) {
+	go containernet.Accept(arrivals, func(conn net.Conn) {
 		var address [net.IPv4len]byte
 		_, err := io.ReadFull(conn, address[:])
 		conn.Close()
@@ -125,7 +120,7 @@ func run() error {
 			go r.attach(address)
 		}
 	}
-	cvm, err := listenUnix("unix", boot.EgressSocket)
+	cvm, err := containernet.ListenUnix(boot.EgressSocket)
 	if err != nil {
 		return err
 	}
@@ -153,7 +148,7 @@ func (r *relay) attach(address netip.Addr) {
 	}
 	helper, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: filepath.Join(boot.EgressNamespaceDir, address.String()), Net: "unix"})
 	if err != nil {
-		log.Printf("%s: %v", n.name, err)
+		log.Printf("%s: %v", n.Name, err)
 		return
 	}
 	defer helper.Close()
@@ -167,7 +162,7 @@ func (r *relay) attach(address netip.Addr) {
 		for _, fd := range descriptors {
 			unix.Close(fd)
 		}
-		log.Printf("%s: its helper sent %d descriptors: %v", n.name, len(descriptors), err)
+		log.Printf("%s: its helper sent %d descriptors: %v", n.Name, len(descriptors), err)
 		return
 	}
 	if err = mismatch(descriptors[0], descriptors[1], descriptors[2], address); err == nil {
@@ -178,13 +173,8 @@ func (r *relay) attach(address netip.Addr) {
 		}
 	}
 	if err != nil {
-		log.Printf("%s: %v", n.name, err)
+		log.Printf("%s: %v", n.Name, err)
 		return
 	}
-	helper.Write([]byte{gatewaysTaken})
-}
-
-func listenUnix(network, path string) (net.Listener, error) {
-	_ = os.Remove(path)
-	return net.Listen(network, path)
+	helper.Write([]byte{containernet.GatewaysTaken})
 }

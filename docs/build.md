@@ -167,8 +167,7 @@ Build the socket contract tests with `nix-build -I . -A inet-broker-test -o resu
 The output holds the debug kernel, its config, a test initramfs, the socket
 probe and the relay's test binary. `result-broker/probe --native` runs the
 cases that hold on any Linux. Booting the kernel with the initramfs and
-`console=hvc0` runs them all; with `ib.reference=1` the initramfs runs the
-cases shared with a kernel built from pull request 584.
+`console=hvc0` runs them all.
 
 Regenerate the reviewed Ubuntu package locks only when changing package inputs
 or snapshot indexes:

@@ -164,30 +164,18 @@ static socklen_t relay_name(struct sockaddr_un *un, const struct sockaddr_in *ad
 		memcpy(un->sun_path + 6, "gateway", 7);
 	return offsetof(struct sockaddr_un, sun_path) + 18;
 }
-/* A relay's socket at the name of address, or at the gateway's for none. The reference
- * binds a privileged UNIX socket of its own; the broker's device binds the one it makes. */
+/* A relay's socket at the name of address, or at the gateway's for none. */
 static int relay_socket(int control, int type, const struct sockaddr_in *address)
 {
 	struct ib_bind at = { .type = type };
-	struct sockaddr_un un;
-	if (control >= 0) {
-		if (address) {
-			at.addr = address->sin_addr.s_addr;
-			at.port = address->sin_port;
-		}
-		return ioctl(control, IB_SOCKET, &at);
+	if (address) {
+		at.addr = address->sin_addr.s_addr;
+		at.port = address->sin_port;
 	}
-	int fd = socket(AF_UNIX, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-	if (fd >= 0 && bind(fd, (void *)&un, relay_name(&un, address)) != 0) {
-		close(fd);
-		return -1;
-	}
-	return fd;
+	return ioctl(control, IB_SOCKET, &at);
 }
-static int separate_unix_names(int control, const struct sockaddr_un *gateway, socklen_t len)
+static int separate_unix_names(const struct sockaddr_un *gateway, socklen_t len)
 {
-	if (control < 0)
-		return 0;
 	/* An ordinary abstract socket can use the same name in the workload
 	 * namespace. The independent relay namespace must not receive its data. */
 	int server = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
@@ -209,7 +197,7 @@ static int gateway_udp(int control)
 	socklen_t gl = relay_name(&gateway, NULL);
 	int g = relay_socket(control, SOCK_DGRAM, NULL), client = socket(AF_INET, SOCK_DGRAM, 0);
 	REQUIRE(g >= 0 && client >= 0);
-	REQUIRE(separate_unix_names(control, &gateway, gl) == 0);
+	REQUIRE(separate_unix_names(&gateway, gl) == 0);
 	REQUIRE(bind(client, (void *)&local, sizeof(local)) == 0 && name(client, 0, &local));
 	REQUIRE(sendto(client, "q", 1, 0, (void *)&destination, sizeof(destination)) == 1);
 	char bytes[16];

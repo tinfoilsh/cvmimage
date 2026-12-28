@@ -250,19 +250,6 @@ static void go_integration(void)
 	CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	puts("PASS Go relay integration binary");
 }
-static bool reference_mode(void)
-{
-	FILE *cmd = fopen("/proc/cmdline", "r");
-	char line[4096];
-	bool reference = false;
-	if (cmd && fgets(line, sizeof(line), cmd)) {
-		for (char *arg = strtok(line, " \t\n"); arg; arg = strtok(NULL, " \t\n"))
-			reference |= !strcmp(arg, "ib.reference=1");
-	}
-	if (cmd)
-		fclose(cmd);
-	return reference;
-}
 static void platform_log(void)
 {
 	int fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
@@ -300,10 +287,7 @@ int main(int argc, char **argv)
 		CHECK(ib_parity() == 0);
 	} else if (argc == 2 && !strcmp(argv[1], "--parity"))
 		CHECK(ib_parity() == 0);
-	else if ((init && reference_mode()) || (argc == 2 && !strcmp(argv[1], "--reference"))) {
-		configure_address("10.7.0.2");
-		CHECK(ib_parity() == 0 && ib_guest_parity(-1) == 0);
-	} else {
+	else {
 		broker();
 		if (init)
 			go_integration();

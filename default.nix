@@ -80,6 +80,7 @@ let
 in
 variants.cpu // {
   inherit variants;
+  "inet-broker-test" = import ./nix/inet-broker-test.nix { inherit pkgs; };
   "release-upload-cli" = pkgs.awscli2;
   "cvm-compiler" = import ./nix/compiler.nix { inherit pkgs; };
 }

@@ -103,6 +103,15 @@ let
     }
   );
 
+  egressTest = buildGoModule (common // {
+    pname = "tinfoil-egress-integration";
+    env = commonEnv // { CGO_ENABLED = "0"; };
+    buildPhase = ''
+      go test -c -trimpath -ldflags="-s -w -buildid=" -o egress.test ./cmd/egress
+    '';
+    installPhase = ''install -Dm0755 egress.test "$out/bin/egress.test"'';
+  });
+
   checkSource = pkgs.lib.fileset.toSource {
     root = ../.;
     fileset = pkgs.lib.fileset.unions [
@@ -148,7 +157,7 @@ let
   };
 in
 {
-  inherit checks;
+  inherit checks egressTest;
   packages = {
     "debug-pid1" = debugPID1;
     "runtime-go" = runtime;

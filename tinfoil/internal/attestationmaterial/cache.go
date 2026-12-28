@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	refreshBefore  = 24 * time.Hour
-	retryAfter     = time.Minute
-	refreshTimeout = 35 * time.Second
+	refreshBefore   = 24 * time.Hour
+	firstRetryAfter = 10 * time.Second
+	maxRetryAfter   = time.Minute
+	refreshTimeout  = 35 * time.Second
 )
 
 var ErrUnavailable = errors.New("attestation collateral unavailable")
@@ -34,7 +35,7 @@ type Cache struct {
 	fetcher      Fetcher
 	now          func() time.Time
 	refreshAfter time.Duration
-	retryAfter   time.Duration
+	retryAfter   time.Duration // doubles after each failure, up to maxRetryAfter
 }
 
 func NewCache(request Request, fetcher Fetcher) *Cache {
@@ -45,7 +46,7 @@ func NewCache(request Request, fetcher Fetcher) *Cache {
 		fetcher:      fetcher,
 		now:          time.Now,
 		refreshAfter: refreshBefore,
-		retryAfter:   retryAfter,
+		retryAfter:   firstRetryAfter,
 	}
 }
 
@@ -139,8 +140,10 @@ func (c *Cache) refresh(ctx context.Context, done chan struct{}) error {
 	defer c.mu.Unlock()
 	if err != nil {
 		c.nextAttempt = now.Add(c.retryAfter)
+		c.retryAfter = min(2*c.retryAfter, maxRetryAfter)
 	} else {
 		c.response = &response
+		c.retryAfter = firstRetryAfter
 		remaining := response.ExpiresAt.Sub(now)
 		c.nextAttempt = response.ExpiresAt.Add(-min(c.refreshAfter, remaining/2))
 	}

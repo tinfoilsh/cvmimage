@@ -20,7 +20,7 @@ func TestServicePoliciesAreExact(t *testing.T) {
 		},
 		ServiceContainers: {
 			noNewPrivileges:      true,
-			boundCapabilities:    []int{},
+			boundCapabilities:    []int{unix.CAP_KILL},
 			restrictFilesystems:  true,
 			deniedSyscalls:       restrictedServiceSyscalls,
 			restrictNamespaceOps: true,
@@ -209,7 +209,7 @@ func TestApplyServiceStopsAtFirstKernelFailure(t *testing.T) {
 	if !errors.Is(err, dropErr) {
 		t.Fatalf("applyService error = %v, want %v", err, dropErr)
 	}
-	want := []string{"restrict-filesystems", "drop:0"}
+	want := []string{"restrict-filesystems", "restrict-relay-files", "drop:0"}
 	if !reflect.DeepEqual(kernel.calls, want) {
 		t.Fatalf("calls after failure = %v, want %v", kernel.calls, want)
 	}
@@ -377,6 +377,19 @@ func (kernel *fakeServiceKernel) dropBoundingCapability(capability int) error {
 	if kernel.dropFailureAt != nil && capability == *kernel.dropFailureAt {
 		return kernel.dropCapabilityErr
 	}
+	return nil
+}
+
+func (kernel *fakeServiceKernel) restrictRelayFiles() error {
+	kernel.calls = append(kernel.calls, "restrict-relay-files")
+	return nil
+}
+func (kernel *fakeServiceKernel) setRelayIdentity() error {
+	kernel.calls = append(kernel.calls, "set-relay-identity")
+	return nil
+}
+func (kernel *fakeServiceKernel) keepBindCapabilityOnExec() error {
+	kernel.calls = append(kernel.calls, "retain-bind")
 	return nil
 }
 

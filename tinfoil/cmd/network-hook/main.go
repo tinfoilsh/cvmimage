@@ -32,8 +32,6 @@ const (
 	helperBound = "bound"
 	// unprivileged is the user and group a helper becomes once it listens: nobody.
 	unprivileged = 65534
-	// namespaceDirMode keeps the directory of the helpers' sockets to root.
-	namespaceDirMode = 0o700
 )
 
 func main() {
@@ -138,9 +136,6 @@ func helper() (err error) {
 	}
 	running, err := unix.PidfdOpen(container, 0)
 	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(boot.EgressNamespaceDir, namespaceDirMode); err != nil {
 		return err
 	}
 	relays, err := containernet.ListenUnix(filepath.Join(boot.EgressNamespaceDir, address.String()))

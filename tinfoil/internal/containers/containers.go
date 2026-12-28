@@ -420,7 +420,7 @@ func buildContainerCreateSpec(c Container, cfg *Config, extConfig *shimconfig.Ex
 		}
 		// The relay publishes its bundle only when it answers some entry with its own certificate.
 		if slices.ContainsFunc(allowed, func(entry runtimeconfig.Allowed) bool { return entry.Scheme == runtimeconfig.AllowTLS }) {
-			hostConfig.Binds = append(hostConfig.Binds, boot.EgressCADir+":"+boot.EgressCADir+":ro")
+			hostConfig.Binds = append(hostConfig.Binds, boot.EgressCAHostDir+":"+boot.EgressCADir+":ro")
 			for _, variable := range trustStoreVariables {
 				containerConfig.Env = append(containerConfig.Env, variable+"="+boot.EgressCABundle)
 			}

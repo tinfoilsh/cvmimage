@@ -102,6 +102,34 @@ func SetupFilesystems(log LogFunc) error {
 			logf(log, "warning: creating runtime dir %s: %v", dir.path, err)
 		}
 	}
+	return SetupNetworkDirectories()
+}
+
+// SetupNetworkDirectories establishes ownership before PID 1 starts the network services.
+func SetupNetworkDirectories() error {
+	// The hook and boot create group-writable sockets in the setgid directories.
+	// Only the relay writes its listener directory and the published CA bundle.
+	for _, dir := range []struct {
+		path     string
+		uid, gid int
+		mode     os.FileMode
+	}{
+		{boot.NetworkDir, 0, 0, 0755},
+		{boot.EgressDir, boot.EgressUID, 0, os.ModeSetgid | 0710},
+		{boot.EgressNamespaceDir, 0, boot.EgressUID, os.ModeSetgid | 0750},
+		{filepath.Dir(boot.HTTPChallengeSocket), 0, boot.EgressUID, os.ModeSetgid | 0710},
+		{boot.EgressCAHostDir, boot.EgressUID, boot.EgressUID, 0755},
+	} {
+		if err := os.MkdirAll(dir.path, 0755); err != nil {
+			return err
+		}
+		if err := os.Chown(dir.path, dir.uid, dir.gid); err != nil {
+			return err
+		}
+		if err := os.Chmod(dir.path, dir.mode); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

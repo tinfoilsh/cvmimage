@@ -21,7 +21,6 @@ import (
 )
 
 const (
-	egressDirMode = 0o700
 	// descriptorSize is the size of each descriptor a helper sends, and handed how many: the device and the two gateways.
 	descriptorSize = 4
 	handed         = 3
@@ -65,9 +64,6 @@ func run() error {
 		if err := r.authority.writeBundle(); err != nil {
 			return err
 		}
-	}
-	if err := os.MkdirAll(boot.EgressDir, egressDirMode); err != nil {
-		return err
 	}
 	// Whoever finds EgressSocket taking connections may count on the listeners opened before it.
 	pulls, err := net.Listen("tcp4", boot.EgressProxyAddress)

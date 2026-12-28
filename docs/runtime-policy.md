@@ -4,8 +4,8 @@
 as root-owned declarations. It does not define package extraction, runtime
 directories, sysctls, systemd policy, or NVIDIA compatibility behavior.
 
-The only non-root account is `nvidia-persistenced` with the measured identity
-`143:143`. The root and `nvidia-persistenced` accounts are locked and
+The non-root accounts are `tinfoil-egress` (144:144), which the relay runs
+as, and `nvidia-persistenced` (143:143). Every account is locked and
 non-login. Resolver bytes must remain identical to the fixed resolver contract
 used by `tinfoil-boot`.
 
@@ -233,6 +233,13 @@ namespace, where those names find nothing: the helper tries one from there,
 and the container does not start if it finds a gateway. A container started
 without that hook reaches only itself, and one whose helper ends before it
 does keeps its network until the relay starts again.
+
+The relay retains only `CAP_NET_BIND_SERVICE`. Its private mount namespace
+exposes the network service directory under `/run` and covers the workload
+ramdisk. Boot publishes the measured service endpoints there. The container
+manager publishes the network policy there after validating the runtime config.
+The relay can read those files and write its own listeners and public CA bundle.
+
 A container reaches the containers it shares a declared
 network with and no others. The CVM's own services, the shim and the relay among them,
 reach every container from `172.16.0.1`, and no container reaches a listener

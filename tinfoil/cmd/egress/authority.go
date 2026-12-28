@@ -78,26 +78,7 @@ func (a *authority) writeBundle() error {
 		return err
 	}
 	bundle := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: a.certificate.Raw}), roots...)
-	if err := os.MkdirAll(boot.EgressCADir, 0o755); err != nil {
-		return err
-	}
-	temporary, err := os.CreateTemp(boot.EgressCADir, ".bundle-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(temporary.Name())
-	if _, err := temporary.Write(bundle); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Chmod(bundleMode); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	return os.Rename(temporary.Name(), boot.EgressCABundle)
+	return boot.WriteFileAtomic(boot.EgressCAHostBundle, bundle, bundleMode)
 }
 
 func (a *authority) leaf(host string) (*tls.Certificate, error) {

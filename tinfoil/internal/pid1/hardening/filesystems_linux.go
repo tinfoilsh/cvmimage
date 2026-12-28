@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
+	"tinfoil/internal/boot"
 )
 
 const (
@@ -17,6 +18,29 @@ const (
 
 func (linuxServiceKernel) restrictFilesystems(exposeAttestation bool) error {
 	return restrictServiceFilesystems(linuxFilesystemKernel{}, exposeAttestation)
+}
+
+// The relay keeps the same service directories across restarts. Pin their root before covering /run.
+func (k linuxServiceKernel) restrictRelayFiles() error {
+	fd, err := unix.Open(boot.NetworkDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	flags := uintptr(unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC)
+	if err := unix.Mount("tmpfs", "/run", "tmpfs", flags, "size=16k,mode=0755"); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(boot.NetworkDir, 0755); err != nil {
+		return err
+	}
+	if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", fd), boot.NetworkDir, "", unix.MS_BIND, ""); err != nil {
+		return err
+	}
+	if err := unix.Mount("", "/run", "", flags|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		return err
+	}
+	return mountEmptyReadOnly(linuxFilesystemKernel{}, boot.RamdiskDir)
 }
 
 type filesystemKernel interface {

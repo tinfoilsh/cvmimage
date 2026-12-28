@@ -256,7 +256,7 @@ func TestBuildContainerCreateSpec_JoinsItsLink(t *testing.T) {
 			if !slices.Equal(host.DNS, test.resolvers) || slices.Equal(host.DNSOptions, noResolverOptions) != slices.Equal(test.resolvers, noResolver) {
 				t.Fatalf("DNS = %v with options %v, want %v", host.DNS, host.DNSOptions, test.resolvers)
 			}
-			if got := slices.Contains(host.Binds, boot.EgressCADir+":"+boot.EgressCADir+":ro"); got != test.trusts {
+			if got := slices.Contains(host.Binds, boot.EgressCAHostDir+":"+boot.EgressCADir+":ro"); got != test.trusts {
 				t.Fatalf("relay's CA mounted = %t, want %t", got, test.trusts)
 			}
 		})

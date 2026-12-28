@@ -50,22 +50,24 @@ const (
 	ShimPIDPath               = "/run/tinfoil/pids/tinfoil-shim.pid"
 	EgressPIDPath             = "/run/tinfoil/pids/tinfoil-egress.pid"
 
-	// The container manager publishes the relay's policy, and boot the measured service endpoints, in NetworkDir.
+	// The relay takes the CVM's own connections on EgressSocket.
 	NetworkDir          = "/run/tinfoil/network"
 	EgressPolicyPath    = NetworkDir + "/policy.json"
 	EgressEndpointsPath = NetworkDir + "/endpoints.json"
-	// The relay takes the CVM's own connections on EgressSocket.
-	EgressDir    = "/run/tinfoil/egress"
-	EgressSocket = EgressDir + "/connect.sock"
+	EgressUID           = 144
+	EgressDir           = NetworkDir + "/relay"
+	EgressSocket        = EgressDir + "/connect.sock"
 	// EgressNamespaceDir holds a socket per container address, where the helper in that container's network namespace hands the relay sockets made there. A helper says it listens on EgressNamespaceSocket.
-	EgressNamespaceDir    = EgressDir + "/namespaces"
+	EgressNamespaceDir    = NetworkDir + "/namespaces"
 	EgressNamespaceSocket = EgressDir + "/namespaces.sock"
 	// EgressProxyAddress is the relay's CONNECT listener for image pulls, which dockerd uses as its proxy.
 	EgressProxyAddress = "127.0.0.1:3128"
-	// EgressCADir holds the bundle that allowlist containers trust, mounted at the same path.
+	// EgressCADir is the mount point of the relay’s public CA bundle inside allowlist containers.
 	EgressCADir         = "/run/tinfoil/egress-ca"
 	EgressCABundle      = EgressCADir + "/ca-bundle.pem"
-	HTTPChallengeSocket = "/run/tinfoil/acme/http01.sock"
+	EgressCAHostDir     = NetworkDir + "/ca"
+	EgressCAHostBundle  = EgressCAHostDir + "/ca-bundle.pem"
+	HTTPChallengeSocket = NetworkDir + "/acme/http01.sock"
 
 	// ShimListenPort is the public TLS port served by tinfoil-shim.
 	ShimListenPort = 443

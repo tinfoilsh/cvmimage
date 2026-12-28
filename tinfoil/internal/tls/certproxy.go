@@ -218,6 +218,10 @@ func (m *CertProxyManager) obtainWithHTTPRelay(csrPEM []byte) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to bind HTTP challenge server: %w", err)
 		}
+		if err := os.Chmod(m.listenSocket, challengeSocketMode); err != nil {
+			ln.Close()
+			return nil, err
+		}
 		go func() {
 			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 				log.Printf("Warning: HTTP challenge server error: %v", err)

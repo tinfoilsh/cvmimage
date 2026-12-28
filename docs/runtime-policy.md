@@ -168,16 +168,18 @@ relay's proxy at `127.0.0.1:3128` in the CVM's own network namespace, which
 also admits any name on port 443.
 
 The kernel itself gives a process IPv4 TCP and UDP sockets, each of which
-drives a Unix socket in its own network namespace, without packets
-(`nix/patches/kernel-unix-inet.patch`). There are no IPv6 sockets:
+drives a Unix socket, without packets, in a namespace kept for its network
+namespace that no process is in (`kernel/inet-broker/`). There are no IPv6 sockets:
 `socket(AF_INET6, ...)` fails with `EAFNOSUPPORT`. Network devices do not exist
 (`nix/patches/kernel-no-netdev.patch`): route netlink and the interface
 ioctls describe `lo`, with `127.0.0.1`, and `eth0`, with the namespace's own
 address, and route netlink shows a default route through `172.16.0.1` and no
-other (`nix/patches/kernel-unix-inet.patch`); `/proc/net` has
+other (`kernel/inet-broker/netview.c`); `/proc/net` has
 no interface, route, TCP or UDP files, `/sys/class/net` does not exist, there
 are no `net.ipv4` sysctls, and no port needs `CAP_NET_BIND_SERVICE`.
-Landlock's TCP port rules are not enforced on these sockets. A
+Landlock's TCP port rules are not enforced on these sockets, and a process
+that scopes abstract Unix sockets with Landlock reaches by them only sockets
+made in its own sandbox, so nothing outside its container. A
 container runs in a network namespace of its own with no Docker network, and
 the kernel takes one setting of that namespace, which only the CVM's own
 root writes, once: its address, from `172.16.0.0/16`. Its hostname is its name, and the hosts file
@@ -193,24 +195,40 @@ not keep a container's ports from its own workers. `SO_BINDTODEVICE` takes
 `lo`. In the kernel nothing leaves a network namespace: what a socket sends
 to an address that is neither a loopback one nor its namespace's own comes to
 the relay, which knows the namespace by the gateway it came through and
-carries it on. Whoever takes a connection or a datagram sees the address and
-port it came from, which the relay states when it opens a socket in the
-receiving namespace. Nothing but data crosses these sockets: a program
-receives no descriptor, credential or other control message on one, and
-nothing from a sender that has no address and port. The kernel keeps no
+carries it on. Whoever takes a connection or a datagram sees the address it
+came from, which the relay states when it opens a socket in the receiving
+namespace, and its port unless a connection the relay still holds has that
+one. Nothing but data reaches a program through these sockets: it receives
+no descriptor, credential or other control message on one, and nothing from
+a sender that has no address and port. The relay, on its side, sees the
+process, user and group ids of whoever connects or sends to it. A connect
+the relay turns down fails with `ECONNREFUSED`, `ENETUNREACH`,
+`EHOSTUNREACH` or `ETIMEDOUT` and no other error. The kernel keeps no
 gateway of its own and looks no
 namespace up: before a container's first process runs, a hook that Docker
 adds from `/etc/cdi/tinfoil-network.json` leaves a helper in the container's
-network namespace, with no privilege and outside everything else of the
-container, which hands the relay Unix sockets made there. The relay binds the
-gateways and the sockets it speaks for other addresses from on those, under
-names the kernel lets only a process with `CAP_NET_RAW` outside every
-container take. The helper tries one of those names from where the
-container's processes stand, and the container does not start unless the
-kernel refuses it. A container started without that hook reaches only
-itself,
-and one whose helper ends before it does opens connections and takes none
-until it starts again.
+network namespace and outside everything else of the container. The helper
+opens `/dev/inet-broker`, which takes `CAP_SYS_ADMIN` outside every user and
+PID namespace and makes Unix sockets where the IPv4 sockets of its opener's
+network namespace have theirs; it has the device make the two gateways,
+gives up every privilege, and hands the device and the gateways to the relay,
+which serves them only if the kernel says the device is for the namespace
+with that container's address and the gateways are sockets of it. The device
+makes sockets only for a process outside every container. The relay has the
+device make
+the sockets it speaks for other addresses from, and PID 1 opens the one for
+the CVM's own namespace before it takes the relay's privilege away. The
+kernel binds each of those sockets itself, at a gateway or at an address
+that is neither a loopback one nor the namespace's own, so the relay cannot
+speak as a container to itself or take a container's own ports, and a socket
+a container binds to a loopback address takes no connection or datagram from
+the relay. The relay can still fill that socket's queue, so that local
+senders find it full, and so learn that the port is bound.
+The Unix sockets a container's processes make are in the container's own
+namespace, where those names find nothing: the helper tries one from there,
+and the container does not start if it finds a gateway. A container started
+without that hook reaches only itself, and one whose helper ends before it
+does keeps its network until the relay starts again.
 A container reaches the containers it shares a declared
 network with and no others. The CVM's own services, the shim and the relay among them,
 reach every container from `172.16.0.1`, and no container reaches a listener
@@ -219,13 +237,14 @@ reaches nothing. A datagram is dropped when the socket it is for has no room.
 
 These sockets differ from Linux's in other ways too. While a connect waits for
 the relay, a second `connect` says `EALREADY` and `getpeername` `ENOTCONN`,
-and a TCP socket the relay refused does not connect again. A socket bound to a
+and a TCP socket the relay refused does not connect again. `SO_DOMAIN` and
+`SO_PROTOCOL` read 0. A socket bound to a
 loopback address reaches nothing outside its namespace (`EINVAL`). A listener
 holds twice its backlog, a non-blocking connect to a full one is refused, and
 the first write after a peer's close fails with `EPIPE`. A connected UDP
 socket whose datagram found no socket reads `ECONNREFUSED` once, from its next
-send or receive or from `SO_ERROR`, and a UDP socket in a container holds 1024
-datagrams unread (`net.unix.max_dgram_qlen`, which the helper sets).
+send or receive or from `SO_ERROR`, and a UDP socket holds 1024 datagrams
+unread.
 `SO_PASSCRED`, `SO_PASSPIDFD`, `SO_PASSRIGHTS`, `SO_PASSSEC`,
 `SO_TIMESTAMPING`, `SO_TXTIME` and socket filters are refused, as are control
 messages that would split a datagram or ask for a completion. Setting

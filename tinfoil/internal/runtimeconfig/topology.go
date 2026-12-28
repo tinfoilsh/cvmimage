@@ -26,19 +26,23 @@ type Link struct {
 
 // Links alone decides container addresses and which network has which bit.
 func Links(config *Config) (map[string]Link, error) {
-	within := netip.MustParsePrefix(containernet.LinkCIDR)
 	networks := slices.Sorted(maps.Keys(config.Networks))
 	if len(networks) > maxNetworks {
 		return nil, fmt.Errorf("%d networks declared, more than the %d a CVM has", len(networks), maxNetworks)
 	}
 	links := map[string]Link{}
 	address := netip.MustParseAddr(containernet.CVMAddress)
+	toolbox := netip.MustParseAddr(containernet.DebugToolboxAddress)
 	for _, container := range config.Containers {
-		// The last address of the range is its broadcast address.
-		if address = address.Next(); !within.Contains(address.Next()) {
-			return nil, fmt.Errorf("container %s: %s holds no more addresses", container.Name, containernet.LinkCIDR)
+		link := Link{Address: toolbox, Egress: "closed"}
+		// A debug reload keeps the toolbox running, so its address cannot depend on the containers listed before it.
+		if container.Name != ReservedDebugContainerName {
+			// The last address of the range is its broadcast address, and the one before it the toolbox's.
+			if address = address.Next(); address == toolbox {
+				return nil, fmt.Errorf("container %s: %s holds no more addresses", container.Name, containernet.LinkCIDR)
+			}
+			link.Address = address
 		}
-		link := Link{Address: address, Egress: "closed"}
 		for _, name := range container.Networks {
 			if index := slices.Index(networks, name); index >= 0 {
 				link.Networks |= 1 << index

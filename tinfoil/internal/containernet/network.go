@@ -13,6 +13,9 @@ const (
 	// CVMAddress is where containers see the CVM's own services connect from.
 	CVMAddress = "172.16.0.1"
 
+	// DebugToolboxAddress is the debug toolbox's wherever it is listed: the last address of LinkCIDR before its broadcast address.
+	DebugToolboxAddress = "172.16.255.254"
+
 	// SyntheticCIDR holds the addresses an allowlist's hosts file gives its entries.
 	SyntheticCIDR = "198.18.0.0/15"
 

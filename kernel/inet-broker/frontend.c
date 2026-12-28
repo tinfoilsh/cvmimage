@@ -2,6 +2,7 @@
 /* AF_INET sockets on a kernel without an IP stack: each owns an af_unix socket in the namespace control.c keeps for its own. */
 
 #include <asm/ioctls.h>
+#include <linux/cred.h>
 #include <linux/file.h>
 #include <linux/hex.h>
 #include <linux/if.h>
@@ -219,20 +220,22 @@ static int unix_inet_bind(struct socket *sock, struct sockaddr_unsized *uaddr, i
 	return err;
 }
 
-/* Connects in to the gateway, or to the listener at to or at its port and no address in particular. */
+/* Connects in to the gateway, or to the listener at to or at its port and no address in particular, as the kernel: the caller's Landlock scope for abstract af_unix sockets is about its own, and its TCP rules were asked at the outer. */
 static int unix_inet_reach(struct socket *in, bool gateway, const struct unix_inet_end *to, int flags)
 {
 	struct unix_inet_name name;
 	int err;
 
 	unix_inet_mkname(&name, gateway, to->addr, to->port);
-	err = kernel_connect(in, (struct sockaddr_unsized *)&name, sizeof(name), flags);
+	scoped_with_kernel_creds()
+		err = kernel_connect(in, (struct sockaddr_unsized *)&name, sizeof(name), flags);
 	/* No gateway is bound, so nothing beyond the namespace is there. */
 	if (err == -ECONNREFUSED && gateway)
 		return -ENETUNREACH;
 	if (err == -ECONNREFUSED) {
 		unix_inet_mkname(&name, false, 0, to->port);
-		err = kernel_connect(in, (struct sockaddr_unsized *)&name, sizeof(name), flags);
+		scoped_with_kernel_creds()
+			err = kernel_connect(in, (struct sockaddr_unsized *)&name, sizeof(name), flags);
 	}
 	/* What af_unix tells a socket that does not wait about a listener with no room. */
 	if (err == -EAGAIN)
@@ -634,7 +637,7 @@ static int unix_inet_pending(struct sock *sk)
 	return err;
 }
 
-/* One datagram from in to the socket named so; -ECONNREFUSED when there is none. */
+/* One datagram from in to the socket named so, sent as the kernel like a connect; -ECONNREFUSED when there is none. */
 static int unix_inet_send(struct socket *in, bool gateway, __be32 addr, __be16 port,
 			  const struct iov_iter *data)
 {
@@ -645,9 +648,12 @@ static int unix_inet_send(struct socket *in, bool gateway, __be32 addr, __be16 p
 		.msg_flags = MSG_DONTWAIT | MSG_NOSIGNAL,
 		.msg_iter = *data,
 	};
+	int err;
 
 	unix_inet_mkname(&name, gateway, addr, port);
-	return sock_sendmsg(in, &msg);
+	scoped_with_kernel_creds()
+		err = sock_sendmsg(in, &msg);
+	return err;
 }
 
 /* Past the namespace: to a socket a gateway opened at the destination, else to the gateway behind where it is for. */

@@ -1,9 +1,9 @@
 AF_INET TCP and UDP sockets on a kernel without CONFIG_INET, each driving an
 af_unix socket in a network namespace that no process is in, and a fixed view
-of two interfaces on a kernel without network devices. This patch only builds
-the code: it is kernel/inet-broker/ in this repository, copied to
-net/inet_broker/. What programs see that differs from Linux is in
-docs/runtime-policy.md.
+of two interfaces on a kernel without network devices. The code is
+kernel/inet-broker/ in this repository, copied to net/inet_broker/; this
+patch builds it and has Landlock's TCP rules take its sockets. What programs
+see that differs from Linux is in docs/runtime-policy.md.
 
 Mechanism (frontend.c). Each AF_INET socket, the outer, owns one af_unix
 socket, the inner: a stream for TCP, a datagram socket for UDP. The outer
@@ -122,8 +122,9 @@ The outside address its socket is bound at is the source a program sees,
 and its answer ends a connect. It can also send a datagram longer than UDP
 carries; fill the queue of any socket whose name it can form, a loopback
 one's too, which costs that socket what others send it and tells the
-holder the port is bound; and read, as af_unix gives any peer, the process,
-user and group of whoever connects or sends to its sockets. A cgroup BPF
+holder the port is bound; and read, as af_unix gives any peer, the process
+of whoever connects or sends to its sockets, with the kernel's user and
+group. A cgroup BPF
 program for af_unix connect, sendmsg, getpeername or recvmsg can rewrite a
 name; loading one takes CAP_BPF.
 
@@ -136,9 +137,16 @@ the listener's SO_PASSRIGHTS setting.
 Known: writing to a connection its listener has not yet accepted makes
 af_unix read the socket's sk_socket unlocked in unix_maybe_add_creds(), as
 for any af_unix socket, and the six bytes a connect sends make that common.
-A process that has scoped abstract af_unix sockets with Landlock reaches by
-AF_INET only sockets made in its own Landlock domain: no gateway, so
-nothing beyond its namespace.
+
+Landlock (security/landlock). Its TCP port rules are compiled for
+CONFIG_INET alone and are asked only of what sk_is_tcp() takes, which an
+outer is not. The hunks below compile them for this option too and have
+them take a PF_INET stream socket for TCP, which without an IP stack is
+one of these. They are asked of the caller at the outer's bind and
+connect, as for Linux's sockets. An inner's connect and its datagram sends
+then run with the kernel's credentials, so that the caller's scope for
+abstract af_unix sockets, which is about sockets of its own making, is not
+asked of the one this family drives for it.
 
 netview.c answers route netlink and the interface ioctls from the asking
 socket's namespace, with no state: lo (index 1, 127.0.0.1/8) and, while the
@@ -201,3 +209,143 @@ already is; nothing ever changes.
  {
  }
 +#endif
+--- a/security/landlock/Makefile
++++ b/security/landlock/Makefile
+@@ -11,6 +11,7 @@
+ 	tsync.o
+ 
+ landlock-$(CONFIG_INET) += net.o
++landlock-$(CONFIG_TINFOIL_INET_BROKER) += net.o
+ 
+ landlock-$(CONFIG_AUDIT) += \
+ 	id.o \
+--- a/security/landlock/net.c
++++ b/security/landlock/net.c
+@@ -71,7 +71,8 @@
+ 	 * The socket is not locked, so sk_family can change concurrently due to
+ 	 * e.g. setsockopt(IPV6_ADDRFORM).
+ 	 */
+-	sock_family = READ_ONCE(sock->sk->sk_family);
++	sock_family = IS_ENABLED(CONFIG_INET) ? READ_ONCE(sock->sk->sk_family) :
++					    READ_ONCE(sock->ops)->family;
+ 
+ 	switch (address->sa_family) {
+ 	case AF_UNSPEC:
+@@ -217,12 +218,20 @@
+ 	return -EACCES;
+ }
+ 
++/* Without an IP stack the only PF_INET stream sockets are the inet broker's, and they are TCP to whoever holds one. */
++static bool sock_is_tcp(const struct socket *const sock)
++{
++	if (IS_ENABLED(CONFIG_INET))
++		return sk_is_tcp(sock->sk);
++	return READ_ONCE(sock->ops)->family == PF_INET && sock->type == SOCK_STREAM;
++}
++
+ static int hook_socket_bind(struct socket *const sock,
+ 			    struct sockaddr *const address, const int addrlen)
+ {
+ 	access_mask_t access_request;
+ 
+-	if (sk_is_tcp(sock->sk))
++	if (sock_is_tcp(sock))
+ 		access_request = LANDLOCK_ACCESS_NET_BIND_TCP;
+ 	else
+ 		return 0;
+@@ -237,7 +246,7 @@
+ {
+ 	access_mask_t access_request;
+ 
+-	if (sk_is_tcp(sock->sk))
++	if (sock_is_tcp(sock))
+ 		access_request = LANDLOCK_ACCESS_NET_CONNECT_TCP;
+ 	else
+ 		return 0;
+--- a/security/landlock/net.h
++++ b/security/landlock/net.h
+@@ -12,7 +12,7 @@
+ #include "ruleset.h"
+ #include "setup.h"
+ 
+-#if IS_ENABLED(CONFIG_INET)
++#if IS_ENABLED(CONFIG_INET) || IS_ENABLED(CONFIG_TINFOIL_INET_BROKER)
+ __init void landlock_add_net_hooks(void);
+ 
+ int landlock_append_net_rule(struct landlock_ruleset *const ruleset,
+--- a/security/landlock/ruleset.c
++++ b/security/landlock/ruleset.c
+@@ -40,7 +40,7 @@
+ 	mutex_init(&new_ruleset->lock);
+ 	new_ruleset->root_inode = RB_ROOT;
+ 
+-#if IS_ENABLED(CONFIG_INET)
++#if IS_ENABLED(CONFIG_INET) || IS_ENABLED(CONFIG_TINFOIL_INET_BROKER)
+ 	new_ruleset->root_net_port = RB_ROOT;
+ #endif /* IS_ENABLED(CONFIG_INET) */
+ 
+@@ -94,7 +94,7 @@
+ 	case LANDLOCK_KEY_INODE:
+ 		return true;
+ 
+-#if IS_ENABLED(CONFIG_INET)
++#if IS_ENABLED(CONFIG_INET) || IS_ENABLED(CONFIG_TINFOIL_INET_BROKER)
+ 	case LANDLOCK_KEY_NET_PORT:
+ 		return false;
+ #endif /* IS_ENABLED(CONFIG_INET) */
+@@ -151,7 +151,7 @@
+ 	case LANDLOCK_KEY_INODE:
+ 		return &ruleset->root_inode;
+ 
+-#if IS_ENABLED(CONFIG_INET)
++#if IS_ENABLED(CONFIG_INET) || IS_ENABLED(CONFIG_TINFOIL_INET_BROKER)
+ 	case LANDLOCK_KEY_NET_PORT:
+ 		return &ruleset->root_net_port;
+ #endif /* IS_ENABLED(CONFIG_INET) */
+@@ -387,7 +387,7 @@
+ 	if (err)
+ 		goto out_unlock;
+ 
+-#if IS_ENABLED(CONFIG_INET)
++#if IS_ENABLED(CONFIG_INET) || IS_ENABLED(CONFIG_TINFOIL_INET_BROKER)
+ 	/* Merges the @src network port tree. */
+ 	err = merge_tree(dst, src, LANDLOCK_KEY_NET_PORT);
+ 	if (err)
+@@ -450,7 +450,7 @@
+ 	if (err)
+ 		goto out_unlock;
+ 
+-#if IS_ENABLED(CONFIG_INET)
++#if IS_ENABLED(CONFIG_INET) || IS_ENABLED(CONFIG_TINFOIL_INET_BROKER)
+ 	/* Copies the @parent network port tree. */
+ 	err = inherit_tree(parent, child, LANDLOCK_KEY_NET_PORT);
+ 	if (err)
+@@ -487,7 +487,7 @@
+ 					     node)
+ 		free_rule(freeme, LANDLOCK_KEY_INODE);
+ 
+-#if IS_ENABLED(CONFIG_INET)
++#if IS_ENABLED(CONFIG_INET) || IS_ENABLED(CONFIG_TINFOIL_INET_BROKER)
+ 	rbtree_postorder_for_each_entry_safe(freeme, next,
+ 					     &ruleset->root_net_port, node)
+ 		free_rule(freeme, LANDLOCK_KEY_NET_PORT);
+@@ -689,7 +689,7 @@
+ 		get_access_mask = landlock_get_fs_access_mask;
+ 		break;
+ 
+-#if IS_ENABLED(CONFIG_INET)
++#if IS_ENABLED(CONFIG_INET) || IS_ENABLED(CONFIG_TINFOIL_INET_BROKER)
+ 	case LANDLOCK_KEY_NET_PORT:
+ 		get_access_mask = landlock_get_net_access_mask;
+ 		break;
+--- a/security/landlock/ruleset.h
++++ b/security/landlock/ruleset.h
+@@ -125,7 +125,7 @@
+ 	 */
+ 	struct rb_root root_inode;
+ 
+-#if IS_ENABLED(CONFIG_INET)
++#if IS_ENABLED(CONFIG_INET) || IS_ENABLED(CONFIG_TINFOIL_INET_BROKER)
+ 	/**
+ 	 * @root_net_port: Root of a red-black tree containing &struct
+ 	 * landlock_rule nodes with network port. Once a ruleset is tied to a

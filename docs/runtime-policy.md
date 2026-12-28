@@ -177,9 +177,8 @@ address, and route netlink shows a default route through `172.16.0.1` and no
 other (`kernel/inet-broker/netview.c`); `/proc/net` has
 no interface, route, TCP or UDP files, `/sys/class/net` does not exist, there
 are no `net.ipv4` sysctls, and no port needs `CAP_NET_BIND_SERVICE`.
-Landlock's TCP port rules are not enforced on these sockets, and a process
-that scopes abstract Unix sockets with Landlock reaches by them only sockets
-made in its own sandbox, so nothing outside its container. A
+Landlock's TCP port rules apply to these sockets as to Linux's, and its scope
+for abstract Unix sockets does not touch them. A
 container runs in a network namespace of its own with no Docker network, and
 the kernel takes one setting of that namespace, which only the CVM's own
 root writes, once: its address, from `172.16.0.0/16`. Its hostname is its name, and the hosts file
@@ -201,7 +200,7 @@ namespace, and its port unless a connection the relay still holds has that
 one. Nothing but data reaches a program through these sockets: it receives
 no descriptor, credential or other control message on one, and nothing from
 a sender that has no address and port. The relay, on its side, sees the
-process, user and group ids of whoever connects or sends to it. A connect
+process id of whoever connects or sends to it, with root's user and group. A connect
 the relay turns down fails with `ECONNREFUSED`, `ENETUNREACH`,
 `EHOSTUNREACH` or `ETIMEDOUT` and no other error. The kernel keeps no
 gateway of its own and looks no

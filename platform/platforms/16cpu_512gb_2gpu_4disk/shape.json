@@ -1,0 +1,6 @@
+{
+  "cpus": 16,
+  "memory_mb": 524288,
+  "gpus": 2,
+  "disks": 4
+}

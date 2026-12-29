@@ -152,9 +152,10 @@ Without both, KVM measures a save area per processor and the launch fails
 against the published measurement rather than passing with a different count.
 
 An SNP image states its parameter areas after its page data, so a loader can
-import every measured page before it knows the machine or the config. QEMU
-10.1 hands a parameter area over ahead of the page batch still open; without
-that fixed the launch fails against the published measurement here too.
+import every measured page before it knows the machine or the config. The
+host's QEMU has to load them in the order the file states. QEMU 10.1 does not:
+it hands a parameter area over ahead of the page batch still open, and the
+launch fails against the published measurement.
 
 SNP images require Secure TSC: the measured boot-processor VMSA selects
 SNPActive and SecureTscEn (`SEV_FEATURES=0x201`). The host needs hardware

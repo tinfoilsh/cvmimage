@@ -369,7 +369,7 @@ static int socket_options(void)
 	REQUIRE(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &one, sizeof(one)) == -1 && errno == ENOPROTOOPT);
 	REQUIRE(setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) == -1 && errno == EOPNOTSUPP);
 	int off = 0;
-	REQUIRE(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) == -1 && errno == EOPNOTSUPP);
+	REQUIRE(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) == 0);
 	REQUIRE(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &off, sizeof(off)) == 0);
 	struct sock_filter filter[] = { BPF_STMT(BPF_RET | BPF_K, 0) };
 	struct sock_fprog program = { .len = 1, .filter = filter };

@@ -184,10 +184,17 @@ the kernel takes one setting of that namespace, which only the CVM's own
 root writes, once: its address, from `172.16.0.0/16`. Its hostname is its name, and the hosts file
 gives its own and its peers' addresses. A socket binds to its namespace's
 address, to a loopback one or to none in particular, and to no other; a
-socket at an address and one at none in particular share a port,
-`SO_REUSEPORT` is refused, and two UDP sockets do not share a port through
-`SO_REUSEADDR`, as an iperf3 UDP server or socat's `UDP-LISTEN` with `fork`
-expects. The socket at an address takes what comes for that address ahead of
+socket at an address and one at none in particular share a port, and two UDP
+sockets do not share a port through `SO_REUSEADDR`, as an iperf3 UDP server
+or socat's `UDP-LISTEN` with `fork` expects. Sockets of one user that set
+`SO_REUSEPORT` before they bind share an address and port: whichever of them
+asks first takes the next connection or datagram, with no balancing between
+them and no datagram flow kept to one socket, they share buffer sizes and
+timeouts, and none of them connects or shuts down while it shares. A port
+that the kernel chose is not shared, and a socket that is already polled
+when it binds, as one of Asio is from when it is opened, does not join the
+others on a port. The
+socket at an address takes what comes for that address ahead of
 the one at none in particular, whichever user each runs as, so user ids do
 not keep a container's ports from its own workers. `SO_BINDTODEVICE` takes
 `eth0` and changes nothing, and refuses

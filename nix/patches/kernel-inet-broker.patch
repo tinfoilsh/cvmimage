@@ -34,6 +34,15 @@ Objects.
   It has a file, which no descriptor table ever holds. Set before the outer
   can be reached, never replaced, and put only by the outer's release. Every
   poll entry and sleep of the outer is on its wait queue.
+- Port group: an address and port that sockets of one user share by
+  SO_REUSEPORT. They all listen, accept and exchange datagrams on the
+  inner of the first to bind there; each keeps its own inner too, unbound,
+  and one whose own inner is already waited on does not join, since the
+  group's inner would not wake what waits there. The group holds a
+  reference on that inner's file and a count of its sockets, both under
+  one mutex, from the first bind to the release of the last. An outer's
+  pointer to its group is set once, under its lock, by bind, and read
+  without a lock: the group outlives every outer that points at it.
 - Inner struct sock: an ordinary af_unix socket, with a counted reference on
   the transport namespace. A peer or a queued skb can hold it past its
   struct socket.
@@ -117,6 +126,12 @@ What must not happen.
 12. Kernel code creates one of these sockets: create refuses it.
 13. Setting a namespace up makes its transport namespace, which would make
    another without end. The first socket made for it does.
+14. A socket shares a port it was not given: only one that set
+   SO_REUSEPORT before it bound joins a group, only at the exact address
+   and port of a socket that did the same, of its kind, in its namespace
+   and made by its user. Or an outer connects or shuts down an inner that
+   another outer drives: both act on an outer's own inner, and only once
+   no other outer shares it, after which none joins.
 
 Trusted: whoever holds a controller, for what lies beyond the namespace.
 The outside address its socket is bound at is the source a program sees,

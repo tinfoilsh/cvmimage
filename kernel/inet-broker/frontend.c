@@ -62,7 +62,23 @@ struct unix_inet_sock {
 	struct unix_inet_end	local, peer;
 	/* IP_PKTINFO: a datagram receive also says where the datagram was for. */
 	bool			pktinfo;
+	/* Set once, under the lock, by a bind that shares its port; the group outlives every socket that points at it. */
+	struct unix_inet_group	*group;
 };
+
+/* An address and port that sockets of one user share by SO_REUSEPORT: all of them drive the af_unix socket of the first to bind there. Under unix_inet_groups_lock, but for file, which never changes. */
+struct unix_inet_group {
+	struct list_head	list;
+	struct file		*file;
+	struct unix_inet_end	at;
+	kuid_t			uid;
+	unsigned int		members;
+	/* One of them connected or shut down alone, so no other joins. */
+	bool			closed;
+};
+
+static LIST_HEAD(unix_inet_groups);
+static DEFINE_MUTEX(unix_inet_groups_lock);
 
 static const struct proto_ops unix_inet_stream_ops, unix_inet_dgram_ops;
 
@@ -75,6 +91,29 @@ static struct proto unix_inet_proto = {
 static struct unix_inet_sock *unix_inet(const struct sock *sk)
 {
 	return container_of(sk, struct unix_inet_sock, sk);
+}
+
+/* The af_unix socket sk listens, accepts and exchanges datagrams on: its own, or its group's. */
+static struct socket *unix_inet_in(const struct sock *sk)
+{
+	const struct unix_inet_group *group = READ_ONCE(unix_inet(sk)->group);
+
+	return group ? sock_from_file(group->file) : unix_inet(sk)->in;
+}
+
+/* Whether no other socket drives sk's own af_unix socket, nor will: a connect and a shutdown act on that socket alone. */
+static bool unix_inet_alone(const struct sock *sk)
+{
+	struct unix_inet_group *group = READ_ONCE(unix_inet(sk)->group);
+	bool alone = true;
+
+	if (group) {
+		mutex_lock(&unix_inet_groups_lock);
+		alone = group->members == 1 && sock_from_file(group->file) == unix_inet(sk)->in;
+		group->closed |= alone;
+		mutex_unlock(&unix_inet_groups_lock);
+	}
+	return alone;
 }
 
 static bool unix_inet_local(const struct net *net, __be32 addr)
@@ -162,18 +201,58 @@ static int unix_inet_wrap(struct net *net, struct socket *sock, struct socket *i
 	return 0;
 }
 
+/* Ends a bind that may share its port, with the groups' lock held: o's own af_unix socket took the name and is its group's from now, or a group of o's user and kind holds the name and o joins it. */
+static int unix_inet_share(struct unix_inet_sock *o, struct unix_inet_group *group,
+			   const struct unix_inet_end *at, int err)
+{
+	struct unix_inet_group *held;
+
+	if (!err) {
+		*group = (struct unix_inet_group){ .file = get_file(o->in->file), .at = *at,
+						   .uid = sk_uid(&o->sk), .members = 1 };
+		list_add(&group->list, &unix_inet_groups);
+	} else {
+		kfree(group);
+		group = NULL;
+		/* What already waits on o's own af_unix socket would never be woken by the group's, so o does not join. */
+		list_for_each_entry(held, &unix_inet_groups, list) {
+			if (err != -EADDRINUSE || wq_has_sleeper(&o->in->wq.wait) ||
+			    held->closed || held->at.addr != at->addr ||
+			    held->at.port != at->port || !uid_eq(held->uid, sk_uid(&o->sk)) ||
+			    sock_from_file(held->file)->type != o->sk.sk_type ||
+			    !ib_inner(sock_net(&o->sk), sock_from_file(held->file)))
+				continue;
+			held->members++;
+			group = held;
+			err = 0;
+			break;
+		}
+	}
+	WRITE_ONCE(o->group, group);
+	mutex_unlock(&unix_inet_groups_lock);
+	return err;
+}
+
 /* Binds an unbound socket at addr, which is none in particular, a loopback one or its namespace's, and port, or at a port drawn for it; the caller holds its lock. */
 static int unix_inet_bind_name(struct unix_inet_sock *o, __be32 addr, __be16 port)
 {
 	u32 range = UNIX_INET_PORT_MAX - UNIX_INET_PORT_MIN + 1;
 	u32 first = get_random_u32_below(range), i;
 	struct unix_inet_end end = { addr, port };
+	struct unix_inet_group *group = NULL;
 	struct unix_inet_name name;
 	int err;
 
 	sock_owned_by_me(&o->sk);
 	if (!unix_inet_own(sock_net(&o->sk), addr))
 		return -EADDRNOTAVAIL;
+	/* Only a port that was asked for is shared. */
+	if (port && o->sk.sk_reuseport) {
+		group = kzalloc(sizeof(*group), GFP_KERNEL_ACCOUNT);
+		if (!group)
+			return -ENOMEM;
+		mutex_lock(&unix_inet_groups_lock);
+	}
 	for (i = 0; i < range; i++) {
 		if (!port)
 			end.port = htons(UNIX_INET_PORT_MIN + (first + i) % range);
@@ -183,6 +262,8 @@ static int unix_inet_bind_name(struct unix_inet_sock *o, __be32 addr, __be16 por
 			break;
 		cond_resched();
 	}
+	if (group)
+		err = unix_inet_share(o, group, &end, err);
 	if (!err)
 		o->local = end;
 	return err;
@@ -347,7 +428,9 @@ static int unix_inet_stream_connect(struct socket *sock, struct sockaddr_unsized
 		else
 			src = own;
 		/* Nothing beyond the namespace is reached from a loopback address, or from any but the namespace's own. */
-		if (!local && ipv4_is_loopback(src))
+		if (!unix_inet_alone(sk))
+			err = -EADDRNOTAVAIL;
+		else if (!local && ipv4_is_loopback(src))
 			err = -EINVAL;
 		else if (!local && (!own || src != own))
 			err = -ENETUNREACH;
@@ -411,7 +494,7 @@ static int unix_inet_listen(struct socket *sock, int backlog)
 	if (sk->sk_state == UNIX_INET_CLOSED || sk->sk_state == UNIX_INET_LISTENING) {
 		err = unix_inet_autobind(o, 0);
 		if (!err)
-			err = kernel_listen(o->in, min_t(unsigned int, backlog, most) * UNIX_INET_HELD);
+			err = kernel_listen(unix_inet_in(sk), min_t(unsigned int, backlog, most) * UNIX_INET_HELD);
 		if (!err)
 			WRITE_ONCE(sk->sk_state, UNIX_INET_LISTENING);
 	}
@@ -432,7 +515,7 @@ static int unix_inet_accept(struct socket *sock, struct socket *newsock, struct 
 
 	if (READ_ONCE(sk->sk_state) != UNIX_INET_LISTENING)
 		return -EINVAL;
-	file = do_accept(unix_inet(sk)->in->file, arg, NULL, NULL, 0);
+	file = do_accept(unix_inet_in(sk)->file, arg, NULL, NULL, 0);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
 	in = sock_from_file(file);
@@ -486,7 +569,7 @@ static int unix_inet_getname(struct socket *sock, struct sockaddr *uaddr, int pe
 static __poll_t unix_inet_poll(struct file *file, struct socket *sock, poll_table *wait)
 {
 	struct sock *sk = sock->sk;
-	struct socket *in = unix_inet(sk)->in;
+	struct socket *in = unix_inet_in(sk);
 	__poll_t mask = in->ops->poll(file, in, wait);
 	u8 state = READ_ONCE(sk->sk_state);
 
@@ -514,7 +597,9 @@ static int unix_inet_shutdown(struct socket *sock, int how)
 	lock_sock(sk);
 	connected = sk->sk_type == SOCK_STREAM ? sk->sk_state != UNIX_INET_CLOSED : o->peer.addr;
 	release_sock(sk);
-	return connected ? kernel_sock_shutdown(o->in, how) : -ENOTCONN;
+	if (!connected)
+		return -ENOTCONN;
+	return unix_inet_alone(sk) ? kernel_sock_shutdown(o->in, how) : 0;
 }
 
 /* Options that would pass credentials or filter what crosses, or promise completions that never come. */
@@ -623,7 +708,10 @@ static int unix_inet_dgram_connect(struct socket *sock, struct sockaddr_unsized 
 	if (err)
 		return err;
 	lock_sock(sk);
-	err = to.addr ? unix_inet_autobind(o, 0) : 0;
+	if (to.addr && !unix_inet_alone(sk))
+		err = -EADDRNOTAVAIL;
+	else if (to.addr)
+		err = unix_inet_autobind(o, 0);
 	if (!err)
 		o->peer = to;
 	release_sock(sk);
@@ -635,7 +723,7 @@ static int unix_inet_pending(struct sock *sk)
 {
 	int err = sock_error(sk);
 
-	sock_error(unix_inet(sk)->in->sk);
+	sock_error(unix_inet_in(sk)->sk);
 	return err;
 }
 
@@ -692,6 +780,7 @@ static int unix_inet_dgram_sendmsg(struct socket *sock, struct msghdr *msg, size
 	struct net *net = sock_net(sk);
 	__be32 own = netns_ipv4_address(net);
 	struct unix_inet_end to, local;
+	struct socket *in;
 	int err = 0;
 
 	if (msg->msg_flags & (MSG_OOB | MSG_MORE))
@@ -713,7 +802,8 @@ static int unix_inet_dgram_sendmsg(struct socket *sock, struct msghdr *msg, size
 		err = unix_inet_autobind(o, 0);
 	local = o->local;
 	release_sock(sk);
-	if (!err && READ_ONCE(o->in->sk->sk_shutdown) & SEND_SHUTDOWN)
+	in = unix_inet_in(sk);
+	if (!err && READ_ONCE(in->sk->sk_shutdown) & SEND_SHUTDOWN)
 		err = -EPIPE;
 	if (!err)
 		err = unix_inet_pending(sk);
@@ -724,21 +814,21 @@ static int unix_inet_dgram_sendmsg(struct socket *sock, struct msghdr *msg, size
 		return len;
 
 	if (unix_inet_local(net, to.addr)) {
-		err = unix_inet_send(o->in, false, to.addr, to.port, &msg->msg_iter);
+		err = unix_inet_send(in, false, to.addr, to.port, &msg->msg_iter);
 		if (err == -ECONNREFUSED)
-			err = unix_inet_send(o->in, false, 0, to.port, &msg->msg_iter);
+			err = unix_inet_send(in, false, 0, to.port, &msg->msg_iter);
 	} else if (ipv4_is_loopback(local.addr)) {
 		return -EINVAL;
 	} else if (!own || (local.addr && local.addr != own)) {
 		return -ENETUNREACH;
 	} else {
-		err = unix_inet_send_out(o->in, &to, &msg->msg_iter, len);
+		err = unix_inet_send_out(in, &to, &msg->msg_iter, len);
 	}
 	/* As on UDP, a connected socket's next call reports that nobody holds the port. */
 	if (err == -ECONNREFUSED && !msg->msg_name) {
 		WRITE_ONCE(sk->sk_err, ECONNREFUSED);
-		WRITE_ONCE(o->in->sk->sk_err, ECONNREFUSED);
-		sk_error_report(o->in->sk);
+		WRITE_ONCE(in->sk->sk_err, ECONNREFUSED);
+		sk_error_report(in->sk);
 	}
 	/* A datagram for a socket that is not there, is full or has shut down is lost, and sent all the same. */
 	if (err < 0 && err != -ECONNREFUSED && err != -EAGAIN && err != -EPIPE)
@@ -751,6 +841,7 @@ static int unix_inet_dgram_recvmsg(struct socket *sock, struct msghdr *msg, size
 {
 	struct sock *sk = sock->sk;
 	struct unix_inet_sock *o = unix_inet(sk);
+	struct socket *in = unix_inet_in(sk);
 	struct net *net = sock_net(sk);
 	struct iov_iter data = msg->msg_iter;
 	struct msghdr drop = {};
@@ -771,7 +862,7 @@ static int unix_inet_dgram_recvmsg(struct socket *sock, struct msghdr *msg, size
 	for (;;) {
 		msg->msg_name = &from;
 		msg->msg_namelen = 0;
-		n = sock_recvmsg(o->in, msg, flags);
+		n = sock_recvmsg(in, msg, flags);
 		namelen = msg->msg_namelen;
 		msg->msg_name = name;
 		msg->msg_namelen = 0;
@@ -780,7 +871,7 @@ static int unix_inet_dgram_recvmsg(struct socket *sock, struct msghdr *msg, size
 		if (n < 0)
 			return n;
 		/* An empty read with no sender is the end that a shutdown makes, not a datagram. */
-		if (!n && !namelen && READ_ONCE(o->in->sk->sk_shutdown) & RCV_SHUTDOWN)
+		if (!n && !namelen && READ_ONCE(in->sk->sk_shutdown) & RCV_SHUTDOWN)
 			return 0;
 		lock_sock(sk);
 		local = o->local;
@@ -795,7 +886,7 @@ static int unix_inet_dgram_recvmsg(struct socket *sock, struct msghdr *msg, size
 		if (end.port && end.port == peer.port && !end.addr && unix_inet_local(net, peer.addr))
 			break;
 		if (flags & MSG_PEEK)
-			kernel_recvmsg(o->in, &drop, NULL, 0, 0, MSG_DONTWAIT);
+			kernel_recvmsg(in, &drop, NULL, 0, 0, MSG_DONTWAIT);
 		/* Nothing of what it drops stays in the caller's buffer. */
 		msg->msg_iter = data;
 		iov_iter_zero(min_t(size_t, n, iov_iter_count(&data)), &msg->msg_iter);
@@ -835,9 +926,20 @@ static int unix_inet_dgram_recvmsg(struct socket *sock, struct msghdr *msg, size
 static int unix_inet_release(struct socket *sock)
 {
 	struct sock *sk = sock->sk;
+	struct unix_inet_group *group;
 
 	if (!sk)
 		return 0;
+	group = unix_inet(sk)->group;
+	if (group) {
+		mutex_lock(&unix_inet_groups_lock);
+		if (!--group->members) {
+			list_del(&group->list);
+			fput(group->file);
+			kfree(group);
+		}
+		mutex_unlock(&unix_inet_groups_lock);
+	}
 	fput(unix_inet(sk)->in->file);
 	sock_orphan(sk);
 	sock->sk = NULL;
@@ -887,11 +989,21 @@ static int unix_inet_setsockopt(struct socket *sock, int level, int optname,
 	if (optname == SO_BINDTOIFINDEX)
 		return copy_safe_from_sockptr(&val, sizeof(val), optval, optlen) ?:
 		       (val < 0 ? -EINVAL : val == LOOPBACK_IFINDEX ? -EOPNOTSUPP : 0);
+	/* Generic code keeps this option to sockets of an IP stack. */
+	if (optname == SO_REUSEPORT) {
+		err = copy_safe_from_sockptr(&val, sizeof(val), optval, optlen);
+		if (!err) {
+			lock_sock(sk);
+			sk->sk_reuseport = !!val;
+			release_sock(sk);
+		}
+		return err;
+	}
 	if (unix_inet_refused(optname))
 		return -EOPNOTSUPP;
 	err = sock_setsockopt(sock, level, optname, optval, optlen);
 	if (!err && unix_inet_passed(optname))
-		err = sock_setsockopt(o->in, level, optname, optval, optlen);
+		err = sock_setsockopt(unix_inet_in(sk), level, optname, optval, optlen);
 	return err;
 }
 
@@ -913,7 +1025,7 @@ static int unix_inet_getsockopt(struct socket *sock, int level, int optname,
 
 static int unix_inet_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 {
-	struct socket *in = unix_inet(sock->sk)->in;
+	struct socket *in = unix_inet_in(sock->sk);
 
 	switch (cmd) {
 	case SIOCINQ:

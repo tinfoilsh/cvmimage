@@ -55,6 +55,7 @@ let
       ./patches/kernel-tdx-fast-quote-polling.patch
       ./patches/kernel-require-protected-time.patch
       ./patches/kernel-secure-tsc-frequency.patch
+      ./patches/kernel-stop-on-failed-private-conversion.patch
     ];
   };
 

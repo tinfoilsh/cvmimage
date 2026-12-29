@@ -1,0 +1,18 @@
+Stop the guest when a conversion of memory back to private fails.
+
+The kernel returns an error from set_memory_encrypted() in that case and
+leaves the pages as they were, shared with the host. On SEV-SNP a failed page
+state change already terminates the guest; this makes TDX stop as well.
+
+--- a/arch/x86/mm/pat/set_memory.c
++++ b/arch/x86/mm/pat/set_memory.c
+@@ -2486,6 +2486,9 @@
+ 	return 0;
+ 
+ vmm_fail:
++	if (enc)
++		panic("Memory conversion to private failed: %d", ret);
++
+ 	WARN_ONCE(1, "CPA VMM failure to convert memory (addr=%p, numpages=%d) to %s: %d\n",
+ 		  (void *)addr, numpages, enc ? "private" : "shared", ret);
+ 

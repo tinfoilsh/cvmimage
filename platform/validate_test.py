@@ -37,6 +37,21 @@ class PlatformValidationTest(unittest.TestCase):
 
         self.assertTrue(any("does not match platform.json" in error for error in validate.errors))
 
+    def test_dual_profile_requires_two_gpus_in_shape(self):
+        self.config["profile"] = "dual"
+        self.shape["gpus"] = 4
+
+        validate.validate_platform("medium_1d_new", self.config, self.shape)
+
+        self.assertTrue(any("gpus" in error for error in validate.errors))
+
+        validate.errors.clear()
+        self.shape["gpus"] = 2
+
+        validate.validate_platform("medium_1d_new", self.config, self.shape)
+
+        self.assertEqual(validate.errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,6 +48,32 @@ class QemuShapeTest(unittest.TestCase):
             ["name=opt/ovmf/X-PciMmio64Mb,string=262144"],
         )
 
+    def test_dual_profile_reserves_two_root_ports(self):
+        shape = measure.qemu_shape(
+            "65536M",
+            {
+                "cpus": 16,
+                "disks": 4,
+                "memory": "524288M",
+                "pci_hole64_size": "4096G",
+                "profile": "dual",
+                "qemu_source": "qemu:10.1.0",
+            },
+        )
+
+        root_ports = [d for d in shape["devices"] if d.startswith("pcie-root-port")]
+        self.assertEqual(
+            root_ports,
+            [
+                "pcie-root-port,id=pci.1,bus=pcie.0,slot=1,pref64-reserve=512G",
+                "pcie-root-port,id=pci.2,bus=pcie.0,slot=2,pref64-reserve=512G",
+            ],
+        )
+        self.assertEqual(
+            shape["fw_cfg"],
+            ["name=opt/ovmf/X-PciMmio64Mb,string=262144"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

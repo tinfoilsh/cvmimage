@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PLATFORMS = json.loads((ROOT / "platform.json").read_text())
 TOOLCHAIN = json.loads((ROOT / "toolchain.lock.json").read_text())
-RESERVED_ROOT_PORT_COUNTS = {"single": 1, "quad": 4}
+RESERVED_ROOT_PORT_COUNTS = {"single": 1, "dual": 2, "quad": 4}
 
 
 def sha256(path):

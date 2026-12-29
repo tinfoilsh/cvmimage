@@ -102,13 +102,7 @@ pub fn build(
     let placed = launch.placed;
     let owned = launch.shim_owned;
 
-    // The parameter area first, in the order a loader imports it: see image::launch_pages.
     let mut pages = Vec::new();
-    for region in &placed {
-        if matches!(region.fill, Fill::Parameters) {
-            add_special(&mut pages, region.base, PAGE_UNMEASURED);
-        }
-    }
     for region in &placed {
         match &region.fill {
             // The loader and firmware fill these two, so both are measured by address alone.
@@ -123,6 +117,12 @@ pub fn build(
                 kind: PAGE_NORMAL,
             })),
             Fill::Parameters => {}
+        }
+    }
+    // The parameter area last, so a loader can import the rest before it knows the machine.
+    for region in &placed {
+        if matches!(region.fill, Fill::Parameters) {
+            add_special(&mut pages, region.base, PAGE_UNMEASURED);
         }
     }
     validate_pages(&pages)?;
@@ -403,7 +403,7 @@ fn validate_pages(p: &[LaunchPage]) -> Result<(), String> {
     if stated.windows(2).any(|w| w[0] == w[1]) {
         return Err("SNP image states a page more than once".into());
     }
-    // The loader's own page is imported before these, so it is not among them.
+    // The loader's own pages are imported after these, so they are not among them.
     let measured: Vec<u64> = p
         .iter()
         .filter(|p| p.kind != PAGE_UNMEASURED)
@@ -436,6 +436,9 @@ pub fn measure_snp(file: &[u8]) -> Result<[u8; 48], String> {
                 data_type,
                 data,
             } if *compatibility_mask == COMPAT => {
+                if pages.last().is_some_and(|p| p.kind == PAGE_UNMEASURED) {
+                    return Err("SNP IGVM states page data after a parameter area".into());
+                }
                 if flags.unmeasured() || flags.shared() {
                     return Err(format!("SNP IGVM page at {gpa:#x} is not measured"));
                 }
@@ -514,9 +517,6 @@ pub fn measure_snp(file: &[u8]) -> Result<[u8; 48], String> {
                 if p.compatibility_mask == COMPAT
                     && param_gpa(p.parameter_area_index) == Some(p.gpa) =>
             {
-                if pages.iter().any(|p| p.kind != PAGE_UNMEASURED) {
-                    return Err("SNP IGVM inserts a parameter area after page data".into());
-                }
                 pages.push(LaunchPage {
                     gpa: p.gpa,
                     data: vec![0; PAGE as usize],
@@ -532,7 +532,7 @@ pub fn measure_snp(file: &[u8]) -> Result<[u8; 48], String> {
         return Err("SNP IGVM carries no save area, so it measures no processor".into());
     }
     // Every unmeasured page this image asks for, imported exactly once and
-    // before anything the digest covers.
+    // after every page whose contents the digest covers.
     let parameters: Vec<u64> = pages
         .iter()
         .filter(|p| p.kind == PAGE_UNMEASURED)
@@ -1020,8 +1020,8 @@ mod tests {
     }
 
     /// The loader imports the whole parameter area, and imports it where the
-    /// file says: a file that widens the area, or states the insert after page
-    /// data, loads in an order this digest does not describe.
+    /// file says: a file that widens the area, or states page data after the
+    /// insert, loads in an order this digest does not describe.
     #[test]
     fn measure_refuses_a_parameter_area_it_does_not_model() {
         let dir = tempdir().unwrap();
@@ -1072,18 +1072,21 @@ mod tests {
         );
 
         let mut late = parsed.directives().to_vec();
-        let insert = late
-            .iter()
-            .position(|d| matches!(d, IgvmDirectiveHeader::ParameterInsert(_)))
-            .unwrap();
-        let moved = late.remove(insert);
-        let after = late
+        let page = late
             .iter()
             .position(|d| matches!(d, IgvmDirectiveHeader::PageData { .. }))
             .unwrap();
+        let moved = late.remove(page);
+        let after = late
+            .iter()
+            .position(|d| matches!(d, IgvmDirectiveHeader::ParameterInsert(_)))
+            .unwrap();
         late.insert(after + 1, moved);
         let err = measure(late).unwrap_err();
-        assert!(err.contains("after page data"), "unexpected error: {err}");
+        assert!(
+            err.contains("after a parameter area"),
+            "unexpected error: {err}"
+        );
     }
 
     /// One save area per processor, numbered from zero. Anything else describes

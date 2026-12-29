@@ -1,9 +1,10 @@
 {
     "data-root": "/mnt/ramdisk/private/docker",
     "no-new-privileges": true,
-    "icc": false,
     "userland-proxy": false,
-    "firewall-backend": "nftables",
+    "bridge": "none",
+    "iptables": false,
+    "ip-forward": false,
     "ipv6": false,
     "ip6tables": false,
     "features": {

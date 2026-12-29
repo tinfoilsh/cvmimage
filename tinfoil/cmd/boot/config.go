@@ -2,15 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
-	"net/netip"
 	"os"
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
-	"tinfoil/internal/containernet"
 	"tinfoil/internal/device"
 	"tinfoil/internal/kernelcmdline"
 	"tinfoil/internal/runtimeconfig"
@@ -40,50 +39,6 @@ func validateModelCount(count int) error {
 	return nil
 }
 
-func validateExternalNetwork(config *shimconfig.ExternalNetworkConfig) error {
-	if config == nil {
-		return fmt.Errorf("network section is required")
-	}
-	prefix, err := netip.ParsePrefix(config.Address)
-	if err != nil || !prefix.Addr().Is4() {
-		return fmt.Errorf("invalid IPv4 address %q", config.Address)
-	}
-	if prefix.Bits() > 30 {
-		return fmt.Errorf("IPv4 prefix /%d has no distinct guest and gateway addresses", prefix.Bits())
-	}
-	if prefix.Overlaps(netip.MustParsePrefix(containernet.PolicyAliasCIDR)) {
-		return fmt.Errorf("external network overlaps reserved policy alias range %s", containernet.PolicyAliasCIDR)
-	}
-	gateway, err := netip.ParseAddr(config.Gateway)
-	if err != nil || !gateway.Is4() {
-		return fmt.Errorf("invalid IPv4 gateway %q", config.Gateway)
-	}
-	if !prefix.Contains(gateway) {
-		return fmt.Errorf("gateway %s is outside address subnet %s", config.Gateway, config.Address)
-	}
-
-	address := prefix.Addr()
-	network := prefix.Masked().Addr()
-	broadcast := ipv4Broadcast(prefix)
-	if gateway == network || gateway == broadcast {
-		return fmt.Errorf("gateway %s is reserved in subnet %s", gateway, prefix)
-	}
-	if address == network ||
-		address == broadcast ||
-		address == gateway {
-		return fmt.Errorf("address %s is reserved in subnet %s", address, prefix)
-	}
-	return nil
-}
-
-func ipv4Broadcast(prefix netip.Prefix) netip.Addr {
-	broadcast := prefix.Masked().Addr().As4()
-	for bit := prefix.Bits(); bit < 32; bit++ {
-		broadcast[bit/8] |= 1 << (7 - bit%8)
-	}
-	return netip.AddrFrom4(broadcast)
-}
-
 // loadConfig verifies the launch hash unless the kernel explicitly opts out of CC.
 func loadConfig() (*Config, string, error) {
 	cmdline, err := kernelcmdline.Read()
@@ -99,6 +54,13 @@ func loadConfig() (*Config, string, error) {
 		return nil, "", err
 	}
 
+	endpoints, err := json.Marshal(runtimeconfig.ServiceEndpoints(config))
+	if err != nil {
+		return nil, "", err
+	}
+	if err := boot.WriteFileAtomic(boot.EgressEndpointsPath, endpoints, 0644); err != nil {
+		return nil, "", fmt.Errorf("publish measured service endpoints: %w", err)
+	}
 	if err := loadExternalConfig(); err != nil {
 		return nil, "", err
 	}
@@ -201,9 +163,6 @@ func decodeExternalConfig(data []byte) (*shimconfig.ExternalConfig, error) {
 	config, err := shimconfig.DecodeExternal(data)
 	if err != nil {
 		return nil, fmt.Errorf("parsing external config: %w", err)
-	}
-	if err := validateExternalNetwork(config.Network); err != nil {
-		return nil, fmt.Errorf("external network config: %w", err)
 	}
 	return config, nil
 }

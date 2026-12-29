@@ -36,7 +36,7 @@ let
   common = {
     version = "0";
     src = pkgs.lib.cleanSource ../tinfoil;
-    vendorHash = "sha256-y2xzjNU9PukvdByM2d2aJRvKcJ4/soEwWPe3U1B6HG4=";
+    vendorHash = "sha256-WN4K38LWWdDDdRonXXjtj4AtwT019sZbfM11gDBIv3U=";
     ldflags = [
       "-s"
       "-w"
@@ -66,13 +66,14 @@ let
       "cmd/boot"
       "cmd/containers"
       "cmd/egress"
+      "cmd/network-hook"
       "cmd/pid1"
       "cmd/shim"
       "cmd/time"
       "cmd/volumeworker"
     ];
     postInstall = ''
-      for command in boot containers egress pid1 shim time; do
+      for command in boot containers egress network-hook pid1 shim time; do
         mv "$out/bin/$command" "$out/bin/tinfoil-$command"
       done
       mv "$out/bin/volumeworker" "$out/bin/tinfoil-volume-worker"
@@ -102,6 +103,15 @@ let
       '';
     }
   );
+
+  egressTest = buildGoModule (common // {
+    pname = "tinfoil-egress-integration";
+    env = commonEnv // { CGO_ENABLED = "0"; };
+    buildPhase = ''
+      go test -c -trimpath -ldflags="-s -w -buildid=" -o egress.test ./cmd/egress
+    '';
+    installPhase = ''install -Dm0755 egress.test "$out/bin/egress.test"'';
+  });
 
   checkSource = pkgs.lib.fileset.toSource {
     root = ../.;
@@ -134,6 +144,14 @@ let
         echo "CPU runtime includes GPU dependencies" >&2
         exit 1
       fi
+      if go list -deps ./cmd/network-hook | grep -Ex 'net/http|crypto/tls'; then
+        echo "privileged network hook links HTTP or TLS" >&2
+        exit 1
+      fi
+      if go list -deps ./cmd/network-hook ./cmd/egress | grep -Fx tinfoil/internal/runtimeconfig; then
+        echo "network service links the workload configuration parser" >&2
+        exit 1
+      fi
       # The runtime reads JSON only: no command may link a YAML parser.
       for tags in "" tinfoil_gpu; do
         deps="$(go list -deps -tags="$tags" ./cmd/...)"
@@ -148,7 +166,7 @@ let
   };
 in
 {
-  inherit checks;
+  inherit checks egressTest;
   packages = {
     "debug-pid1" = debugPID1;
     "runtime-go" = runtime;

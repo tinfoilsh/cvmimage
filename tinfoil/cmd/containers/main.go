@@ -19,7 +19,7 @@ import (
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
 	"tinfoil/internal/containers"
-	"tinfoil/internal/firewall"
+	"tinfoil/internal/egress"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/secretstore"
 )
@@ -116,6 +116,7 @@ func run(ctx context.Context, invocation invocation) error {
 	go serveLifecycle(lifecycle)
 	runtimeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	egress.Install()
 	manager := &manager{
 		ctx:            runtimeCtx,
 		debug:          debug,
@@ -139,13 +140,13 @@ func run(ctx context.Context, invocation invocation) error {
 		if err := manager.boot(nil); err != nil {
 			return err
 		}
-		if err := atomicWrite(boot.RuntimeBootedPath, []byte("booted\n"), 0o600); err != nil {
+		if err := boot.WriteFileAtomic(boot.RuntimeBootedPath, []byte("booted\n"), 0o600); err != nil {
 			return fmt.Errorf("recording runtime boot: %w", err)
 		}
 	} else if err != nil {
 		return fmt.Errorf("checking runtime boot marker: %w", err)
 	}
-	if err := atomicWrite(boot.ContainersReadyPath, []byte("ready\n"), 0o600); err != nil {
+	if err := boot.WriteFileAtomic(boot.ContainersReadyPath, []byte("ready\n"), 0o600); err != nil {
 		return fmt.Errorf("publishing readiness: %w", err)
 	}
 
@@ -287,7 +288,7 @@ func (m *manager) boot(override []byte) (result error) {
 	if err := containers.RemoveManagedExcept(m.ctx, previous, preserved); err != nil {
 		return err
 	}
-	if err := writeRuntimeArtifacts(config, source); err != nil {
+	if err := writeRuntimeArtifacts(config, source, m.debug); err != nil {
 		return err
 	}
 	tracker, err := boot.ResumeTracker()
@@ -295,19 +296,16 @@ func (m *manager) boot(override []byte) (result error) {
 		return err
 	}
 	start := time.Now()
-	if err := firewall.ApplyInbound(config.CVMNetwork.InboundPorts); err != nil {
-		tracker.Record(boot.StageFirewall, boot.StatusFailed, time.Since(start), err.Error())
-		return err
+	err = restartFrozenFromPIDFile(m.ctx, boot.EgressPIDPath, frozenEgress)
+	if err == nil {
+		err = waitForRelay(m.ctx)
 	}
-	if err := containers.PrepareNetworks(m.ctx, config, m.debug); err != nil {
+	if err != nil {
 		tracker.Record(boot.StageFirewall, boot.StatusFailed, time.Since(start), err.Error())
-		return fmt.Errorf("preparing container networks: %w", err)
-	}
-	tracker.Record(boot.StageFirewall, boot.StatusOK, time.Since(start), "")
-	if err := restartFrozenFromPIDFile(m.ctx, boot.EgressPIDPath, frozenEgress); err != nil {
 		return fmt.Errorf("restarting egress policy: %w", err)
 	}
 	frozenEgress = nil
+	tracker.Record(boot.StageFirewall, boot.StatusOK, time.Since(start), "")
 	if err := containers.LaunchAndWaitHealthyExcept(m.ctx, tracker, config, external, secretValues, m.debug, preserved); err != nil {
 		return err
 	}

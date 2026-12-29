@@ -9,7 +9,7 @@ import (
 
 func configureGPUs(gpus any, host *container.HostConfig) error {
 	if req := parseGPUs(gpus); req != nil {
-		host.DeviceRequests = []container.DeviceRequest{*req}
+		host.DeviceRequests = append(host.DeviceRequests, *req)
 	}
 	return nil
 }

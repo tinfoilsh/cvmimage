@@ -1,5 +1,5 @@
 # This is a generated file.  Do not modify!
-# Following are the Debian packages constituting the closure of: ca-certificates e2fsprogs iproute2 nftables libc6 libc-bin libcap2 libgcc-s1 zlib1g libseccomp2 libstdc++6 libtirpc3t64 libtirpc-common
+# Following are the Debian packages constituting the closure of: ca-certificates e2fsprogs libc6 libc-bin libcap2 libgcc-s1 zlib1g libseccomp2 libstdc++6 libtirpc3t64 libtirpc-common
 
 { fetchurl }:
 
@@ -158,17 +158,8 @@
   [
 
     (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/e/elfutils/libelf1t64_0.194-4_amd64.deb";
-      sha256 = "c2feae172b14d2a8317348023c5e0b6572314c097a9f7b8225c62b0988cc8d92";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libb/libbpf/libbpf1_1.6.3-1ubuntu1_amd64.deb";
-      sha256 = "ec7e4acb71b824e218da4d78496b44827d2a33100e7230732002d3459872e993";
+      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/g/glibc/libc-bin_2.43-2ubuntu2.8_amd64.deb";
+      sha256 = "f890c70313734279294846091b35cfe51d02a462795e86b7768b22535bb2defb";
     })
 
   ]
@@ -185,8 +176,8 @@
   [
 
     (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/d/db5.3/libdb5.3t64_5.3.28+dfsg2-10ubuntu1_amd64.deb";
-      sha256 = "823df284bbc343ae6e22d69dc14a39c31b6c81fc2bccdd9ed720b88af92fcfa4";
+      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libs/libseccomp/libseccomp2_2.6.0-2ubuntu5_amd64.deb";
+      sha256 = "c5e4b198f251da0ede226fd179830bd8767482821a1773f835358f726795cb16";
     })
 
   ]
@@ -194,26 +185,8 @@
   [
 
     (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libm/libmnl/libmnl0_1.0.5-3build1_amd64.deb";
-      sha256 = "ab5e2781b0e2a2155cf154c658a2e6cf419d95a28c3121aefb159df6453102e5";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/p/pcre2/libpcre2-8-0_10.46-1ubuntu0.1_amd64.deb";
-      sha256 = "44ebbeb6493eacffbc460ca71446959ba86a00b2e23515e4cfb1a5cc317d6672";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libs/libselinux/libselinux1_3.9-4build1_amd64.deb";
-      sha256 = "3ce3aea44b2ec00780c48b1b8e1f7e672166ec3ccac14b0eae8890e55983061e";
+      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/g/gcc-16/libstdc++6_16-20260322-1ubuntu1_amd64.deb";
+      sha256 = "a32b9ad585e39bdc7bd15d1eae6293461e6d466859a1dd2f7862d1e40f89b9d8";
     })
 
   ]
@@ -277,141 +250,6 @@
     (fetchurl {
       url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libt/libtirpc/libtirpc3t64_1.3.7-0.1_amd64.deb";
       sha256 = "a6c68bbbcbaf2941aee004e581289958c690d17b867be510940a82df2a5572c1";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/i/iptables/libxtables12_1.8.11-2ubuntu3_amd64.deb";
-      sha256 = "e21126e0544e3b795633fb5b06bb7f2b9a493ebc5ab07b007db0f7f68c0a0aed";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libc/libcap2/libcap2-bin_2.75-10ubuntu2_amd64.deb";
-      sha256 = "d92a8f9affbd2277d191e65978ba2a194d00d00a04f52ee9d1bca2a2ba26697d";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/i/iproute2/iproute2_6.19.0-1ubuntu1.1_amd64.deb";
-      sha256 = "05e53ae079adf844a11d1a531acd96b2b2021be130ac2f0bd49166bce3bd0f98";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/g/gmp/libgmp10_6.3.0+dfsg-5ubuntu2_amd64.deb";
-      sha256 = "a9bbe9d4a4bcd5875bbd0f53e67c379bc881d1c1a80522d51dfb4b107cc31819";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/j/jansson/libjansson4_2.14-2build4_amd64.deb";
-      sha256 = "1dc986ac3cf112384919d1a339a952e8a86bede9890a4489c016fdc266a036ca";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libn/libnftnl/libnftnl11_1.3.1-1_amd64.deb";
-      sha256 = "a2f4d4a4ce3fac7e473c8de60a3d8948a58e9850cd8e2ced17263aa73dda7199";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/n/nftables/libnftables1_1.1.6-1_amd64.deb";
-      sha256 = "0e5abb5719052d9f12aadf91a3f3d5192a2e85d035ee81d07c3055a0f79d8b8f";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libm/libmd/libmd0_1.1.0-2build4_amd64.deb";
-      sha256 = "da684bb562e167721ae38366586aaee0b4cc580b9ee6d0220128b15ef9c5be75";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libb/libbsd/libbsd0_0.12.2-2build2_amd64.deb";
-      sha256 = "62019928a6baeaba8d12d2d4cb7c1e4c9a9550a1eb4541b8de0cacfeae1d09e3";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/n/ncurses/libtinfo6_6.6+20251231-1_amd64.deb";
-      sha256 = "42705a701a98d84c203c6f96f08c6fd6a29a1ef978683e1ffbf0e27535b20ddb";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libe/libedit/libedit2_3.1-20251016-1_amd64.deb";
-      sha256 = "22338fcbcaae99f67ca7b2e20d1730bc29d3c02bcd2414e457f99be96442ee29";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/n/nftables/nftables_1.1.6-1_amd64.deb";
-      sha256 = "fcdeae9ed9761550619d062f8ae87a2399c84ab87f4535bcb9ab0d3649aba59a";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/g/glibc/libc-bin_2.43-2ubuntu2.8_amd64.deb";
-      sha256 = "f890c70313734279294846091b35cfe51d02a462795e86b7768b22535bb2defb";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/libs/libseccomp/libseccomp2_2.6.0-2ubuntu5_amd64.deb";
-      sha256 = "c5e4b198f251da0ede226fd179830bd8767482821a1773f835358f726795cb16";
-    })
-
-  ]
-
-  [
-
-    (fetchurl {
-      url = "https://snapshot.ubuntu.com/ubuntu/20261209T000000Z/pool/main/g/gcc-16/libstdc++6_16-20260322-1ubuntu1_amd64.deb";
-      sha256 = "a32b9ad585e39bdc7bd15d1eae6293461e6d466859a1dd2f7862d1e40f89b9d8";
     })
 
   ]

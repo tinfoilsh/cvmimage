@@ -13,6 +13,7 @@ import (
 
 	"tinfoil/internal/attestedkeys"
 	"tinfoil/internal/boot"
+	"tinfoil/internal/egress"
 	"tinfoil/internal/runtimeconfig"
 	"tinfoil/internal/volume"
 )
@@ -63,6 +64,7 @@ func parseInvocation(args []string) (invocation, error) {
 }
 
 func run(ctx context.Context, invocation invocation) error {
+	egress.Install()
 	if invocation.secretsFD < 0 {
 		return fmt.Errorf("container-secret handoff descriptor is required")
 	}
@@ -100,8 +102,8 @@ func run(ctx context.Context, invocation invocation) error {
 
 	// 2. Network
 	start = time.Now()
-	log.Println("Configuring guest network")
-	networkDetail, err := configureGuestNetwork(ctx, externalConfig.Network)
+	log.Println("Waiting for the relay")
+	networkDetail, err := awaitRelay(ctx)
 	if err != nil {
 		tracker.Record(boot.StageNetwork, boot.StatusFailed, time.Since(start), err.Error())
 		return fmt.Errorf("network configuration failed: %w", err)

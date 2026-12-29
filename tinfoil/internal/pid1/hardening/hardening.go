@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"syscall"
+	"tinfoil/internal/boot"
 
 	"golang.org/x/sys/unix"
 )
@@ -39,6 +41,7 @@ type servicePolicy struct {
 	deniedSyscalls           []uint32
 	restrictNamespaceOps     bool
 	allowedSocketDomains     []uint32
+	deniedSocketDomains      []uint32
 }
 
 // kernelManagementSyscalls are denied for every hardened service, including
@@ -125,8 +128,7 @@ var volumeServiceSyscalls = append([]uint32{
 
 // A non-nil empty boundCapabilities list means that no capabilities are
 // permitted. Boot is a one-shot privileged helper: its fixed set covers
-// device-mapper/mount operations, nftables, mapper-node creation, and setting
-// the clock.
+// device-mapper/mount operations, mapper-node creation, and setting the clock.
 func policyFor(service Service) (servicePolicy, bool) {
 	switch service {
 	case ServiceBoot:
@@ -135,33 +137,30 @@ func policyFor(service Service) (servicePolicy, bool) {
 			// Storage overlays need ownership changes and access to the
 			// volume's directories under the mounting process's credentials.
 			boundCapabilities: []int{
-				unix.CAP_SYS_ADMIN, unix.CAP_NET_ADMIN, unix.CAP_MKNOD,
+				unix.CAP_SYS_ADMIN, unix.CAP_MKNOD,
 				unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_FOWNER,
 				unix.CAP_SYS_TIME,
 			},
-			deniedSyscalls: kernelManagementSyscalls,
+			deniedSyscalls:       kernelManagementSyscalls,
+			allowedSocketDomains: []uint32{unix.AF_UNIX},
 		}, true
 	case ServiceContainers:
-		return restrictedServicePolicy(
-			[]int{unix.CAP_NET_ADMIN},
-			[]uint32{unix.AF_UNIX, unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK},
-		), true
+		// Without KILL the manager cannot stop the relay, which runs as another user, to restart it under a new policy.
+		return restrictedServicePolicy([]int{unix.CAP_KILL}, []uint32{unix.AF_UNIX}), true
 	case ServiceEgress:
+		// Without NET_BIND_SERVICE no vsock port below 1024 can be bound.
 		return restrictedServicePolicy(
-			[]int{unix.CAP_NET_ADMIN},
-			[]uint32{unix.AF_INET, unix.AF_INET6, unix.AF_NETLINK},
+			[]int{unix.CAP_NET_BIND_SERVICE},
+			[]uint32{unix.AF_UNIX, unix.AF_VSOCK, unix.AF_INET},
 		), true
 	case ServiceShim:
-		policy := restrictedServicePolicy(
-			[]int{unix.CAP_NET_BIND_SERVICE},
-			[]uint32{unix.AF_INET, unix.AF_INET6},
-		)
+		policy := restrictedServicePolicy([]int{}, []uint32{unix.AF_UNIX, unix.AF_INET})
 		policy.exposeAttestationDevices = true
 		return policy, true
 	case ServiceTime:
 		return restrictedServicePolicy(
 			[]int{unix.CAP_SYS_TIME},
-			[]uint32{unix.AF_INET, unix.AF_INET6},
+			[]uint32{unix.AF_UNIX},
 		), true
 	case ServiceVolumes:
 		return servicePolicy{
@@ -180,7 +179,7 @@ func policyFor(service Service) (servicePolicy, bool) {
 		// The container runtime keeps its other privileges. Exec recomputes
 		// its capabilities from the bounding set, so without this one no
 		// container, privileged or not, can change the clock set at boot.
-		return servicePolicy{droppedCapabilities: []int{unix.CAP_SYS_TIME}}, true
+		return servicePolicy{droppedCapabilities: []int{unix.CAP_SYS_TIME}, deniedSocketDomains: []uint32{unix.AF_VSOCK}}, true
 	default:
 		return servicePolicy{}, false
 	}
@@ -206,10 +205,13 @@ func ApplyService(service Service) error {
 
 type serviceKernel interface {
 	restrictFilesystems(bool) error
+	restrictRelayFiles() error
+	setRelayIdentity() error
+	keepBindCapabilityOnExec() error
 	dropBoundingCapability(int) error
 	setCapabilities([2]unix.CapUserData) error
 	setNoNewPrivileges() error
-	restrictSyscalls([]uint32, bool, []uint32) error
+	restrictSyscalls([]uint32, bool, []uint32, []uint32) error
 }
 
 func applyService(kernel serviceKernel, service Service) error {
@@ -221,6 +223,11 @@ func applyService(kernel serviceKernel, service Service) error {
 	if policy.restrictFilesystems {
 		if err := kernel.restrictFilesystems(policy.exposeAttestationDevices); err != nil {
 			return fmt.Errorf("restrict filesystems for %s: %w", service, err)
+		}
+		if service == ServiceEgress {
+			if err := kernel.restrictRelayFiles(); err != nil {
+				return fmt.Errorf("isolate relay runtime files: %w", err)
+			}
 		}
 	}
 
@@ -243,8 +250,19 @@ func applyService(kernel serviceKernel, service Service) error {
 				return fmt.Errorf("drop capability %d from %s bounding set: %w", capability, service, err)
 			}
 		}
+		if service == ServiceEgress {
+			if err := kernel.setRelayIdentity(); err != nil {
+				return fmt.Errorf("set relay credentials: %w", err)
+			}
+		}
 		if err := kernel.setCapabilities(data); err != nil {
 			return fmt.Errorf("set capabilities for %s: %w", service, err)
+		}
+	}
+
+	if service == ServiceEgress {
+		if err := kernel.keepBindCapabilityOnExec(); err != nil {
+			return fmt.Errorf("retain low-port binding across exec: %w", err)
 		}
 	}
 
@@ -259,11 +277,12 @@ func applyService(kernel serviceKernel, service Service) error {
 			return fmt.Errorf("set no_new_privileges for %s: %w", service, err)
 		}
 	}
-	if policy.deniedSyscalls != nil || policy.restrictNamespaceOps || policy.allowedSocketDomains != nil {
+	if policy.deniedSyscalls != nil || policy.restrictNamespaceOps || policy.allowedSocketDomains != nil || policy.deniedSocketDomains != nil {
 		if err := kernel.restrictSyscalls(
 			policy.deniedSyscalls,
 			policy.restrictNamespaceOps,
 			policy.allowedSocketDomains,
+			policy.deniedSocketDomains,
 		); err != nil {
 			return fmt.Errorf("restrict syscalls for %s: %w", service, err)
 		}
@@ -275,6 +294,25 @@ type linuxServiceKernel struct{}
 
 func (linuxServiceKernel) dropBoundingCapability(capability int) error {
 	return unix.Prctl(unix.PR_CAPBSET_DROP, uintptr(capability), 0, 0, 0)
+}
+
+// The wrapper is pinned to the thread that execs the service. Retain permitted capabilities
+// until the following capset installs only NET_BIND_SERVICE.
+func (linuxServiceKernel) setRelayIdentity() error {
+	if err := unix.Prctl(unix.PR_SET_KEEPCAPS, 1, 0, 0, 0); err != nil {
+		return err
+	}
+	if err := syscall.Setgroups(nil); err != nil {
+		return err
+	}
+	if err := syscall.Setgid(boot.EgressUID); err != nil {
+		return err
+	}
+	return syscall.Setuid(boot.EgressUID)
+}
+
+func (linuxServiceKernel) keepBindCapabilityOnExec() error {
+	return unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_RAISE, unix.CAP_NET_BIND_SERVICE, 0, 0)
 }
 
 func (linuxServiceKernel) setCapabilities(data [2]unix.CapUserData) error {

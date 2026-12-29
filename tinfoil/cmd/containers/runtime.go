@@ -2,11 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -14,7 +15,6 @@ import (
 
 	"tinfoil/internal/boot"
 	shimconfig "tinfoil/internal/config"
-	"tinfoil/internal/egress"
 	"tinfoil/internal/runtimeconfig"
 )
 
@@ -47,28 +47,26 @@ func loadRuntimeConfig(path string, debug bool) (*runtimeconfig.Config, error) {
 	return runtimeconfig.Decode(data, debug)
 }
 
-func writeRuntimeArtifacts(config *runtimeconfig.Config, source []byte) error {
-	if err := atomicWrite(boot.RuntimeConfigPath, source, 0o600); err != nil {
+func writeRuntimeArtifacts(config *runtimeconfig.Config, source []byte, debug bool) error {
+	policy, err := runtimeconfig.NetworkPolicy(config, debug)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(policy)
+	if err != nil {
+		return err
+	}
+	if err := boot.WriteFileAtomic(boot.RuntimeConfigPath, source, 0o600); err != nil {
 		return err
 	}
 	shimSettings, err := shimconfig.Encode(config.ShimCfg)
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(boot.ShimConfigPath, shimSettings, 0o644); err != nil {
+	if err := boot.WriteFileAtomic(boot.ShimConfigPath, shimSettings, 0o644); err != nil {
 		return err
 	}
-	allowlists := map[string][]string{}
-	for name, network := range config.Networks {
-		if network != nil && network.Egress == "allowlist" {
-			allowlists[name] = network.Allow
-		}
-	}
-	data, err := egress.Encode(allowlists)
-	if err != nil {
-		return err
-	}
-	return atomicWrite(boot.EgressConfigPath, data, 0o600)
+	return boot.WriteFileAtomic(boot.EgressPolicyPath, data, 0o644)
 }
 
 func restartRuntimeServices(ctx context.Context) error {
@@ -156,6 +154,26 @@ func signalProcessGroup(pid int, signal syscall.Signal) error {
 	return syscall.Kill(-pid, signal)
 }
 
+// waitForRelay returns once the restarted relay takes connections; image pulls, which go through it, start next.
+func waitForRelay(ctx context.Context) error {
+	deadline := time.NewTimer(restartWaitTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(restartPollInterval)
+	defer ticker.Stop()
+	for {
+		if conn, err := net.Dial("unix", boot.EgressSocket); err == nil {
+			return conn.Close()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("waiting for the relay at %s", boot.EgressSocket)
+		case <-ticker.C:
+		}
+	}
+}
+
 func waitForReplacementPID(ctx context.Context, path string, previous *serviceInstance) error {
 	deadline := time.NewTimer(restartWaitTimeout)
 	defer deadline.Stop()
@@ -189,33 +207,4 @@ func replacementPIDAvailable(path string, previous *serviceInstance) (bool, erro
 	}
 	defer current.close()
 	return !os.SameFile(previous.info, current.info), nil
-}
-
-func atomicWrite(path string, data []byte, mode os.FileMode) error {
-	directory := filepath.Dir(path)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return err
-	}
-	temporary, err := os.CreateTemp(directory, ".runtime-*")
-	if err != nil {
-		return err
-	}
-	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
-	if _, err := temporary.Write(data); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Chmod(mode); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Sync(); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	return os.Rename(temporaryPath, path)
 }

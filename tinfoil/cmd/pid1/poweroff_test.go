@@ -47,7 +47,7 @@ func TestFailedBootResetsOnceShutdownIsRequested(t *testing.T) {
 	reporter := newFakeServices()
 	reporter.observe = harness.readiness.Update
 	harness.deps.reportFailure = func(ctx context.Context, _ error) error {
-		return serveBootFailure(ctx, reporter, nil, 0, 0)
+		return serveBootFailure(ctx, reporter, nil, nil, 0, 0)
 	}
 	shutdown, requestShutdown := context.WithCancel(context.Background())
 	defer requestShutdown()

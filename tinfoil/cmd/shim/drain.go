@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -22,8 +23,14 @@ const (
 	attestationDrain
 )
 
-func serveUntilShutdown(ctx context.Context, srv *http.Server) error {
-	return serveHTTPUntilShutdown(ctx, srv, func() error { return srv.ListenAndServeTLS("", "") }, workloadDrain)
+// serveUntilShutdown serves on listener, or on srv.Addr when there is none.
+func serveUntilShutdown(ctx context.Context, srv *http.Server, listener net.Listener) error {
+	return serveHTTPUntilShutdown(ctx, srv, func() error {
+		if listener == nil {
+			return srv.ListenAndServeTLS("", "")
+		}
+		return srv.ServeTLS(listener, "", "")
+	}, workloadDrain)
 }
 
 func serveHTTPUntilShutdown(ctx context.Context, srv *http.Server, serve func() error, mode drainMode) error {

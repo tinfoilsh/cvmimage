@@ -25,7 +25,7 @@ func TestServiceSocketDomains(t *testing.T) {
 			os.Exit(21)
 		}
 		policy, ok := policyFor(service)
-		if !ok || policy.allowedSocketDomains == nil {
+		if !ok || policy.allowedSocketDomains == nil && policy.deniedSocketDomains == nil {
 			os.Exit(22)
 		}
 		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
@@ -35,6 +35,7 @@ func TestServiceSocketDomains(t *testing.T) {
 			policy.deniedSyscalls,
 			policy.restrictNamespaceOps,
 			policy.allowedSocketDomains,
+			policy.deniedSocketDomains,
 		); err != nil {
 			os.Exit(24)
 		}
@@ -62,32 +63,33 @@ func TestServiceSocketDomains(t *testing.T) {
 		allowed bool
 	}{
 		{name: "containers-unix", service: ServiceContainers, domain: unix.AF_UNIX, allowed: true},
-		{name: "containers-inet", service: ServiceContainers, domain: unix.AF_INET, allowed: true},
-		{name: "containers-inet6", service: ServiceContainers, domain: unix.AF_INET6, allowed: true},
-		{name: "containers-netlink", service: ServiceContainers, domain: unix.AF_NETLINK, allowed: true},
+		{name: "containers-inet", service: ServiceContainers, domain: unix.AF_INET},
+		{name: "containers-inet6", service: ServiceContainers, domain: unix.AF_INET6},
+		{name: "containers-netlink", service: ServiceContainers, domain: unix.AF_NETLINK},
 		{name: "containers-packet", service: ServiceContainers, domain: unix.AF_PACKET},
 		{name: "containers-vsock", service: ServiceContainers, domain: unix.AF_VSOCK},
 		{name: "shim-inet", service: ServiceShim, domain: unix.AF_INET, allowed: true},
-		{name: "shim-inet6", service: ServiceShim, domain: unix.AF_INET6, allowed: true},
-		{name: "shim-unix", service: ServiceShim, domain: unix.AF_UNIX},
+		{name: "shim-inet6", service: ServiceShim, domain: unix.AF_INET6},
+		{name: "shim-unix", service: ServiceShim, domain: unix.AF_UNIX, allowed: true},
 		{name: "shim-packet", service: ServiceShim, domain: unix.AF_PACKET},
 		{name: "shim-vsock", service: ServiceShim, domain: unix.AF_VSOCK},
 		{name: "egress-inet", service: ServiceEgress, domain: unix.AF_INET, allowed: true},
-		{name: "egress-inet6", service: ServiceEgress, domain: unix.AF_INET6, allowed: true},
-		{name: "egress-netlink", service: ServiceEgress, domain: unix.AF_NETLINK, allowed: true},
-		{name: "egress-unix", service: ServiceEgress, domain: unix.AF_UNIX},
+		{name: "egress-inet6", service: ServiceEgress, domain: unix.AF_INET6},
+		{name: "egress-netlink", service: ServiceEgress, domain: unix.AF_NETLINK},
+		{name: "egress-unix", service: ServiceEgress, domain: unix.AF_UNIX, allowed: true},
 		{name: "egress-packet", service: ServiceEgress, domain: unix.AF_PACKET},
-		{name: "egress-vsock", service: ServiceEgress, domain: unix.AF_VSOCK},
+		{name: "egress-vsock", service: ServiceEgress, domain: unix.AF_VSOCK, allowed: true},
+		{name: "docker-vsock", service: ServiceDocker, domain: unix.AF_VSOCK},
 		{name: "volumes-unix", service: ServiceVolumes, domain: unix.AF_UNIX, allowed: true},
 		{name: "volumes-inet", service: ServiceVolumes, domain: unix.AF_INET},
 		{name: "volumes-netlink", service: ServiceVolumes, domain: unix.AF_NETLINK},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if test.allowed && test.domain == unix.AF_INET6 {
-				fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+			if test.domain == unix.AF_INET6 || test.domain == unix.AF_VSOCK {
+				fd, err := unix.Socket(test.domain, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 				if errors.Is(err, syscall.EAFNOSUPPORT) {
-					t.Skip("host kernel does not support IPv6 sockets")
+					t.Skipf("host kernel does not support domain %d sockets", test.domain)
 				}
 				if err != nil {
 					t.Fatal(err)
@@ -124,6 +126,7 @@ func TestServiceDangerousSyscalls(t *testing.T) {
 			policy.deniedSyscalls,
 			policy.restrictNamespaceOps,
 			policy.allowedSocketDomains,
+			policy.deniedSocketDomains,
 		); err != nil {
 			os.Exit(32)
 		}

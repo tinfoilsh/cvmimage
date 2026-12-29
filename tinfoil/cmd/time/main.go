@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"tinfoil/internal/boot"
+	"tinfoil/internal/egress"
 	"tinfoil/internal/timeanchor"
 )
 
@@ -33,6 +34,7 @@ func main() {
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	egress.Install()
 	authorities, err := timeanchor.PinnedAuthorities()
 	if err != nil {
 		return err

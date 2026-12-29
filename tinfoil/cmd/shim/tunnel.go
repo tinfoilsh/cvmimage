@@ -1,7 +1,7 @@
 package main
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tinfoil/internal/containernet"
 	"tinfoil/internal/runtimeconfig"
 )
 
@@ -22,40 +21,39 @@ const (
 	maxOpenTunnels    = 128
 )
 
-// publishingConfig is the part of the installed config that names tunnel
-// targets.
-type publishingConfig struct {
-	Containers []struct {
-		Name  string   `json:"name"`
-		Ports []string `json:"ports"`
-	} `json:"containers"`
-}
-
-func publishedPorts(path string) (map[string]bool, error) {
+// publishedPorts maps each published TCP port to the portal its tunnel dials, and gives every container's link.
+func publishedPorts(path string) (map[string]portal, map[string]runtimeconfig.Link, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var runtime publishingConfig
-	if err := json.Unmarshal(data, &runtime); err != nil {
-		return nil, err
+	runtime, _, err := runtimeconfig.DecodeMeasured(data)
+	if err != nil {
+		return nil, nil, err
 	}
-	targets := map[string]bool{}
+	links, err := runtimeconfig.Links(runtime)
+	if err != nil {
+		return nil, nil, err
+	}
+	targets := map[string]portal{}
 	for _, container := range runtime.Containers {
 		mappings, err := runtimeconfig.ParsePorts(container.Ports)
 		if err != nil {
-			return nil, fmt.Errorf("container %s: %v", container.Name, err)
+			return nil, nil, fmt.Errorf("container %s: %v", container.Name, err)
 		}
 		for _, mapping := range mappings {
+			if mapping.UDP {
+				continue
+			}
 			port := strconv.Itoa(mapping.Host)
-			targets[port] = true
-			log.Printf("Tunnel: CONNECT :%s → %s:%s (%s)", port, containernet.PublishedHostIP, port, container.Name)
+			targets[port] = portalTo(links, container.Name, mapping.Container)
+			log.Printf("Tunnel: CONNECT :%s → %s (%s)", port, targets[port].address, container.Name)
 		}
 	}
-	return targets, nil
+	return targets, links, nil
 }
 
-func tunnels(targets map[string]bool, authorize func(http.ResponseWriter, *http.Request) bool, next http.Handler) http.Handler {
+func tunnels(targets map[string]portal, authorize func(http.ResponseWriter, *http.Request) bool, next http.Handler) http.Handler {
 	var open atomic.Int64
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
@@ -72,7 +70,8 @@ func tunnels(targets map[string]bool, authorize func(http.ResponseWriter, *http.
 			return
 		}
 		_, port, _ := net.SplitHostPort(r.Host)
-		if !targets[port] {
+		target, published := targets[port]
+		if !published {
 			http.Error(w, "no container publishes this port", http.StatusNotFound)
 			return
 		}
@@ -83,10 +82,11 @@ func tunnels(targets map[string]bool, authorize func(http.ResponseWriter, *http.
 		}
 		defer open.Add(-1)
 
-		address := net.JoinHostPort(containernet.PublishedHostIP, port)
-		dialed, err := net.DialTimeout("tcp", address, tunnelDialTimeout)
+		ctx, cancel := context.WithTimeout(r.Context(), tunnelDialTimeout)
+		dialed, err := target.dial(ctx)
+		cancel()
 		if err != nil {
-			log.Printf("Tunnel: dialing %s failed: %v", address, err)
+			log.Printf("Tunnel: dialing %s failed: %v", target.address, err)
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 			return
 		}
